@@ -1,6 +1,6 @@
 # Sunhill NVR
 
-1.2.1: natywne Reolink Motion Boxes (BcMedia), bez lokalnej analizy AI. [Obsługa i ograniczenia](docs/baichuan-motion-boxes.md).
+1.3.3: spójniejsze kontrolki i nawigacja mobilna, bezpieczniejsza walidacja JSON oraz lokalna regresja aktualizacji i rollbacku. Zachowano ochronę nagrań, diagnostykę, poprawki Live i archiwum z 1.3.0–1.3.2. [Odbiór stabilności](docs/stability-acceptance-1.3.3.md). [Roadmapa 1.3](docs/roadmap-1.3.md) · [Baichuan](docs/baichuan-motion-boxes.md).
 
 **Niezależny rejestrator sieciowy IP do monitoringu wizyjnego.**
 
@@ -8,7 +8,7 @@ Sunhill NVR to samodzielnie hostowany system monitoringu dla Ubuntu Server, łą
 
 System jest używany w rzeczywistej instalacji monitoringu z 11 kamerami IP i wieloterabajtowym archiwum.
 
-**1.2.0: kandydat do odbioru.** Analiza wyłącznie z natywnych danych kamer. Nie uzyskano jeszcze wyników CI Ubuntu 26.04 i odbioru fizycznych kamer. Nie wdrażać na produkcyjne archiwum przed weryfikacją na kopii instalacji.
+**1.3.3: kandydat do odbioru.** Analiza wyłącznie z natywnych danych kamer. Nie uzyskano jeszcze wyników CI Ubuntu 26.04 i odbioru fizycznych kamer. Nie wdrażać na produkcyjne archiwum przed weryfikacją na kopii instalacji.
 
 ## Najważniejsze funkcje
 
@@ -19,9 +19,9 @@ System jest używany w rzeczywistej instalacji monitoringu z 11 kamerami IP i wi
 | Sterowanie kamerami | Reflektor, IR, zoom optyczny, ostrość, autofocus, zapisane pozycje PTZ oraz wybrane ustawienia obrazu, dźwięku, detekcji i funkcji urządzenia. Wykrywanie dostępności per kamera Reolink. |
 | Nagrywanie | Ciągłe nagrywanie RTSP do MP4 z zachowaniem oryginalnego strumienia wideo (HEVC z oznaczeniem `hvc1` po rozpoznaniu kodeka), segmenty RTSP od 30 sekund do 60 minut. |
 | Archiwum | Oś czasu całej doby, kalendarz z podświetleniem wyłącznie dni zawierających nagrania wybranej kamery, przewijanie, zmienna prędkość, pełny ekran i odtwarzanie kilku kamer w tym samym czasie. Zoom cyfrowy i przesuwanie obrazu, wyszukiwanie zapisanych współrzędnych obiektów w wybranym obszarze (tylko jeśli kamera dostarcza metadane). W archiwum pojedynczej kamery automatyczny bezstratny remux starszych plików HEVC `hev1` na żądanie, jeżeli przeglądarka odrzuci źródło. |
-| Zdarzenia AI | Alarmy z kamer Reolink (Baichuan lub CGI), filtrowanie, znaczniki i przejście do nagrania. Metadane ONVIF, ramki i ścieżki z danych urządzenia. Brak lokalnego AI, OCR i generowania ramek. Możliwości potwierdzane per kamera; metadane wraz z dostępnymi nagraniami. |
+| Zdarzenia AI | Alarmy z kamer Reolink (Baichuan lub CGI), filtrowanie, znaczniki i przejście do nagrania. Metadane ONVIF i natywne ramki Reolink BcMedia, ścieżki tylko z potwierdzonych identyfikatorów urządzenia. Brak lokalnego AI, OCR i generowania ramek. Możliwości potwierdzane per kamera; metadane wraz z dostępnymi nagraniami. |
 | Import nagrań | Przyrostowe indeksowanie istniejących plików MP4, wybór kamery i okresu, wstrzymywanie skanu, liczniki postępu i bezpieczne czyszczenie starych pustych plików. |
-| Eksport | Pobieranie oryginalnych plików, eksport wybranego fragmentu do MP4, zapisywanie klatek i ochrona nagrań przed rotacją. |
+| Eksport | Pobieranie oryginalnych plików, eksport wybranego fragmentu do MP4, zapisywanie klatek i ochrona pliku lub zakresu przed rotacją, lista chronionych nagrań i oznaczenie ich na osi czasu. |
 | Magazyn danych | Konfigurowalne katalogi nagrań, bufora i eksportów, automatyczna rotacja, kontrola wolnego miejsca oraz wymiana dysku bez rejestrowania UUID. |
 | Administracja | Konta użytkowników, uprawnienia do kamer, statystyki strumieni i nagrań, stan usług, diagnostyka i dziennik operacji. |
 | Integracje | Zdarzenia i powiadomienia dla Home Assistant, dostęp lokalny i zdalny przez HTTPS oraz Cloudflare Tunnel. |
@@ -50,11 +50,11 @@ Aplikacja nie wymaga osobnego klienta ani zewnętrznego serwera bazy danych. Nag
 
 Platforma: **Ubuntu Server 26.04 LTS**, serwer fizyczny lub maszyna wirtualna. Potrzebne są uprawnienia root, dostęp do sieci kamer, przestrzeń na nagrania i dostęp do repozytoriów zależności.
 
-Rozpakuj wybraną wersję paczki, wejdź do jej katalogu i uruchom instalator jako root. Przykład na odizolowanej maszynie testowej dla kandydata 1.1.2:
+Rozpakuj wybraną wersję paczki, wejdź do jej katalogu i uruchom instalator jako root. Przykład na odizolowanej maszynie testowej dla kandydata 1.3.3:
 
 ```bash
-tar -xzf sunhill-nvr-1.1.2.tar.gz
-cd sunhill-nvr-1.1.2
+tar -xzf sunhill-nvr-1.3.3.tar.gz
+cd sunhill-nvr-1.3.3
 bash install.sh
 ```
 

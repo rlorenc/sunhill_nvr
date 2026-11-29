@@ -11,7 +11,7 @@ from datetime import datetime
 
 # In-flight segments may be as long as one hour; allow publication/index lag.
 PUBLISH_GRACE = 2 * 3600
-NATIVE = "(source IN ('reolink','nvr-tamper','nvr-motion','nvr-plate','camera-plate') OR source LIKE 'onvif-rule:%' OR source LIKE 'local-rule:%')"
+NATIVE = "(source IN ('reolink','nvr-tamper','nvr-motion','nvr-plate','camera-plate','camera-object','onvif-events') OR source LIKE 'onvif-rule:%' OR source LIKE 'local-rule:%')"
 
 
 def intervals(rows):
@@ -52,17 +52,32 @@ def reconcile(db, *, guard, complete=False, removed=(), now=None):
     now=time.time() if now is None else now
     cutoff=math.floor((now-PUBLISH_GRACE)*1000)
     deleted=0
+    removed_by_camera={}
+    for slug,*span in removed:removed_by_camera.setdefault(slug,[]).append(span)
     with db:
         db.execute('BEGIN IMMEDIATE')
         for cid,slug in db.execute('SELECT id,slug FROM cameras').fetchall():
-            if not complete and not any(r[0]==slug for r in removed):continue
-            covered=intervals(db.execute('SELECT utc_first,utc_second,duration FROM recordings WHERE camera=?',(slug,)))
-            if covered is None:continue
+            if not complete and slug not in removed_by_camera:continue
             if complete:
                 scope=[(-2**62,cutoff)]
             else:
-                scope=intervals(r[1:] for r in removed if r[0]==slug)
+                scope=intervals(removed_by_camera[slug])
                 if scope is None:continue
+            # Restrict the existence check to the actual deletion scope. An
+            # unrelated old observation must not trigger a full recording scan
+            # on every rotation pass. Keep the mount guard and atomic commit.
+            scope=[(lo,min(hi,cutoff)) for lo,hi in scope if lo<min(hi,cutoff)]
+            def pending(lo,hi):
+                return db.execute(f"""SELECT 1 FROM camera_metadata_history WHERE camera_id=? AND stamp_ms>=? AND stamp_ms<?
+                    UNION ALL SELECT 1 FROM camera_motion_history WHERE camera_id=? AND stamp_ms>=? AND stamp_ms<?
+                    UNION ALL SELECT 1 FROM event_markers WHERE camera_id=? AND {NATIVE}
+                        AND ended_at IS NOT NULL AND started_at>=? AND ended_at<? LIMIT 1""",
+                    (cid,lo,hi,cid,lo,hi,cid,math.ceil(lo/1000),math.ceil(hi/1000))).fetchone() is not None
+            # For many disjoint spans, use a bounding interval rather than
+            # execute one existence query per individual segment.
+            if not scope or not pending(scope[0][0],scope[-1][1]):continue
+            covered=intervals(db.execute('SELECT utc_first,utc_second,duration FROM recordings WHERE camera=?',(slug,)))
+            if covered is None:continue
             for start,end in scope:
                 for lo,hi in gaps(covered,start,min(end,cutoff)):
                     deleted+=db.execute('DELETE FROM camera_metadata_history WHERE camera_id=? AND stamp_ms>=? AND stamp_ms<?',(cid,lo,hi)).rowcount

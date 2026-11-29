@@ -12,6 +12,8 @@ import time
 import xml.etree.ElementTree as ET
 from . import baichuan_control as bc, camera_control
 
+from .observation_rate import ObservationRate
+
 MAX_FRAME=4*1024*1024
 MAX_HEADER=65536
 MAX_EXPANDED=256*1024
@@ -45,7 +47,7 @@ def decompress(data):
     finally:lib.LZ4F_freeDecompressionContext(ctx)
 
 
-def boxes(raw,iframe):
+def decode_boxes(raw,iframe,known_size=None):
     """Return None for unknown headers; (state, observations) otherwise.
 
     No native stable ID has been verified for this wire variant. IDs in the
@@ -62,7 +64,7 @@ def boxes(raw,iframe):
             budget-=1;t,n=struct.unpack_from('<BH',data,pos);pos+=3
             if not t or pos+n>len(data):return
             value=data[pos:pos+n];pos+=n
-            if t==3 and n==4:
+            if a in CLASSES and b in (1,2,3,5) and t==3 and n==4:
                 w,h=struct.unpack('<HH',value)
                 if 64<=w<=8192 and 64<=h<=8192:dimensions.append((w,h))
             if a in CLASSES and b in (3,5) and ((t==4 and n in (10,13,14)) or (a==3 and t==2 and n==10)):
@@ -73,10 +75,13 @@ def boxes(raw,iframe):
                 except (OSError,ValueError):continue
             elif value:walk(value,a or t,b if a==0 else b or t,depth+1)
     walk(block)
-    # Some firmware does not include the AI processing size; this format's
-    # documented default is 896x480, NOT the encoded video resolution.
-    width,height=dimensions[0] if dimensions else (896,480)
-    if any(d!=(width,height) for d in dimensions):return ('undecoded',[])
+    # Never equate the encoded image resolution with the AI coordinate space.
+    # A dimensionless packet can reuse the last explicit size in this preview
+    # session, but only when no conflicting dimensions are present.
+    size=dimensions[0] if dimensions else known_size
+    if any(d!=size for d in dimensions):return ('undecoded',[],None)
+    if size is None:return ('empty' if not found and len(block)==128 else 'undecoded',[],None)
+    width,height=size
     unique={}
     for x,y,r,bottom,kind,confidence in found:
         if r>width or bottom>height:continue
@@ -88,12 +93,16 @@ def boxes(raw,iframe):
         item={'id':str(i),'tracked':False,'kind':kind,'box':[x/width,y/height,(r-x)/width,(bottom-y)/height]}
         if 0<conf<=100:item['confidence']=conf/100
         result.append(item)
-    return ('boxes' if result else 'empty' if len(block)==128 else 'undecoded',result)
+    return ('boxes' if result else 'empty' if len(block)==128 else 'undecoded',result,size)
+
+def boxes(raw,iframe):
+    decoded=decode_boxes(raw,iframe)
+    return decoded[:2] if decoded is not None else None
 
 
 class Media:
     """Incremental BcMedia framing. Skip compressed video/audio, not pixels."""
-    def __init__(self):self.buffer=bytearray();self.anchor=None
+    def __init__(self):self.buffer=bytearray();self.anchor=None;self.ai_size=None
     def feed(self,data,received):
         if len(self.buffer)+len(data)>2*MAX_FRAME:raise bc.ProtocolError('BcMedia buffer limit')
         self.buffer.extend(data)
@@ -121,9 +130,9 @@ class Media:
                 if self.anchor:
                     delta=(tick-self.anchor[0])&0xffffffff
                     if delta<=30000000 and abs(self.anchor[1]+delta//1000-received)<=30000:stamp=self.anchor[1]+delta//1000;clock='camera'
-                decoded=boxes(header,iframe)
+                decoded=decode_boxes(header,iframe,self.ai_size)
                 if decoded is not None:
-                    state,objects=decoded
+                    state,objects,self.ai_size=decoded
                     for obj in objects:obj['clock']=clock
                     yield stamp,state,objects
                 continue
@@ -167,7 +176,7 @@ def run(url,stop,emit,ready,profile='sub'):
     target=camera_control.Reolink(url)
     with bc.Baichuan(target.ip,target.username,target.password) as client:
         client.deadline=time.monotonic()+8
-        mid=preview_request(client,profile);parser=Media();confirmed=False;last_valid=time.monotonic();last_emit=0
+        mid=preview_request(client,profile);parser=Media();confirmed=False;last_valid=time.monotonic();rate=ObservationRate()
         while not stop.is_set():
             if time.monotonic()-last_valid>15:raise bc.ProtocolError('no native AI Mark data')
             client.deadline=time.monotonic()+5
@@ -188,6 +197,5 @@ def run(url,stop,emit,ready,profile='sub'):
                 if state not in ('boxes','empty'):continue
                 last_valid=time.monotonic()
                 if not confirmed:ready();confirmed=True
-                if last_valid-last_emit>=.2:
-                    emit(stamp,objects);last_emit=last_valid
+                if rate.due(last_valid,objects):emit(stamp,objects)
         # Dedicated socket closes on exit; no change of camera configuration.

@@ -173,7 +173,7 @@ def recorder_loop(config, *, once: bool=False) -> None:
                     try:duration=segment_seconds(db)
                     except sqlite3.Error as error:
                         logging.error('Sunhill recording settings read error: %s',type(error).__name__)
-                    worker.tick(cameras,time.time(),configured_cameras=configured,segment_seconds=duration,
+                    worker.tick(cameras,time.time(),configured_cameras=configured,segment_seconds=duration,mount_check=guard,
                                 on_published=lambda path,signature,inspection:archive.index_published(db,config.archive,path,config.timezone,signature,inspection,mount_check=guard))
                     try:
                         workers.update_recorder_faults(db,worker.corrupt_cameras,blocked=worker.blocked_cameras,

@@ -7,7 +7,7 @@ import time
 from fractions import Fraction
 from datetime import datetime, timezone
 from .cameras import SLUG
-from . import monitor, storage
+from . import monitor, storage, native_capabilities, device_diagnosis
 
 PREFIX = 'camera_stream_stats:'
 DAY = 86400
@@ -35,14 +35,23 @@ def _parse_sample(data):
             if math.isfinite(t) and math.isfinite(duration) and 0<=duration<=2 and 0<size<=100_000_000:packets.append((t,size,duration))
         except (ValueError,TypeError,KeyError):continue
     fps=_rate(stream.get('avg_frame_rate')) or _rate(stream.get('r_frame_rate'))
-    bitrate=None
+    bitrate=None; span=None; packet_rate=None
     if len(packets)>=2:
         span=max(t+(d or (1/fps if fps else 0)) for t,_,d in packets)-min(t for t,_,_ in packets)
-        if 0.5<=span<=10:bitrate=round(sum(s for _,s,_ in packets)*8/span)
-    return {'codec':codec,'width':w,'height':h,'fps':fps,'video_bitrate':bitrate}
+        if 0.5<=span<=10:
+            bitrate=round(sum(s for _,s,_ in packets)*8/span)
+            packet_rate=round(len(packets)/span,3)
+        else:span=None
+    # FFprobe packet count is not necessarily a decoded frame count. TCP
+    # retransmission/loss and camera-to-screen latency cannot be inferred here.
+    return {'codec':codec,'width':w,'height':h,'fps':fps,'video_bitrate':bitrate,
+            'packet_count':len(packets) if packets else None,
+            'sample_span_seconds':round(span,3) if span is not None else None,
+            'video_packets_per_second':packet_rate,'packet_loss_pct':None,
+            'end_to_end_latency_ms':None,'transport':'rtsp/tcp'}
 
 
-def sample(alias, *, run=subprocess.run):
+def sample(alias, *, run=subprocess.run, monotonic=time.monotonic):
     # Only server-generated aliases; credentials never enter process arguments.
     if not isinstance(alias, str) or not (SLUG.fullmatch(alias) or (alias.endswith('_sub') and SLUG.fullmatch(alias[:-4]))):
         raise ValueError('invalid stream alias')
@@ -55,10 +64,14 @@ def sample(alias, *, run=subprocess.run):
     for extra,entries,timeout in [(['-read_intervals','%+2','-show_packets'],fields+':packet=dts_time,pts_time,duration_time,size',8),([],fields,6)]:
         args=base+extra+['-show_entries',entries,'-of','json',url]
         try:
+            started=monotonic()
             result=run(args,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=timeout)
             if result.returncode or len(result.stdout)>1_000_000:continue
             profile=_parse_sample(json.loads(result.stdout))
-            if profile is not None:return profile
+            if profile is not None:
+                profile['probe_elapsed_ms']=max(0,round((monotonic()-started)*1000))
+                profile['sample_kind']='packets' if profile['sample_span_seconds'] is not None else 'metadata'
+                return profile
         except (OSError,subprocess.SubprocessError,ValueError,TypeError,KeyError,IndexError,AttributeError,OverflowError):continue
     return None
 
@@ -140,6 +153,29 @@ def coverage(intervals, start, end):
     return {'covered_seconds':round(sum(b-a for a,b in spans)), 'gaps':len(gaps),'gap_seconds':round(sum(gaps))}
 
 
+def native_diagnostics(db,cid,enabled,now):
+    if not enabled:return {'discovery':'disabled','confirmed':[],'metadata_state':'disabled','metadata_transport':None}
+    row=db.execute(device_diagnosis.TARGET_SQL,(cid,)).fetchone()
+    diagnosis=device_diagnosis.cached(db,cid,row) if row else None
+    caps=native_capabilities.supported(db,cid)
+    meta=db.execute('SELECT state,checked_ms FROM camera_metadata_status WHERE camera_id=?',(cid,)).fetchone()
+    latest=db.execute('SELECT session,received_ms FROM camera_metadata_latest WHERE camera_id=?',(cid,)).fetchone()
+    enabled_metadata=db.execute('SELECT enabled FROM camera_metadata_options WHERE camera_id=?',(cid,)).fetchone()
+    # The inventory clock is rounded to whole seconds; tolerate the same
+    # second's more precise receipt timestamp.
+    state='pending' if not meta else meta[0] if -1000<=now*1000-meta[1]<=30000 else 'last_known'
+    if state=='active' and (not latest or not -1000<=now*1000-latest[1]<=3000):state='last_known'
+    transport=None
+    if latest and -1000<=now*1000-latest[1]<=3000 and state=='active':
+        if latest[0].startswith('native:baichuan:sub:'):transport='baichuan/sub'
+        elif latest[0].startswith('native:baichuan:main:'):transport='baichuan/main'
+        elif latest[0].startswith('native:onvif:'):transport='onvif'
+        elif latest[0].startswith(('native:fused:main:','native:fused:sub:')):transport='onvif + baichuan/'+latest[0].split(':')[2]
+    if enabled_metadata and not enabled_metadata[0]:state='disabled';transport=None
+    return {'discovery':'pending' if diagnosis is None else 'partial' if diagnosis.get('partial') else 'confirmed',
+            'confirmed':sorted(caps),'metadata_state':state,'metadata_transport':transport}
+
+
 def inventory(db, root, *, minimum, buffer, now=None, space=storage.space_for, guard=None):
     now=int(time.time()) if now is None else now
     cutoff=now-DAY
@@ -169,7 +205,7 @@ def inventory(db, root, *, minimum, buffer, now=None, space=storage.space_for, g
         result[str(cid)]={'main':main_profile,'sub':sub_profile,'main_state':main_state,'sub_state':sub_state,'main_checked_at':main_checked,'sub_checked_at':sub_checked,
                           'sub_configured':bool(sub),'checked_at':stamp,'stream_fresh':fresh,'files':total,'bytes':size,
                           'files_24h':count,'bytes_24h':amount,'full_day':full,'health':health,'last_file_at':last,
-                          'ambiguous':ambiguous,**coverage(intervals,cutoff,now)}
+                          'ambiguous':ambiguous,'native_diagnostics':native_diagnostics(db,cid,enabled,now),**coverage(intervals,cutoff,now)}
         if enabled and mode!='none':
             active+=1;daily+=amount
             if not full or not amount or (mode=='rtsp' and (health!='recording' or result[str(cid)]['covered_seconds']<DAY-3600)):ready=False

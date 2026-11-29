@@ -1,7 +1,7 @@
 """Camera-native alarm collection, without decoding or storing video.
 
-Baichuan alarm state (31/33, 93 keepalive) and CGI GetAiState fallback.
-One bounded independent session per enabled standalone camera. Times are
+Baichuan alarm state (31/33, 93 keepalive), CGI and independent ONVIF PullPoint.
+Bounded independent native sessions per enabled standalone camera. Times are
 server receipt times, not frame timestamps. No fabricated object positions.
 """
 from __future__ import annotations
@@ -13,7 +13,7 @@ import select
 import sqlite3
 import threading
 import time
-from . import database, workers
+from . import database, workers, onvif_events, native_capabilities
 from .camera_control import Reolink, Unsupported
 from .baichuan_control import Baichuan
 
@@ -21,7 +21,20 @@ TYPES=('person','vehicle','animal','motion','face','visitor','tamper','plate')
 ALIASES={'people':'person','person':'person','vehicle':'vehicle','dog_cat':'animal','animal':'animal','face':'face','visitor':'visitor','tamper':'tamper','md':'motion'}
 DEFAULT_MASK=255
 SOURCE='reolink'
-MAX_CAMERAS=32
+START_BATCH=8
+
+# Keep a single presentation record for native intervals fully covered by a
+# peer of the same class. For equal bounds use deterministic source priority
+# across distinct sources; never hide an open interval behind a closed one. Partial overlaps,
+# external integrations and plate numbers retain their original evidence.
+VISIBLE_EVENT_SQL = """(e.source NOT IN ('camera-object','reolink','onvif-events') OR NOT EXISTS(
+ SELECT 1 FROM event_markers alarm WHERE alarm.camera_id=e.camera_id AND alarm.event_type=e.event_type
+ AND alarm.source IN ('camera-object','reolink','onvif-events') AND alarm.source<>e.source
+ AND alarm.started_at<=e.started_at AND COALESCE(alarm.ended_at,alarm.last_seen,alarm.started_at)>=COALESCE(e.ended_at,e.last_seen,e.started_at)
+ AND (e.ended_at IS NOT NULL OR alarm.ended_at IS NULL)
+ AND (alarm.started_at<e.started_at OR COALESCE(alarm.ended_at,alarm.last_seen,alarm.started_at)>COALESCE(e.ended_at,e.last_seen,e.started_at)
+ OR (alarm.ended_at IS NULL AND e.ended_at IS NOT NULL)
+ OR (CASE alarm.source WHEN 'reolink' THEN 0 WHEN 'onvif-events' THEN 1 ELSE 2 END)<(CASE e.source WHEN 'reolink' THEN 0 WHEN 'onvif-events' THEN 1 ELSE 2 END))))"""
 
 
 def normalize_box(value):
@@ -72,49 +85,56 @@ def parse_cgi(value):
     return result
 
 
-def snapshot(db,cid,url,states,transport,now=None):
+def snapshot(db,cid,url,states,transport,now=None,*,expected_fingerprint=None,active_transports=None):
     """Persist transitions atomically, recheck camera identity and options.
 
     Open events are closed at last observation on a gap, not fabricated as
     continuous detection across a restart. No repeated writes for stable idle.
     """
     now=int(time.time() if now is None else now)
+    source='onvif-events' if transport=='onvif-events' else SOURCE
     if not workers.writes_permitted():return False
     with db:
         db.execute('BEGIN IMMEDIATE')
         row=db.execute('SELECT c.enabled,d.main_url FROM cameras c JOIN camera_details d ON c.id=d.camera_id WHERE c.id=?',(cid,)).fetchone()
-        if row!=(1,url):return False
+        if row!=(1,url) or (expected_fingerprint is not None and native_capabilities.key(db,cid)!=expected_fingerprint):return False
         cfg=options(db,cid)
         if not cfg['enabled']:return False
-        active={r[0]:(r[1],r[2],r[3]) for r in db.execute("SELECT event_type,id,started_at,last_seen FROM event_markers WHERE camera_id=? AND source=? AND ended_at IS NULL",(cid,SOURCE))}
+        active={r[0]:(r[1],r[2],r[3]) for r in db.execute("SELECT event_type,id,started_at,last_seen FROM event_markers WHERE camera_id=? AND source=? AND ended_at IS NULL",(cid,source))}
         selected=set(cfg['types'])
         for kind,(eid,start,last) in active.items():
             if kind not in selected or states.get(kind) is False or (last is not None and now-last>90):
                 end=max(start,last or start) if kind not in selected or (last is not None and now-last>90) else max(start,now)
                 db.execute('UPDATE event_markers SET ended_at=? WHERE id=?',(end,eid))
         # Re-query after closures. A single event per camera/type at a time.
-        active={r[0]:(r[1],r[2]) for r in db.execute("SELECT event_type,id,last_seen FROM event_markers WHERE camera_id=? AND source=? AND ended_at IS NULL",(cid,SOURCE))}
+        active={r[0]:(r[1],r[2]) for r in db.execute("SELECT event_type,id,last_seen FROM event_markers WHERE camera_id=? AND source=? AND ended_at IS NULL",(cid,source))}
         for kind,state in states.items():
             if kind not in selected or state is not True:continue
             if kind in active:
                 eid,last=active[kind]
                 if last is None or now-last>=15:db.execute('UPDATE event_markers SET last_seen=? WHERE id=?',(now,eid))
-            else:db.execute('INSERT OR IGNORE INTO event_markers(camera_id,started_at,event_type,source,last_seen) VALUES(?,?,?,?,?)',(cid,now,kind,SOURCE,now))
-        from . import native_capabilities
-        native_capabilities.record(db,cid,({k for k,v in states.items() if v} if transport=='baichuan' else set(states)) & set(TYPES))
-        previous=cfg['status']; supported=sorted((({k for k,v in states.items() if v} if transport=='baichuan' else set(states)) | set(previous['supported'] if previous and previous['transport']==transport else [])) & set(TYPES))
-        if not previous or previous['state']!='active' or previous['transport']!=transport or now-previous['checked_at']>=30 or supported!=previous['supported']:
-            db.execute('INSERT INTO camera_event_status VALUES(?,?,?,?,?) ON CONFLICT(camera_id) DO UPDATE SET transport=excluded.transport,state=excluded.state,checked_at=excluded.checked_at,supported=excluded.supported',(cid,transport,'active',now,json.dumps(supported)))
+            else:db.execute('INSERT OR IGNORE INTO event_markers(camera_id,started_at,event_type,source,last_seen) VALUES(?,?,?,?,?)',(cid,now,kind,source,now))
+        native_capabilities.record(db,cid,(({k for k,v in states.items() if v} if transport=='baichuan' else set(states)) & set(TYPES)) | ({'reolink_alarms'} if transport in ('baichuan','cgi') else set()))
+        previous=cfg['status']
+        active_transport='+'.join(sorted(active_transports)) if active_transports is not None else transport
+        evidence=({k for k,v in states.items() if v} if transport=='baichuan' else set(states)) & set(TYPES)
+        supported=sorted(evidence | set(previous['supported'] if previous and previous['state']=='active' and (active_transports is not None or previous['transport']==transport) else []))
+        if not previous or previous['state']!='active' or previous['transport']!=active_transport or now-previous['checked_at']>=30 or supported!=previous['supported']:
+            db.execute('INSERT INTO camera_event_status VALUES(?,?,?,?,?) ON CONFLICT(camera_id) DO UPDATE SET transport=excluded.transport,state=excluded.state,checked_at=excluded.checked_at,supported=excluded.supported',(cid,active_transport,'active',now,json.dumps(supported)))
     return True
 
 
-def offline(db,cid,url,state='unavailable'):
+def offline(db,cid,url,state='unavailable',*,expected_fingerprint=None,transport=None,active_transports=()):
     if not workers.writes_permitted():return
     with db:
         db.execute('BEGIN IMMEDIATE')
-        if db.execute('SELECT main_url FROM camera_details WHERE camera_id=?',(cid,)).fetchone()!=(url,):return
-        db.execute("UPDATE event_markers SET ended_at=MAX(started_at,COALESCE(last_seen,started_at)) WHERE camera_id=? AND source=? AND ended_at IS NULL",(cid,SOURCE))
-        db.execute('INSERT INTO camera_event_status VALUES(?,?,?,?,?) ON CONFLICT(camera_id) DO UPDATE SET state=excluded.state,checked_at=excluded.checked_at',(cid,'',state,int(time.time()),'[]'))
+        if db.execute('SELECT main_url FROM camera_details WHERE camera_id=?',(cid,)).fetchone()!=(url,) or (expected_fingerprint is not None and native_capabilities.key(db,cid)!=expected_fingerprint):return
+        sources=(SOURCE,'onvif-events') if transport is None else ('onvif-events',)*2 if transport=='onvif-events' else (SOURCE,)*2
+        db.execute("UPDATE event_markers SET ended_at=MAX(started_at,COALESCE(last_seen,started_at)) WHERE camera_id=? AND source IN (?,?) AND ended_at IS NULL",(cid,*sources))
+        if active_transports:
+            db.execute('UPDATE camera_event_status SET transport=?,state=? WHERE camera_id=?',('+'.join(sorted(active_transports)),'active',cid))
+        else:
+            db.execute('INSERT INTO camera_event_status VALUES(?,?,?,?,?) ON CONFLICT(camera_id) DO UPDATE SET transport=excluded.transport,state=excluded.state,checked_at=excluded.checked_at,supported=excluded.supported',(cid,'',state,int(time.time()),'[]'))
 
 
 def push_session(url,stop,emit):
@@ -153,44 +173,75 @@ def cgi_session(url,stop,emit):
             emit(states,'cgi');stop.wait(3)
 
 
-def run_camera(config,cid,url,stop):
+def run_camera(config,cid,url,stop,fingerprint=None):
     try:
-        with contextlib.closing(database.open_db(config.database)) as db:offline(db,cid,url)
+        with contextlib.closing(database.open_db(config.database)) as db:offline(db,cid,url,expected_fingerprint=fingerprint)
     except (OSError,ValueError,sqlite3.Error):pass
+    lock=threading.Lock();active=set()
+    def stopped():return stop.is_set() or not workers.writes_permitted()
     def emit(states,transport):
-        if stop.is_set():raise InterruptedError()
-        with contextlib.closing(database.open_db(config.database)) as db:
-            if not snapshot(db,cid,url,states,transport):raise InterruptedError()
-    while not stop.is_set():
-        if not workers.writes_permitted():stop.wait(2);continue
-        for session in (push_session,cgi_session):
-            if stop.is_set() or not workers.writes_permitted():break
-            try:session(url,stop,emit)
-            except InterruptedError:break
+        if stopped():raise InterruptedError()
+        with lock:
+            with contextlib.closing(database.open_db(config.database)) as db:
+                if not snapshot(db,cid,url,states,transport,expected_fingerprint=fingerprint,active_transports=active|{transport}):raise InterruptedError()
+            active.add(transport)
+    def disconnect(transport):
+        with lock:
+            active.discard(transport)
+            try:
+                with contextlib.closing(database.open_db(config.database)) as db:offline(db,cid,url,expected_fingerprint=fingerprint,transport=transport,active_transports=active)
             except (OSError,ValueError,sqlite3.Error):pass
-            finally:
-                try:
-                    with contextlib.closing(database.open_db(config.database)) as db:offline(db,cid,url)
+    def onvif_loop():
+        while not stopped():
+            try:
+                with contextlib.closing(database.open_db(config.database)) as db:
+                    target=db.execute('SELECT main_url,onvif_url,onvif_username,onvif_password,onvif_auth FROM camera_details WHERE camera_id=? AND main_url=?',(cid,url)).fetchone()
+                if target and target[1]:onvif_events.run(target,stop,emit)
+            except InterruptedError:stop.set();break
+            except (OSError,ValueError,TypeError,sqlite3.Error,onvif_events.ET.ParseError,onvif_events.http.client.HTTPException):pass
+            finally:disconnect('onvif-events')
+            if not stopped():stop.wait(20)
+    with contextlib.closing(database.open_db(config.database)) as db:
+        configured=db.execute('SELECT onvif_url FROM camera_details WHERE camera_id=? AND main_url=?',(cid,url)).fetchone()
+    child=None
+    if configured and configured[0]:
+        child=threading.Thread(target=onvif_loop,daemon=True);child.start()
+    try:
+        while not stopped():
+            for transport,session in (('baichuan',push_session),('cgi',cgi_session)):
+                if stopped():break
+                try:session(url,stop,emit)
+                except InterruptedError:stop.set();break
                 except (OSError,ValueError,sqlite3.Error):pass
-        stop.wait(20)
-
+                finally:disconnect(transport)
+            if not stopped():stop.wait(20)
+    finally:
+        stop.set()
+        if child is not None:child.join()
 
 def supervise(config,stop):
     """Run next to existing health worker, no extra install dependencies."""
-    children={}
+    children={};last_started=0
     try:
         while not stop.is_set():
             try:
                 with contextlib.closing(database.open_db(config.database)) as db:
-                    rows=db.execute('SELECT c.id,d.main_url FROM cameras c JOIN camera_details d ON c.id=d.camera_id LEFT JOIN camera_event_options o ON o.camera_id=c.id WHERE c.enabled=1 AND COALESCE(o.enabled,1)=1 ORDER BY c.id LIMIT ?',(MAX_CAMERAS,)).fetchall() if workers.writes_permitted() else []
-                    wanted=dict(rows)
-                for cid,(url,cancel,thread) in list(children.items()):
-                    if wanted.get(cid)!=url:cancel.set()
+                    rows=db.execute('SELECT c.id,d.main_url FROM cameras c JOIN camera_details d ON c.id=d.camera_id LEFT JOIN camera_event_options o ON o.camera_id=c.id WHERE c.enabled=1 AND COALESCE(o.enabled,1)=1 ORDER BY c.id').fetchall() if workers.writes_permitted() else []
+                    wanted={cid:(url,native_capabilities.key(db,cid)) for cid,url in rows}
+                for cid,(spec,cancel,thread) in list(children.items()):
+                    if wanted.get(cid)!=spec:cancel.set()
                     if not thread.is_alive():del children[cid]
-                for cid,url in wanted.items():
-                    if cid in children or len(children)>=MAX_CAMERAS:continue
-                    cancel=threading.Event();thread=threading.Thread(target=run_camera,args=(config,cid,url,cancel),daemon=True)
-                    children[cid]=(url,cancel,thread);thread.start()
+                started=0
+                for cid in sorted(wanted,key=lambda cid:(cid<=last_started,cid)):
+                    url,fingerprint=wanted[cid]
+                    if cid in children:continue
+                    if started>=START_BATCH:break
+                    started+=1;last_started=cid
+                    cancel=threading.Event();thread=threading.Thread(target=run_camera,args=(config,cid,url,cancel,fingerprint),daemon=True)
+                    try:thread.start()
+                    except RuntimeError:
+                        logging.warning('Native alarm worker: thread capacity unavailable');break
+                    children[cid]=((url,fingerprint),cancel,thread)
             except (OSError,ValueError,sqlite3.Error) as exc:logging.warning('Camera event worker: %s',type(exc).__name__)
             stop.wait(5)
     finally:

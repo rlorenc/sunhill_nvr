@@ -39,6 +39,7 @@ class ProcessState:
     last_segment_at: float | None = None
     segment_seconds: int = 300
     hevc: bool = False
+    planned_stop: bool = False
 
 def probe_rtsp_codec(slug: str) -> str | None:
     """Bounded probe of the same local main alias; failure never blocks recording."""
@@ -80,8 +81,12 @@ class Supervisor:
         self.running={};self.next_attempt={};self.failures={};self.audio_modes={}
         self.last_tick_wall=None
 
-    def tick(self,cameras: set[str],now: float, *, configured_cameras: set[str] | None=None, segment_seconds: int=300, on_published=None) -> None:
+    def tick(self,cameras: set[str],now: float, *, configured_cameras: set[str] | None=None, segment_seconds: int=300, on_published=None, mount_check=None) -> None:
         from .recording_settings import SEGMENT_SECONDS
+        def require_mount():
+            if mount_check is not None and not mount_check():
+                raise RuntimeError('recording storage changed')
+        require_mount()
         if type(segment_seconds) is not int or segment_seconds not in SEGMENT_SECONDS:raise ValueError('invalid segment duration')
         if any(not isinstance(s,str) or not SLUG.fullmatch(s) for s in cameras):raise ValueError('invalid camera')
         configured_cameras=cameras if configured_cameras is None else configured_cameras
@@ -107,6 +112,7 @@ class Supervisor:
                 try:state.process.terminate()
                 except ProcessLookupError:pass
                 state.stopping_at=now
+                state.planned_stop=True
             if state.stopping_at is not None and state.process.poll() is None and now-state.stopping_at>=10:
                 try:state.process.kill()
                 except ProcessLookupError:pass
@@ -120,10 +126,14 @@ class Supervisor:
                 if slug in cameras and state.stopping_at is None and code!=0 and now-state.started_at<60:
                     if state.hevc:self.untagged_retry.add(slug)
                     else:self.audio_modes[slug]='aac' if state.audio=='copy' else 'copy'
-                self.failures[slug]=min(self.failures.get(slug,0)+1,8)
-                self.next_attempt[slug]=now+min(300,2**self.failures[slug])
+                if state.planned_stop:
+                    self.next_attempt.pop(slug,None)
+                else:
+                    self.failures[slug]=min(self.failures.get(slug,0)+1,8)
+                    self.next_attempt[slug]=now+min(300,2**self.failures[slug])
             elif state.stopping_at is None:
                 try:
+                    require_mount()
                     prepare_days(self.staging,slug,today,days=3,session=state.session)
                     self.preparation_failures.discard(slug)
                 except (OSError,ValueError,fd_mount.MountBoundary):
@@ -141,6 +151,7 @@ class Supervisor:
             with ThreadPoolExecutor(max_workers=min(8,len(to_probe))) as pool:
                 hints=dict(zip(to_probe,pool.map(self.codec_probe,to_probe)))
         for slug in starting:
+            require_mount()
             session=secrets.token_hex(16)
             try:
                 prepare_days(self.staging,slug,today,days=3,session=session)
@@ -153,6 +164,7 @@ class Supervisor:
             audio=self.audio_modes.get(slug,'copy')
             hevc=hints.get(slug)=='hevc'
             command=recording_command(slug,self.staging,session=session,audio=audio,segment_seconds=segment_seconds,hevc=hevc)
+            require_mount()
             try:
                 process=self.spawn(command)
             except OSError:
@@ -164,6 +176,7 @@ class Supervisor:
             self.running[slug]=ProcessState(process,session,now,audio,last_segment_at=self.monotonic(),segment_seconds=segment_seconds,hevc=hevc)
         # Only configured camera staging trees are visited. Stale sessions survive
         # service crashes and are processed after the file-activity check succeeds.
+        require_mount()
         staged={p.name for p in self.staging.iterdir() if p.is_dir() and not p.is_symlink() and SLUG.fullmatch(p.name)}
         unseen=set(self.probe_failures)|set(self.publish_failures)
         corrupt=set();blocked=set()
@@ -197,11 +210,13 @@ class Supervisor:
                         if len(self.probe_failures)>4096:self.probe_failures.popitem(last=False)
                         continue
                     with self.shared_archive_lock():
+                        require_mount()
                         if self.active(candidate):continue
                         current=candidate.stat()
                         if (current.st_dev,current.st_ino,current.st_size,current.st_mtime_ns)!=signature:
                             self.probe_failures.pop(candidate,None)
                             continue
+                        require_mount()
                         try:published=publish_closed_segment(self.staging,self.archive,slug,candidate,expected=signature)
                         except FileNotFoundError:continue
                         except (OSError,ValueError):
@@ -231,12 +246,12 @@ class Supervisor:
                     if current_process and len(parts)==6 and parts[1]==current_process.session and current_process.process.poll() is None:
                         current_process.last_segment_at=self.monotonic()
                         self.process_failures.discard(slug)
+                        self.failures[slug]=0
                     streams=inspection.get('streams') if isinstance(inspection,dict) else None
                     if slug in cameras and isinstance(streams,list) and all(isinstance(item,dict) for item in streams):
                         has_audio=any(item.get('codec_type')=='audio' for item in streams)
                         prior=self.audio_observations.get(slug)
                         if prior is None or info.st_mtime_ns>=prior[0]:self.audio_observations[slug]=(info.st_mtime_ns,has_audio)
-                    self.failures[slug]=0
                 except (OSError,ValueError,MediaError):
                     # Invalid/incomplete files are retained for diagnosis/recovery.
                     continue
@@ -259,6 +274,7 @@ class Supervisor:
         self.blocked_cameras=blocked
         if self.monotonic()>=self.next_staging_cleanup:
             self.next_staging_cleanup=self.monotonic()+3600
+            require_mount()
             try:
                 staging_cleanup.prune(self.staging,{(slug,state.session) for slug,state in self.running.items()},now=now)
             except (OSError,fd_mount.MountUnavailable):

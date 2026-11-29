@@ -55,6 +55,17 @@ class MotionBoxesTests(unittest.TestCase):
         with patch.object(bc.socket,'create_connection',return_value=fake),patch('subprocess.Popen',side_effect=AssertionError('no FFmpeg')):
             m.run('rtsp://user:pass@192.168.1.30/h264Preview_01_main',stop,emit,lambda:ready.append(True))
         self.assertTrue(fake.closed);self.assertEqual(fake.commands,[1,1,80,3]);self.assertEqual(len(ready),1);self.assertEqual(results[0]['kind'],'person')
+    def test_preview_burst_preserves_appearance_and_disappearance(self):
+        fake=PreviewCamera();stop=threading.Event();results=[];ready=[]
+        def emit(stamp,objects):
+            results.append((stamp,objects))
+            if len(results)==2:stop.set()
+        wire=frame(CAPTURE)+frame(EMPTY,2000)
+        with patch.object(bc.socket,'create_connection',return_value=fake),patch.object(m,'read_preview',side_effect=[wire,AssertionError('transition dropped')]),patch.object(m.time,'monotonic',return_value=100),patch('subprocess.Popen',side_effect=AssertionError('no FFmpeg')):
+            m.run('rtsp://user:pass@192.168.1.30/h264Preview_01_main',stop,emit,lambda:ready.append(True))
+        self.assertEqual(len(ready),1)
+        self.assertEqual(results[0][1][0]['kind'],'person');self.assertEqual(results[1][1],[])
+
     def test_worker_persists_native_capability_and_history(self):
         with tempfile.TemporaryDirectory() as temp:
             path=Path(temp)/'db.sqlite';path.touch(mode=0o600);db=database.open_db(path);self.addCleanup(db.close)

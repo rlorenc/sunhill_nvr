@@ -33,9 +33,13 @@ def package(repo: Path,output: Path):
     files={name:git(repo,'show',head+':'+name) for name in names}
     with tempfile.TemporaryDirectory(prefix='.sunhill-release-',dir=output.parent) as directory:
         work=Path(directory);bundle=work/'sunhill-nvr-history.bundle';clone=work/'clone';temp=work/'release.tar.gz'
-        git(repo,'bundle','create',str(bundle),'main','HEAD');git(repo,'bundle','verify',str(bundle))
+        tags=git(repo,'tag','--merged',head).decode().splitlines()
+        refs=['refs/tags/'+tag for tag in tags if re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+',tag)]
+        git(repo,'bundle','create',str(bundle),'main','HEAD',*refs);git(repo,'bundle','verify',str(bundle))
         subprocess.run(['git','clone','--quiet',str(bundle),str(clone)],check=True,capture_output=True)
         if git(clone,'rev-parse','HEAD').decode().strip()!=head or git(clone,'status','--porcelain'):raise RuntimeError('Git bundle mismatch')
+        for ref in refs:
+            if git(clone,'rev-parse',ref)!=git(repo,'rev-parse',ref):raise RuntimeError('Git bundle tag mismatch: '+ref)
         git(clone,'fsck','--full');files[bundle.name]=bundle.read_bytes()
         write_tar(temp,files,version)
         with temp.open('rb') as f:os.fsync(f.fileno())

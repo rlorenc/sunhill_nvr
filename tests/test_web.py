@@ -23,6 +23,20 @@ class WebTests(unittest.TestCase):
     self.assertEqual(r['status'],'200 OK')
     cookie=next(v for k,v in r['headers'] if k=='Set-Cookie' and v.startswith('sunhill_session=')).split(';')[0]
     return cookie,json.loads(body)['csrf']
+ def test_json_rejects_ambiguous_nonstandard_truncated_and_deep_requests(self):
+    cases=[(b'{"username":"admin","username":"other","password":"x"}',None),
+           (b'{"username":"admin","password":NaN}',None),
+           (b'{"username":"admin","password":"x"}',100),
+           (b'{"x":'+b'['*2000+b'0'+b']'*2000+b'}',None)]
+    for body,length in cases:
+        with self.subTest(length=length,body=body[:60]):
+            response,_=self.call('/api/login','POST',extra={'CONTENT_LENGTH':str(len(body) if length is None else length),'wsgi.input':io.BytesIO(body)})
+            self.assertEqual(response['status'],'400 Bad Request')
+            self.assertIn(('Permissions-Policy','camera=(), geolocation=(), microphone=(self)'),response['headers'])
+ def test_permissions_policy_preserves_same_origin_microphone(self):
+    response,_=self.call('/')
+    self.assertEqual(response['status'],'200 OK')
+    self.assertIn(('Permissions-Policy','camera=(), geolocation=(), microphone=(self)'),response['headers'])
  def test_live_workspace_isolation_migration_acl_and_validation(self):
     cookie,csrf=self.login();url='/api/live-workspace'
     r,b=self.call('/api/cameras','POST',{'slug':'first','name':'First','main_url':'rtsp://192.168.1.3/main'},cookie,csrf);self.assertEqual(r['status'],'201 Created');a=json.loads(b)['id']
@@ -59,6 +73,32 @@ class WebTests(unittest.TestCase):
     self.assertEqual(self.call(url,'POST',{**base,'detection_boxes':True},viewer,vcsrf)[0]['status'],'200 OK')
     self.assertEqual(json.loads(self.call(url,cookie=viewer)[1])['workspace']['detection_boxes'],True)
     self.assertEqual(json.loads(self.call(url,cookie=cookie)[1])['workspace']['detection_boxes'],False)
+ def test_metadata_current_invalidated_after_stream_and_onvif_change(self):
+    from sunhill_nvr import object_analytics as analytics,native_capabilities
+    import time
+    cookie,csrf=self.login();url='rtsp://192.168.1.40/main'
+    _,body=self.call('/api/cameras','POST',{'slug':'native','name':'Native','main_url':url},cookie,csrf);cid=json.loads(body)['id'];endpoint=f'/api/cameras/{cid}'
+    def seed(current):
+        db=database.open_db(self.file)
+        try:
+            stamp=int(time.time()*1000);key=native_capabilities.key(db,cid)
+            analytics.snapshot(db,cid,current,stamp,[{'id':'1','kind':'person','box':[.1,.2,.3,.4]}],'onvif:test',received=stamp,expected_fingerprint=key)
+            return stamp,key
+        finally:db.close()
+    stamp,key=seed(url)
+    self.assertIn(str(cid),json.loads(self.call('/api/metadata/live',cookie=cookie)[1])['cameras'])
+    self.assertEqual(self.call(endpoint,'PATCH',{'name':'Renamed'},cookie,csrf)[0]['status'],'200 OK')
+    self.assertIn(str(cid),json.loads(self.call('/api/metadata/live',cookie=cookie)[1])['cameras'])
+    self.assertEqual(self.call(endpoint,'PATCH',{'sub_url':'rtsp://192.168.1.40/sub'},cookie,csrf)[0]['status'],'200 OK')
+    self.assertNotIn(str(cid),json.loads(self.call('/api/metadata/live',cookie=cookie)[1])['cameras'])
+    db=database.open_db(self.file)
+    try:
+        self.assertEqual(len(analytics.history(db,cid,stamp)),1)
+        with self.assertRaises(InterruptedError):analytics.snapshot(db,cid,url,stamp+1,[],'onvif:test',received=stamp+1,expected_fingerprint=key)
+    finally:db.close()
+    seed(url)
+    self.assertEqual(self.call(endpoint+'/onvif','PATCH',{'url':'http://192.168.1.40/onvif/device_service','username':'admin','password':'password'},cookie,csrf)[0]['status'],'200 OK')
+    self.assertNotIn(str(cid),json.loads(self.call('/api/metadata/live',cookie=cookie)[1])['cameras'])
  def test_metadata_api_acl_settings_and_history(self):
     from sunhill_nvr import object_analytics as analytics
     import time
@@ -1142,10 +1182,33 @@ class WebTests(unittest.TestCase):
     db=sqlite3.connect(str(self.file));db.execute("INSERT INTO recordings(relative_path,camera,local_time,duration,file_size,mtime_ns,generation) VALUES(?,?,?,?,?,?,?)",('brama/2026/11/21/190900.mp4','brama','2026-11-21T19:09:00',1,st.st_size,st.st_mtime_ns,1));rid=db.execute('SELECT last_insert_rowid()').fetchone()[0];db.execute("UPDATE recordings SET utc_first='2026-11-21T18:09:00+00:00' WHERE id=?",(rid,));db.commit();db.close()
     r,_=self.call(f'/api/recordings/{rid}/protection','POST',{},cookie,csrf);self.assertEqual(r['status'],'200 OK')
     r,body=self.call(f'/api/cameras/{cid}/recordings',cookie=cookie,extra={'QUERY_STRING':'date=2026-11-21'});self.assertTrue(json.loads(body)['recordings'][0]['protected'])
+    self.assertEqual(json.loads(self.call('/api/protected-recordings',cookie=cookie)[1])['recordings'][0]['id'],rid)
     r,_=self.call(f'/api/recordings/{rid}/protection','DELETE',None,cookie,csrf);self.assertEqual(r['status'],'200 OK')
+    self.assertEqual(json.loads(self.call('/api/protected-recordings',cookie=cookie)[1])['recordings'],[])
     r,body=self.call(f'/api/cameras/{cid}/export-protect','POST',{'start_local':'2026-11-21T19:09:00','end_local':'2026-11-21T19:09:01','start_fold':None,'end_fold':None,'gaps':'skip'},cookie,csrf)
     self.assertEqual(r['status'],'200 OK');self.assertEqual(json.loads(body)['files'],1)
     r,body=self.call(f'/api/cameras/{cid}/recordings',cookie=cookie,extra={'QUERY_STRING':'date=2026-11-21'});self.assertTrue(json.loads(body)['recordings'][0]['protected'])
+ def test_protected_recordings_list_keyset_and_download_acl(self):
+    cookie,csrf=self.login()
+    for slug in ('one','two'):
+        r,b=self.call('/api/cameras','POST',{'slug':slug,'name':slug,'main_url':'rtsp://x/test'},cookie,csrf);self.assertEqual(r['status'],'201 Created')
+    db=database.open_db(self.file);cids=dict(db.execute('SELECT slug,id FROM cameras'))
+    viewer=security.create_user(db,'protectviewer','password-for-viewer','viewer')
+    db.executemany('INSERT INTO camera_permissions(user_id,camera_id,may_download) VALUES(?,?,?)',[(viewer,cids['one'],1),(viewer,cids['two'],0)])
+    for i in range(105):
+        slug='two' if i==104 else 'one';rel=f'{slug}/2026/11/21/{i:06}.mp4'
+        db.execute('INSERT INTO recordings(relative_path,camera,local_time,duration,file_size,mtime_ns,generation) VALUES(?,?,?,?,?,?,?)',(rel,slug,'2026-11-21T19:09:00',1,10,1,1))
+        db.execute('INSERT INTO protected_files(relative_path,created_by,created_at) VALUES(?,?,?)',(rel,self.uid,123))
+    db.commit();db.close()
+    url='/api/protected-recordings'
+    r,b=self.call(url,cookie=cookie);self.assertEqual(r['status'],'200 OK');first=json.loads(b);self.assertEqual(len(first['recordings']),100);self.assertEqual(first['recordings'][0]['camera_name'],'two')
+    r,b=self.call(url,cookie=cookie,extra={'QUERY_STRING':'before='+first['next_cursor']});second=json.loads(b);self.assertEqual(len(second['recordings']),5);self.assertIsNone(second['next_cursor']);self.assertFalse({x['id'] for x in first['recordings']}&{x['id'] for x in second['recordings']})
+    self.assertEqual(self.call(url,cookie=cookie,extra={'QUERY_STRING':'before=0'})[0]['status'],'400 Bad Request')
+    r,b=self.call('/api/login','POST',{'username':'protectviewer','password':'password-for-viewer'},extra={'REMOTE_ADDR':'192.0.2.9'});vcookie=next(v for k,v in r['headers'] if k=='Set-Cookie' and v.startswith('sunhill_session=')).split(';')[0]
+    r,b=self.call(url,cookie=vcookie);self.assertEqual(r['status'],'200 OK');data=json.loads(b);self.assertTrue(all(x['camera_id']==cids['one'] for x in data['recordings']));self.assertEqual(len(data['recordings']),100)
+    r,b=self.call(url,cookie=vcookie,extra={'QUERY_STRING':'before='+data['next_cursor']});self.assertEqual(len(json.loads(b)['recordings']),4)
+    db=database.open_db(self.file);db.execute('UPDATE camera_permissions SET may_download=0 WHERE user_id=?',(viewer,));db.commit();db.close()
+    self.assertEqual(json.loads(self.call(url,cookie=vcookie)[1])['recordings'],[])
  def test_layout_and_audit_endpoints(self):
     cookie,csrf=self.login();_,body=self.call('/api/cameras','POST',{'slug':'cam','name':'Cam','main_url':'rtsp://x/test'},cookie,csrf);cid=json.loads(body)['id']
     r,body=self.call('/api/layouts','POST',{'name':'Brama','cameras':[cid]},cookie,csrf);self.assertEqual(r['status'],'201 Created');lid=json.loads(body)['id']
@@ -1463,6 +1526,18 @@ class WebTests(unittest.TestCase):
     self.assertEqual(len(events),1);self.assertEqual(events[0]['box'],payload['box']);self.assertEqual(events[0]['zone'],'Brama')
     self.assertEqual(len(json.loads(self.call('/api/events',cookie=cookie,extra={'QUERY_STRING':query})[1])['events']),2)
     self.assertEqual(self.call('/api/events',cookie=viewer,extra={'QUERY_STRING':query+'&camera='+str(ids[1])})[0]['status'],'403 Forbidden')
+ def test_native_event_overlap_midnight_and_covered_markers(self):
+    import datetime
+    from zoneinfo import ZoneInfo
+    cookie,csrf=self.login();_,body=self.call('/api/cameras','POST',{'slug':'test','name':'Test','main_url':'rtsp://x'},cookie,csrf);cid=json.loads(body)['id']
+    first=int(datetime.datetime(2026,11,28,tzinfo=ZoneInfo('Europe/Warsaw')).timestamp())
+    with database.open_db(self.file) as db:
+        for start,end,kind,source in [(first-20,first+20,'person','camera-object'),(first-30,first+30,'person','reolink'),(first-10,first+10,'vehicle','camera-object'),(first-100,first-50,'animal','reolink')]:
+            db.execute('INSERT INTO event_markers(camera_id,started_at,ended_at,event_type,source) VALUES(?,?,?,?,?)',(cid,start,end,kind,source))
+    for url in ('/api/events',f'/api/cameras/{cid}/events'):
+        response,body=self.call(url,cookie=cookie,extra={'QUERY_STRING':'date=2026-11-28'});self.assertEqual(response['status'],'200 OK')
+        events=json.loads(body)['events'];self.assertEqual({(e['type'],e['source']) for e in events},{('person','reolink'),('vehicle','camera-object')});self.assertEqual(len(events),2)
+        self.assertTrue(all(e['timestamp']<first and e['day_timestamp']==first for e in events))
  def test_event_token_has_narrow_scope_and_can_be_revoked(self):
     import datetime
     cookie,csrf=self.login();_,body=self.call('/api/cameras','POST',{'slug':'cam','name':'Cam','main_url':'rtsp://x'},cookie,csrf);cid=json.loads(body)['id']

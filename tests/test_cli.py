@@ -48,6 +48,20 @@ class CLITests(unittest.TestCase):
         with patch('sunhill_nvr.workers.MAINTENANCE_FLAG',flag),patch('sunhill_nvr.cli.workers.recorder_supervisor',return_value=worker),patch('sunhill_nvr.cli.database.open_db',side_effect=lambda *a:sqlite3.connect(':memory:')),patch('sunhill_nvr.cli.workers.storage_guard',return_value=lambda:True),patch('sunhill_nvr.cli.workers.selected_recorders',return_value={'cam'}),patch('sunhill_nvr.cli.workers.recording_space_available',return_value=True),patch('sunhill_nvr.cli.workers.update_recorder_faults'),patch('sunhill_nvr.cli.workers.update_recorder_audio'),patch('sunhill_nvr.cli.signal.signal'),patch('sunhill_nvr.cli.sleep_interruptibly',side_effect=sleep):
             recorder_loop(config)
         self.assertEqual(calls,[1,5]);worker.tick.assert_called_once();self.assertEqual(worker.tick.call_args.args[0],{'cam'})
+ def test_recorder_resumes_after_mount_guard_failure(self):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from sunhill_nvr.cli import recorder_loop
+    config=SimpleNamespace(database=Path('/unused/db'),archive=Path('/unused/archive'))
+    worker=Mock();worker.audio_observations={};calls=[];mounted=[False]
+    def sleep(interval,stopping):
+        if not mounted[0]:mounted[0]=True
+        else:stopping[0]=True
+    worker.stop_all.side_effect=lambda:calls.append('stop')
+    worker.tick.side_effect=lambda *args,**kwargs:calls.append('tick')
+    with patch('sunhill_nvr.cli.workers.writes_permitted',return_value=True),patch('sunhill_nvr.cli.workers.recorder_supervisor',return_value=worker),patch('sunhill_nvr.cli.database.open_db',side_effect=lambda *a:sqlite3.connect(':memory:')),patch('sunhill_nvr.cli.workers.storage_guard',return_value=lambda:mounted[0]),patch('sunhill_nvr.cli.workers.selected_recorders',return_value={'cam'}),patch('sunhill_nvr.cli.workers.recording_space_available',return_value=True),patch('sunhill_nvr.cli.workers.update_recorder_faults'),patch('sunhill_nvr.cli.workers.update_recorder_audio'),patch('sunhill_nvr.cli.signal.signal'),patch('sunhill_nvr.cli.sleep_interruptibly',side_effect=sleep):
+        recorder_loop(config)
+    self.assertEqual(calls,['stop','tick','stop']);self.assertEqual(worker.tick.call_args.args[0],{'cam'});self.assertTrue(worker.tick.call_args.kwargs['mount_check']())
  def test_export_does_not_cleanup_if_maintenance_begins_during_job_check(self):
     from types import SimpleNamespace
     with tempfile.TemporaryDirectory() as t:

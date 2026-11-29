@@ -19,6 +19,8 @@ class StatisticsTests(unittest.TestCase):
         run=Mock(return_value=SimpleNamespace(returncode=0,stdout=json.dumps(payload).encode()))
         result=stats.sample('cam',run=run)
         self.assertEqual(result['fps'],30);self.assertEqual(result['video_bitrate'],3150000)
+        self.assertEqual(result['packet_count'],60);self.assertEqual(result['sample_span_seconds'],2);self.assertEqual(result['video_packets_per_second'],30)
+        self.assertIsNone(result['packet_loss_pct']);self.assertIsNone(result['end_to_end_latency_ms']);self.assertEqual(result['transport'],'rtsp/tcp')
         self.assertEqual(run.call_args.args[0][-1],'rtsp://127.0.0.1:8554/cam')
         self.assertIsNone(stats.sample('cam',run=Mock(return_value=SimpleNamespace(returncode=1,stdout=b''))))
         with self.assertRaises(ValueError):stats.sample('cam?x=1',run=run)
@@ -56,7 +58,8 @@ class StatisticsTests(unittest.TestCase):
     def test_metadata_fallback_after_packet_timeout(self):
         payload={'streams':[{'codec_name':'h264','width':1920,'height':1080,'avg_frame_rate':'25/1'}]}
         run=Mock(side_effect=[subprocess.TimeoutExpired('ffprobe',8),SimpleNamespace(returncode=0,stdout=json.dumps(payload).encode())])
-        self.assertEqual(stats.sample('cam',run=run),{'codec':'h264','width':1920,'height':1080,'fps':25,'video_bitrate':None})
+        result=stats.sample('cam',run=run,monotonic=iter([0,2,3]).__next__)
+        self.assertEqual(result,{'codec':'h264','width':1920,'height':1080,'fps':25,'video_bitrate':None,'packet_count':None,'sample_span_seconds':None,'video_packets_per_second':None,'packet_loss_pct':None,'end_to_end_latency_ms':None,'transport':'rtsp/tcp','probe_elapsed_ms':1000,'sample_kind':'metadata'})
         self.assertNotIn('-show_packets',run.call_args.args[0])
     def test_independent_profile_budget_and_last_good(self):
         profile={'codec':'h264','width':1920,'height':1080,'fps':25,'video_bitrate':3000000}
@@ -77,3 +80,21 @@ class StatisticsTests(unittest.TestCase):
         ticks=iter([0,0,20]);stats.refresh(self.db,inspect=lambda alias:profile,clock=lambda:self.now+2000,monotonic=lambda:next(ticks),budget=30)
         cached=stats._cached(self.db,1);self.assertEqual(cached['sub_checked_at'],self.now)
         self.assertEqual(stats._profile_status(cached,'sub',self.now+2000,1800)[1],'last_known')
+
+    def test_native_diagnostics_only_confirmed_current_configuration(self):
+        from sunhill_nvr import native_capabilities,device_diagnosis
+        native_capabilities.record(self.db,1,{'person','boxes','baichuan_sub_boxes'})
+        row=self.db.execute(device_diagnosis.TARGET_SQL,(1,)).fetchone()
+        device_diagnosis.store(self.db,1,row,{'partial':False},self.now)
+        self.db.execute("INSERT INTO camera_metadata_status VALUES(1,'active',?)",(self.now*1000,))
+        self.db.execute("INSERT INTO camera_metadata_latest VALUES(1,?,?,'[]','native:baichuan:sub:123')",(self.now*1000,self.now*1000));self.db.commit()
+        data=stats.native_diagnostics(self.db,1,True,self.now)
+        self.assertEqual(data['discovery'],'confirmed');self.assertEqual(data['metadata_transport'],'baichuan/sub');self.assertIn('person',data['confirmed'])
+        self.assertEqual(stats.native_diagnostics(self.db,1,True,self.now+4)['metadata_state'],'last_known')
+        self.assertIsNone(stats.native_diagnostics(self.db,1,True,self.now+60)['metadata_transport'])
+        self.db.execute('UPDATE camera_metadata_latest SET received_ms=?',(self.now*1000+500,))
+        self.db.execute('UPDATE camera_metadata_status SET checked_ms=?',(self.now*1000+500,));self.db.commit()
+        self.assertEqual(stats.native_diagnostics(self.db,1,True,self.now)['metadata_transport'],'baichuan/sub')
+        self.db.execute("UPDATE camera_details SET main_url='rtsp://cam/changed' WHERE camera_id=1");self.db.commit()
+        data=stats.native_diagnostics(self.db,1,True,self.now+60)
+        self.assertEqual(data['discovery'],'pending');self.assertEqual(data['confirmed'],[])

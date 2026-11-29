@@ -26,7 +26,7 @@ class AnalyticsTests(unittest.TestCase):
         plate={'id':'2','kind':'plate','box':[.1,.2,.3,.4]}
         self.assertTrue(a.snapshot(self.db,1,self.url,2000,[plate],'cam',received=2000));self.assertNotIn('plate',caps.supported(self.db,1))
         plate['plate_number']='KR12345';self.assertTrue(a.snapshot(self.db,1,self.url,3000,[plate],'cam',received=3000));self.assertIn('plate',caps.supported(self.db,1))
-        self.assertEqual(self.db.execute('SELECT event_type,source FROM event_markers').fetchall(),[('plate','camera-plate')])
+        self.assertEqual(self.db.execute('SELECT event_type,source FROM event_markers').fetchall(),[('person','camera-object'),('plate','camera-plate')])
         self.db.execute("UPDATE camera_details SET main_url='rtsp://192.168.1.3/main' WHERE camera_id=1");self.db.commit();self.assertEqual(caps.supported(self.db,1),set())
     def test_reject_local_mode_and_spatial_rules(self):
         for invalid in ({'enabled':True,'rules':[],'source_mode':'local'},{'enabled':True,'rules':[{'type':'line_cross'}]}):
@@ -40,3 +40,41 @@ class AnalyticsTests(unittest.TestCase):
             stop=threading.Event();cfg=SimpleNamespace(database=path)
             with patch('sunhill_nvr.onvif_metadata.Client',side_effect=OSError('no metadata')),patch.object(stop,'wait',side_effect=lambda *_:stop.set()),patch('subprocess.Popen',side_effect=AssertionError('decoder invoked')):
                 a.run_camera(cfg,1,self.url,stop)
+
+    def test_idle_heartbeat_and_immediate_transitions(self):
+        rate=a.ObservationRate();obj=[{'id':'1'}]
+        self.assertTrue(rate.due(0,[]))
+        self.assertFalse(rate.due(.2,[]))
+        self.assertFalse(rate.due(.9,[]))
+        self.assertTrue(rate.due(1,[]))
+        self.assertTrue(rate.due(1.01,obj))
+        self.assertFalse(rate.due(1.1,obj))
+        self.assertTrue(rate.due(1.22,obj))
+        self.assertTrue(rate.due(1.23,[]))
+        self.assertFalse(rate.due(2,[]))
+        self.assertTrue(rate.due(2.24,[]))
+
+    def test_capability_writes_only_new_evidence(self):
+        with self.db:caps.record(self.db,1,{'boxes','person'})
+        statements=[];self.db.set_trace_callback(statements.append)
+        with self.db:caps.record(self.db,1,{'person','boxes'})
+        self.assertFalse(any(q.upper().startswith(('INSERT','DELETE','UPDATE')) for q in statements))
+        with self.db:caps.record(self.db,1,{'animal'})
+        self.assertEqual(caps.supported(self.db,1),{'boxes','person','animal'})
+        with self.db:self.db.execute("UPDATE camera_details SET main_url='rtsp://192.168.1.3/main' WHERE camera_id=1")
+        with self.db:caps.record(self.db,1,{'motion'})
+        self.assertEqual(caps.supported(self.db,1),{'motion'})
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM camera_native_capabilities').fetchone()[0],1)
+
+    def test_live_permissions_single_query(self):
+        obj={'id':'1','kind':'person','box':[.1,.2,.3,.4]}
+        self.assertTrue(a.snapshot(self.db,1,self.url,1000,[obj],'cam',received=1000))
+        viewer=security.create_user(self.db,'viewer','password-long','viewer')
+        self.db.execute('INSERT INTO camera_permissions(user_id,camera_id,may_download) VALUES(?,?,0)',(viewer,1));self.db.commit()
+        statements=[];self.db.set_trace_callback(statements.append)
+        observation=a.live(self.db,(viewer,'viewer','viewer'),now=1100)['1']
+        self.assertEqual((observation['stamp_ms'],observation['received_ms'],observation['sampled_at_ms']),(1000,1000,1100))
+        self.assertEqual(len(statements),1)
+        self.assertEqual(a.live(self.db,None,now=1000),{})
+        with self.db:self.db.execute('UPDATE cameras SET enabled=0 WHERE id=1')
+        self.assertEqual(a.live(self.db,(self.admin,'admin','admin'),now=1000),{})

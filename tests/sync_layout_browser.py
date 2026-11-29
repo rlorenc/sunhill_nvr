@@ -26,7 +26,8 @@ with tempfile.TemporaryDirectory() as directory:
         $('sync-start').value='2026-11-27T12:00:00';
         for(const camera of cameras){const label=element('label'),input=element('input');input.type='checkbox';input.value=camera.id;input.checked=true;label.append(input,document.createTextNode(camera.name));$('sync-cameras').append(label);}
         api=async url=>url==='/api/time/resolve'?{utc:'2026-11-27T11:00:00Z'}:{recordings:url.includes('/11/recordings')?[]:[{id:Number(url.match(/cameras\\/(\\d+)/)[1]),utc_first:'2026-11-27T11:00:00Z',utc_second:null,duration:15}]};
-        window.prepare=prepareSync;window.setSyncApi=callback=>{api=callback;};void 0;''')
+        window.setBoxes=v=>{detectionBoxesVisible=v;renderDetectionBoxes();syncItems.forEach(x=>void drawSyncObjects(x));};window.prepare=prepareSync;window.syncProbe=()=>syncItems;window.setSyncApi=callback=>{api=callback;};void 0;''')
+        page.evaluate("""() => {const original=api;detectionBoxesVisible=true;api=async url=>url.includes('/metadata-history')?{frames:[{stamp_ms:Number(url.split('at_ms=')[1]),objects:[{kind:'person',id:'p',box:[.1,.1,.2,.2]}],session:'native:test'}]}:original(url)}""")
         page.evaluate('prepare()');cards=page.locator('#sync-grid .sync-card');assert cards.count()==11
         for card in cards.all():
             video=card.locator('video').bounding_box(); box=card.bounding_box(); header=card.locator('.sync-card-heading').bounding_box()
@@ -35,6 +36,10 @@ with tempfile.TemporaryDirectory() as directory:
             assert card.locator('.camera-actions').count()==0
         page.locator('#sync-play').click();page.wait_for_function("document.querySelectorAll('.sync-card-status[data-state=playing]').length===10",timeout=15000)
         assert cards.last.locator('.sync-card-status').inner_text()=='Brak nagrania'
+        page.wait_for_function("Array.from(document.querySelectorAll('#sync-grid .native-object-overlay')).slice(0,10).every(o=>!o.hidden&&o.children.length>0)")
+        assert cards.last.locator('.native-object-overlay').is_hidden()
+        page.evaluate('window.setBoxes(false)');assert page.locator('#sync-grid .detection-box:visible').count()==0
+        page.evaluate('window.setBoxes(true)')
         page.locator('#sync-pause').click();assert cards.first.locator('.sync-card-status').inner_text()=='Pauza'
         assert page.evaluate("Array.from(document.querySelectorAll('#sync-grid video')).every(v=>v.paused)")
         # All cameras share one clock, including paused seeking and gaps.
@@ -44,6 +49,7 @@ with tempfile.TemporaryDirectory() as directory:
         page.wait_for_function("Array.from(document.querySelectorAll('#sync-grid video')).slice(0,10).every(v=>v.paused&&v.currentTime<4)")
         page.locator('[data-sync-seek="60"]').click()
         page.wait_for_function("document.querySelectorAll('.sync-card-status[data-state=gap]').length===11")
+        assert page.locator('#sync-grid .detection-box:visible').count()==0
         page.locator('[data-sync-seek="-60"]').click()
         page.wait_for_function("Array.from(document.querySelectorAll('#sync-grid video')).slice(0,10).every(v=>v.paused&&v.readyState>=1&&v.currentTime<4)")
         page.locator('#sync-play').click()
@@ -60,6 +66,17 @@ with tempfile.TemporaryDirectory() as directory:
         page.locator('[data-sync-seek="-10"]').click()
         page.wait_for_function("Array.from(document.querySelectorAll('#sync-grid video')).slice(0,10).every(v=>v.paused&&v.readyState>=1&&Math.abs(v.currentTime-10)<.2)")
         assert '27.11' in page.locator('#sync-clock').inner_text()
+        # A contiguous next segment is prepared off-DOM and promoted without reopening it.
+        page.evaluate(r"""() => {window.setSyncApi(async url=>url==='/api/time/resolve'?{utc:'2026-11-27T11:00:09Z'}:{recordings:url.includes('/11/recordings')?[]:[{id:Number(url.match(/cameras\/(\d+)/)[1]),utc_first:'2026-11-27T11:00:00Z',utc_second:null,duration:15},{id:Number(url.match(/cameras\/(\d+)/)[1])+100,utc_first:'2026-11-27T11:00:15Z',utc_second:null,duration:15}]});document.getElementById('sync-start').value='2026-11-27T12:00:09';}""")
+        page.evaluate('prepare()');page.locator('#sync-play').click()
+        page.wait_for_function("document.querySelectorAll('.sync-card-status[data-state=playing]').length===10")
+        # Capture references to prepared HTMLVideoElements and verify actual promotion.
+        page.wait_for_function("window.syncProbe().filter(x=>x.standby?.video.readyState>=2).length===10",timeout=8000)
+        page.evaluate("window.preparedVideos=window.syncProbe().slice(0,10).map(x=>x.standby.video)")
+        page.wait_for_function("window.syncProbe().slice(0,10).every((x,i)=>x.video===preparedVideos[i]&&x.active===i+101)",timeout=10000)
+        page.wait_for_function("document.querySelectorAll('.sync-card-status[data-state=playing]').length===10")
+        assert page.locator('#sync-grid video').count()==11
+        page.locator('#sync-pause').click();assert page.evaluate('window.syncProbe().every(x=>!x.standby&&x.video.paused&&x.video.playbackRate===1)')
         page.set_viewport_size({'width':390,'height':844});page.wait_for_timeout(200)
         assert page.evaluate('document.documentElement.scrollWidth')<=390
         assert cards.first.bounding_box()['width']<=390

@@ -43,8 +43,8 @@ document.head.append=function(item){if(item.tagName==='SCRIPT'&&String(item.src)
 api=async(url,method,data)=>{
   if(url==='/api/me')return {id:1,username:'admin',role:'admin',timezone:'Europe/Warsaw'};
   if(url==='/api/cameras')return {cameras:window.testCameras};
-  if(url==='/api/layouts')return {layouts:[{id:1,name:'Test',cameras:window.testCameras.map(c=>c.id)}]};
-  if(url==='/api/live-workspace'){await new Promise(resolve=>setTimeout(resolve,250));return {workspace:{layout_id:1,order:window.testCameras.map(c=>c.id).reverse(),sizes:{},detection_boxes:true}};}
+  if(url==='/api/layouts'){window.layoutRequested=true;await new Promise(resolve=>setTimeout(resolve,350));window.layoutReturned=true;return {layouts:[{id:1,name:'Test',cameras:window.testCameras.map(c=>c.id)}]};}
+  if(url==='/api/live-workspace'){if(!window.layoutReturned)window.parallelWorkspace=true;await new Promise(resolve=>setTimeout(resolve,250));return {workspace:{layout_id:1,order:window.testCameras.map(c=>c.id).reverse(),sizes:{},detection_boxes:true}};}
   if(url.endsWith('/controls'))return {controls:{},talkback:false};
   if(url==='/api/metadata/live')return {cameras:{},motion:{}};
   return {};
@@ -60,6 +60,7 @@ start();
     assert page.evaluate('connections===11 && disconnects===0 && badAutoplay===0')
     assert page.locator('video-stream .native-object-overlay').count()==11
     assert page.locator('#layout-select').input_value()=='1'
+    assert page.evaluate('parallelWorkspace===true')
     first=page.locator('.camera[data-camera-id="1"]')
     assert first.locator('video-stream').evaluate('(e)=>e.sunhillBufferTarget===4.5 && e.wsURL.endsWith("cam1_sub")')
     first.locator('video-stream').dblclick();first.locator('video-stream').dblclick()
@@ -79,6 +80,24 @@ start();
     assert not errors,errors
     page.close();page,errors=fresh_page();page.wait_for_function('document.querySelectorAll("#cameras video-stream").length===11');page.wait_for_timeout(350)
     assert page.evaluate('connections===11 && disconnects===0 && badAutoplay===0')
+    for width,height in ((320,640),(390,844),(820,1180),(1590,960)):
+        page.set_viewport_size({'width':width,'height':height})
+        page.wait_for_timeout(100)
+        assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1'),width
+        page.locator('#signed-in-user').click()
+        assert page.locator('#account-options').is_visible()
+        page.keyboard.press('Escape')
+        assert page.locator('#account-options').is_hidden()
+        assert page.locator('#signed-in-user').evaluate('(el)=>document.activeElement===el')
+        page.locator('#signed-in-user').click()
+        page.locator('#show-cameras').focus()
+        assert page.locator('#account-options').is_hidden()
+        page.locator('#signed-in-user').click()
+        page.locator('#show-settings').click()
+        assert page.locator('#settings-view').is_visible()
+        assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1'),width
+        page.locator('#show-cameras').click()
+        assert page.locator('#account-options').is_hidden()
     assert not errors,errors
     browser.close()
 print('Chromium live startup: 11 connections once, restored layout, muted before connect, overlay, resize, targeted recovery, refresh/reload OK')

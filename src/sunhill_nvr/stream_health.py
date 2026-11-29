@@ -26,7 +26,7 @@ def probe(slug: str, *, run=subprocess.run, timeout: int=12, port: int=8554) -> 
     if not isinstance(slug,str) or not SLUG.fullmatch(slug):raise ValueError('invalid camera')
     if type(port) is not int or not 1<=port<=65535:raise ValueError('invalid gateway port')
     args=['/usr/bin/ffmpeg','-hide_banner','-loglevel','error','-nostdin','-abort_on','empty_output',
-          '-rtsp_transport','tcp','-i',f'rtsp://127.0.0.1:{port}/{slug}',
+          '-rtsp_transport','tcp','-threads','1','-i',f'rtsp://127.0.0.1:{port}/{slug}',
           '-map','0:v:0','-frames:v','1','-an','-f','null','-']
     try:
         result=run(args,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=timeout)

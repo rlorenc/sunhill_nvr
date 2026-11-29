@@ -45,3 +45,13 @@ class ArchiveMetadataTests(unittest.TestCase):
         objects=[{'id':str(i),'kind':'person','box':[.1,.1,.1,.1]} for i in range(150)]
         self.assertTrue(a.snapshot(self.db,1,'rtsp://192.168.1.2/main',100000000,objects,'test',received=100000000))
         self.assertEqual(len(next(f for f in a.history(self.db,1,100000000) if f['stamp_ms']==100000000)['objects']),150)
+
+    def test_no_index_scan_for_camera_without_eligible_metadata(self):
+        with self.db:
+            self.db.execute('DELETE FROM camera_metadata_history WHERE camera_id=2')
+            self.db.execute("INSERT INTO recordings VALUES(3,'other/a.mp4','other','1970-01-01',?,NULL,100,1,1,1)",(iso(100),))
+        statements=[];self.db.set_trace_callback(statements.append)
+        m.reconcile(self.db,guard=lambda:True,complete=True,now=100000)
+        queries=[q for q in statements if 'SELECT utc_first,utc_second,duration FROM recordings' in q]
+        self.assertEqual(len(queries),1)
+        self.assertIn("'cam'",queries[0])

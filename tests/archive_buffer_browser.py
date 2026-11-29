@@ -39,6 +39,22 @@ with tempfile.TemporaryDirectory() as directory:
         assert page.evaluate('document.fullscreenElement?.id==="archive-stage"')
         page.locator('#archive-exit-fullscreen').click();page.wait_for_function('!document.fullscreenElement')
         page.evaluate('archiveTest.clear()');assert page.evaluate('archiveTest.count()===0 && document.querySelectorAll("#archive-stage video").length===1')
+        # Protection has its own stripe and does not replace recording/event colours.
+        page.evaluate("code=>runArchiveTest(code)","records[0].protected=true;eventMarkers=[{id:1,timestamp:1795608002,type:'person'}];renderTimeline()")
+        assert page.locator('#timeline-track .timeline-segment').count()==1
+        assert page.locator('#timeline-track .timeline-protected').count()==1
+        assert page.locator('#timeline-track .timeline-event[data-kind=person]').count()==1
+        # Global list is paginated, and unprotect uses the existing audited DELETE endpoint.
+        page.evaluate("code=>runArchiveTest(code)","""cameras=[activeCamera];window.protectionCalls=[];window.confirm=()=>true;
+        window.protectionRows=[{id:1,camera_id:1,camera_name:'Test',local_time:'2026-11-25T13:00:00',utc_first:'2026-11-25T12:00:00Z',utc_second:null,duration:4,bytes:1024},{id:2,camera_id:1,camera_name:'Test',local_time:'2026-11-25T13:00:04',utc_first:'2026-11-25T12:00:04Z',utc_second:null,duration:4,bytes:1024}];
+        api=async(url,method)=>{protectionCalls.push([url,method]);if(method==='DELETE'){protectionRows=protectionRows.filter(r=>r.id!==1);records[0].protected=false;return {protected:false};}if(url.includes('protected-recordings'))return url.includes('before=')?{recordings:protectionRows.slice(1),next_cursor:null}:{recordings:protectionRows.slice(0,1),next_cursor:protectionRows.length>1?'1':null};if(url.includes('/recordings?'))return {recordings:records,next_cursor:null};if(url.includes('/events?'))return {events:[],next_cursor:null};return {days:[]};};
+        $('protected-panel').open=true;""")
+        page.wait_for_function("document.querySelectorAll('#protected-list .recording-row').length===1")
+        page.locator('#protected-more').click();page.wait_for_function("document.querySelectorAll('#protected-list .recording-row').length===2")
+        page.locator('#protected-list').get_by_role('button',name='Usuń ochronę').first.click()
+        page.wait_for_function("document.querySelectorAll('#protected-list .recording-row').length===1 && document.querySelectorAll('#timeline-track .timeline-protected').length===0")
+        assert page.evaluate("protectionCalls.some(([url,method])=>url==='/api/recordings/1/protection'&&method==='DELETE')")
+        page.evaluate("code=>runArchiveTest(code)","$('protected-panel').open=false")
         # Only supplied coordinates at the observation time are drawn, never a fabricated box.
         page.evaluate("code=>runArchiveTest(code)","eventMarkers=[{id:99,timestamp:1795608002,type:'person',source:'reolink',box:[0.1,0.2,0.3,0.4]}];drawDetectionOverlay($('archive-player'),1795608002)")
         assert page.locator('#archive-detection-overlay .detection-box').count()==1

@@ -123,6 +123,7 @@ class Application:
         websocket_origin='ws://'+origin[7:] if origin.startswith('http://') else self.websocket_origin
         headers=[('X-Content-Type-Options','nosniff'),('X-Frame-Options','DENY'),
                  ('Referrer-Policy','no-referrer'),('Cache-Control','no-store'),
+                 ('Permissions-Policy','camera=(), geolocation=(), microphone=(self)'),
                  ('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self' "+websocket_origin+"; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")]
         db=None
         try:
@@ -980,6 +981,7 @@ class Application:
                 with db:
                     db.execute('BEGIN IMMEDIATE')
                     self.current_admin(db,token)
+                    old_target=native_capabilities.key(db,cid)
                     current=db.execute('SELECT onvif_password,onvif_auth FROM camera_details WHERE camera_id=?',(cid,)).fetchone()
                     if not current:raise APIError('404 Not Found','Nie znaleziono kamery')
                     target=data['url'];username=data.get('username','');password=data.get('password') or current[0] or '';auth=data.get('auth_mode',current[1])
@@ -990,6 +992,7 @@ class Application:
                         from .onvif_time import validate_endpoint
                         validate_endpoint(target)
                     db.execute('UPDATE camera_details SET onvif_url=?,onvif_username=?,onvif_password=?,onvif_auth=?,clock_offset=NULL,clock_checked=NULL,clock_error=NULL WHERE camera_id=?',(target or None,username,password,auth,cid))
+                    if native_capabilities.key(db,cid)!=old_target:object_analytics.clear_current(db,cid)
                     db.execute('DELETE FROM system_health WHERE name=?',('clock:'+str(cid),))
                     if db.execute("DELETE FROM pending_notifications WHERE camera_id=? AND (origin='onvif' OR (origin='' AND state IN ('clock_unavailable','clock_ok')))",(cid,)).rowcount:
                         health_service.invalidate_delivery(db)
@@ -1050,6 +1053,7 @@ class Application:
                 if not camera.enabled or camera.recording=='none':clear_audio_status(db,camera.slug)
                 if camera.main_url!=row[2] or camera.sub_url!=row[3] or camera.enabled!=bool(row[5]):
                     camera_statistics.clear(db,cid)
+                    object_analytics.clear_current(db,cid)
                 if camera.main_url!=row[2] or camera.enabled!=bool(row[5]):
                     db.execute('DELETE FROM stream_health WHERE camera_id=?',(cid,))
                 if camera.enabled!=bool(row[5]):
@@ -1241,17 +1245,17 @@ class Application:
                 cursor=archive_cursor(params.get('cursor',[None])[0],event=True)
             except (ValueError,OverflowError):raise APIError('400 Bad Request','Nieprawidłowy filtr zdarzeń')
             if cid is not None and not security.may_access(db,user,cid):raise APIError('403 Forbidden','Odmowa dostępu')
-            rows=db.execute('''SELECT e.id,e.started_at,e.event_type,e.ended_at,e.source,e.zone,e.box_json,c.id,c.name
-                FROM event_markers e JOIN cameras c ON c.id=e.camera_id WHERE e.started_at>=? AND e.started_at<?
-                AND e.event_type NOT IN ('package','line_cross','intrusion','abandoned') AND e.source NOT IN ('nvr-motion','nvr-tamper','nvr-plate') AND e.source NOT LIKE 'local-rule:%' AND (? IS NULL OR c.id=?) AND (?='' OR e.event_type=?) AND (?='admin' OR EXISTS(SELECT 1 FROM camera_permissions p WHERE p.user_id=? AND p.camera_id=c.id))
+            rows=db.execute(f'''SELECT e.id,e.started_at,e.event_type,e.ended_at,e.source,e.zone,e.box_json,c.id,c.name
+                FROM event_markers e JOIN cameras c ON c.id=e.camera_id WHERE (e.started_at>=? OR COALESCE(e.ended_at,e.last_seen,e.started_at)>=?) AND e.started_at<?
+                AND e.event_type NOT IN ('package','line_cross','intrusion','abandoned') AND e.source NOT IN ('nvr-motion','nvr-tamper','nvr-plate') AND e.source NOT LIKE 'local-rule:%' AND {camera_events.VISIBLE_EVENT_SQL} AND (? IS NULL OR c.id=?) AND (?='' OR e.event_type=?) AND (?='admin' OR EXISTS(SELECT 1 FROM camera_permissions p WHERE p.user_id=? AND p.camera_id=c.id))
                 AND (? IS NULL OR e.started_at<? OR (e.started_at=? AND e.id<?)) ORDER BY e.started_at DESC,e.id DESC LIMIT 201''',
-                (first,last,cid,cid,kind,kind,user[2],user[0],cursor[0] if cursor else None,cursor[0] if cursor else 0,cursor[0] if cursor else 0,cursor[1] if cursor else 0)).fetchall()
+                (first,first,last,cid,cid,kind,kind,user[2],user[0],cursor[0] if cursor else None,cursor[0] if cursor else 0,cursor[0] if cursor else 0,cursor[1] if cursor else 0)).fetchall()
             more=len(rows)>200;rows=rows[:200]
             from .timeline import utc_candidates
             def fold_for(timestamp):
                 local=datetime.fromtimestamp(timestamp,timezone.utc).astimezone(zone)
                 return local.fold if len(utc_candidates(local.replace(tzinfo=None),zone))==2 else None
-            return '200 OK',{'events':[{'id':r[0],'timestamp':r[1],'type':r[2],'ended_at':r[3],'source':r[4],'zone':r[5],'box':json.loads(r[6]) if r[6] else None,'camera_id':r[7],'camera_name':r[8],'fold':fold_for(r[1])} for r in rows], 'next_cursor':f'{rows[-1][1]}|{rows[-1][0]}' if more else None},[]
+            return '200 OK',{'events':[{'id':r[0],'timestamp':r[1],'type':r[2],'ended_at':r[3],'source':r[4],'zone':r[5],'box':json.loads(r[6]) if r[6] else None,'camera_id':r[7],'camera_name':r[8],'fold':fold_for(max(first,r[1])),**({'day_timestamp':first} if r[1]<first else {})} for r in rows], 'next_cursor':f'{rows[-1][1]}|{rows[-1][0]}' if more else None},[]
         match=re.fullmatch(r'/api/cameras/([1-9][0-9]{0,9})/events',url)
         if match and method=='GET':
             from datetime import date,datetime,timedelta,timezone
@@ -1267,16 +1271,16 @@ class Application:
                 first=int(datetime.combine(day,datetime.min.time(),tzinfo=zone).timestamp())
                 last=int(datetime.combine(day+timedelta(days=1),datetime.min.time(),tzinfo=zone).timestamp())
             except ValueError:raise APIError('400 Bad Request','Nieprawidłowa data')
-            rows=db.execute("SELECT id,started_at,event_type,ended_at,source,zone,box_json FROM event_markers WHERE camera_id=? AND started_at>=? AND started_at<? AND event_type NOT IN ('package','line_cross','intrusion','abandoned') AND source NOT IN ('nvr-motion','nvr-tamper','nvr-plate') AND source NOT LIKE 'local-rule:%' AND (? IS NULL OR started_at>? OR (started_at=? AND id>?)) ORDER BY started_at,id LIMIT ?",
-                            (cid,first,last,cursor[0] if cursor else None,cursor[0] if cursor else 0,cursor[0] if cursor else 0,cursor[1] if cursor else 0,ARCHIVE_PAGE_SIZE+1)).fetchall()
+            rows=db.execute(f"SELECT e.id,e.started_at,e.event_type,e.ended_at,e.source,e.zone,e.box_json FROM event_markers e WHERE e.camera_id=? AND (e.started_at>=? OR COALESCE(e.ended_at,e.last_seen,e.started_at)>=?) AND e.started_at<? AND e.event_type NOT IN ('package','line_cross','intrusion','abandoned') AND e.source NOT IN ('nvr-motion','nvr-tamper','nvr-plate') AND e.source NOT LIKE 'local-rule:%' AND {camera_events.VISIBLE_EVENT_SQL} AND (? IS NULL OR started_at>? OR (started_at=? AND id>?)) ORDER BY started_at,id LIMIT ?",
+                            (cid,first,first,last,cursor[0] if cursor else None,cursor[0] if cursor else 0,cursor[0] if cursor else 0,cursor[1] if cursor else 0,ARCHIVE_PAGE_SIZE+1)).fetchall()
             more=len(rows)>ARCHIVE_PAGE_SIZE;rows=rows[:ARCHIVE_PAGE_SIZE]
             next_cursor=f'{rows[-1][1]}|{rows[-1][0]}' if more else None
             from .timeline import utc_candidates
             events=[]
             for identifier,timestamp,kind,ended,source,zone_name,box in rows:
-                local=datetime.fromtimestamp(timestamp,timezone.utc).astimezone(zone)
+                local=datetime.fromtimestamp(max(first,timestamp),timezone.utc).astimezone(zone)
                 fold=local.fold if len(utc_candidates(local.replace(tzinfo=None),zone))==2 else None
-                events.append({'id':identifier,'timestamp':timestamp,'type':kind,'fold':fold,'ended_at':ended,'source':source,'zone':zone_name,'box':json.loads(box) if box else None})
+                events.append({'id':identifier,'timestamp':timestamp,'type':kind,'fold':fold,'ended_at':ended,'source':source,'zone':zone_name,'box':json.loads(box) if box else None,**({'day_timestamp':first} if timestamp<first else {})})
             return '200 OK',{'events':events,'next_cursor':next_cursor},[]
         match=re.fullmatch(r'/api/recordings/([1-9][0-9]{0,12})/motion-search',url)
         if match and method=='POST':
@@ -1330,6 +1334,22 @@ class Application:
                 raise APIError('403 Forbidden','Odmowa dostępu')
             extra=[('Content-Disposition',f'attachment; filename="sunhill-{rid}.jpg"')] if download=='1' else []
             return '200 OK',ImageBody(data),extra
+        if url=='/api/protected-recordings' and method=='GET':
+            params=parse_qs(environ.get('QUERY_STRING',''),keep_blank_values=True)
+            if set(params)-{'before'} or any(len(v)!=1 for v in params.values()):
+                raise APIError('400 Bad Request','Nieprawidłowa strona nagrań')
+            before=params.get('before',[None])[0]
+            if before is not None and not re.fullmatch(r'[1-9][0-9]{0,12}',before):
+                raise APIError('400 Bad Request','Nieprawidłowa strona nagrań')
+            rows=db.execute("""SELECT r.id,c.id,c.name,r.local_time,r.utc_first,r.utc_second,
+                r.duration,r.file_size,p.created_at FROM protected_files p
+                JOIN recordings r ON r.relative_path=p.relative_path JOIN cameras c ON c.slug=r.camera
+                WHERE (? IS NULL OR r.id<?) AND (?='admin' OR EXISTS(
+                  SELECT 1 FROM camera_permissions a WHERE a.camera_id=c.id AND a.user_id=? AND a.may_download=1))
+                ORDER BY r.id DESC LIMIT 101""",(before,int(before) if before else 0,user[2],user[0])).fetchall()
+            more=len(rows)>100;rows=rows[:100]
+            return '200 OK',{'recordings':[dict(zip(('id','camera_id','camera_name','local_time','utc_first','utc_second','duration','bytes','protected_at'),r)) for r in rows],
+                'next_cursor':str(rows[-1][0]) if more else None},[]
         match=re.fullmatch(r'/api/recordings/([1-9][0-9]{0,12})/protection',url)
         if match and method in ('POST','DELETE'):
             rid=int(match.group(1))
@@ -1486,8 +1506,24 @@ class Application:
         try:length=int(environ.get('CONTENT_LENGTH','0'))
         except ValueError:raise APIError('400 Bad Request','Nieprawidłowa długość żądania')
         if length<=0 or length>maximum:raise APIError('413 Payload Too Large','Nieprawidłowa długość żądania')
+        def unique_object(pairs):
+            result={}
+            for key,value in pairs:
+                if key in result:raise ValueError('duplicate JSON key')
+                result[key]=value
+            return result
+        def reject_constant(value):
+            raise ValueError('non-standard JSON constant')
         try:
-            data=json.loads(environ['wsgi.input'].read(length))
-        except (UnicodeDecodeError,ValueError,KeyError):raise APIError('400 Bad Request','Nieprawidłowy JSON')
+            raw=environ['wsgi.input'].read(length)
+            if len(raw)!=length:raise ValueError('truncated JSON body')
+            data=json.loads(raw,object_pairs_hook=unique_object,parse_constant=reject_constant)
+            pending=[(data,0)]
+            while pending:
+                value,depth=pending.pop()
+                if depth>64:raise ValueError('JSON nesting limit')
+                if isinstance(value,dict):pending.extend((item,depth+1) for item in value.values())
+                elif isinstance(value,list):pending.extend((item,depth+1) for item in value)
+        except (UnicodeDecodeError,ValueError,KeyError,RecursionError):raise APIError('400 Bad Request','Nieprawidłowy JSON')
         if not isinstance(data,dict):raise APIError('400 Bad Request','Wymagany obiekt JSON')
         return data

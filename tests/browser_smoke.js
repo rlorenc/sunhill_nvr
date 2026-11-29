@@ -127,10 +127,10 @@ eval(code+`
   const preparing=prepareSync();stopSync();finishRequest({recordings:[]});await preparing;
   if(syncItems.length||$('sync-grid').children.length)throw new Error('stale sync request repopulated view');
   let played=false;const video=node();video.play=()=>{played=true;return Promise.resolve();};
-  syncItems=[{video,status:node(),records:[{id:31,local_time:'2026-11-21T12:00:00',utc_first:'2026-11-21T11:00:00Z',duration:60,utc_second:null}],active:null}];
+  syncItems=[{video,overlay:node(),status:node(),records:[{id:31,local_time:'2026-11-21T12:00:00',utc_first:'2026-11-21T11:00:00Z',duration:60,utc_second:null}],active:null}];
   syncDay='2026-11-21';syncPlaying=true;syncBase=Date.parse('2026-11-21T11:00:00Z')/1000;syncStarted=0;tickSync();pauseSync();video.listeners.loadedmetadata();
   if(played)throw new Error('paused synchronized player resumed on delayed metadata');
-  const nextVideo=node(),nextStatus=node();syncItems=[{id:1,video:nextVideo,status:nextStatus,records:[previous],active:null}];
+  const nextVideo=node(),nextStatus=node();syncItems=[{id:1,video:nextVideo,overlay:node(),status:nextStatus,records:[previous],active:null}];
   syncDay='2026-11-21';syncPlaying=true;syncBase=Date.parse('2026-11-21T23:00:00Z')/1000;syncStarted=0;
   api=async()=>({recordings:[following]});await loadSyncDay('2026-11-22');tickSync();
   if(syncDay!=='2026-11-22'||!nextVideo.src.endsWith('/12/file'))throw new Error('synchronized midnight transition failed');
@@ -425,7 +425,7 @@ eval(code+`
   $('manage-cameras').querySelectorAll=()=>[statsCard];
   api=async()=>({cameras:{'1':{main:{width:2560,height:1440,fps:30,codec:'h264',video_bitrate:3145000},sub:null,sub_configured:true,bytes_24h:34000000000,files_24h:288,full_day:true,files:300,bytes:36000000000,health:'recording',gaps:0,gap_seconds:0,covered_seconds:86400}},disk:{free_bytes:1000000000000,active_bytes_24h:34000000000,forecast_ready:true,retention_days:30,days_until_reserve:28}});
   await refreshCameraStatistics(adminRefreshGeneration);
-  if(!statsPanel.children[0].children[1].textContent.includes('2560 × 1440 · 30 FPS · H264 · 3.15 Mb/s')||$('overview-retention').textContent!=='30.0 dni')throw new Error('camera statistics failed to render');
+  if(!statsPanel.children[0].children[1].textContent.includes('2560 × 1440 · 30 FPS (deklarowane) · H264 · 3.15 Mb/s')||$('overview-retention').textContent!=='30.0 dni')throw new Error('camera statistics failed to render');
   $('manage-cameras').querySelectorAll=()=>[];me=savedMe;
   const freshStorage={archive:'/new',exports:'/exports',staging:'/stage',change_pending:false,change_status:{state:'done',request_id:'new-id',message:'Zapisano'}};
   storageDirty=true;$('archive-form').elements.archive.value='/draft';renderStorage(freshStorage);

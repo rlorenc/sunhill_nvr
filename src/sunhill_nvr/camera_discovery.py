@@ -126,7 +126,7 @@ def profiles(ip,username,password,mode,port=80):
 
 def probe(url):
     try:
-        p=subprocess.run(['/usr/bin/ffprobe','-v','error','-rtsp_transport','tcp','-timeout','2500000','-analyzeduration','1000000','-probesize','131072','-select_streams','v:0','-show_entries','stream=codec_name,width,height','-of','json',url],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=4,check=True)
+        p=subprocess.run(['/usr/bin/ffprobe','-v','error','-rtsp_transport','tcp','-timeout','2500000','-analyzeduration','1000000','-probesize','131072','-select_streams','v:0','-show_entries','stream=codec_name,width,height','-of','json','-/i','/dev/stdin'],input=url.encode('utf-8'),stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=4,check=True)
         streams=json.loads(p.stdout).get('streams',[])
         return bool(streams and streams[0].get('codec_name') and streams[0].get('width',0)>0 and streams[0].get('height',0)>0)
     except (OSError,ValueError,subprocess.SubprocessError,TypeError):return False

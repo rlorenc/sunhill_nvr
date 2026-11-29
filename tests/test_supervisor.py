@@ -211,6 +211,30 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual((archive/'cam/2026/11/21/130000.mp4').read_bytes(),b'no sound')
         sound=day/'20261121T130500.mp4';sound.write_bytes(b'with sound');os.utime(sound,(200,200))
         worker.tick({'cam'},now+2);self.assertTrue(worker.audio_observations['cam'][1])
+ def test_mount_disappearing_during_codec_probe_blocks_spawn_and_recovers(self):
+    with tempfile.TemporaryDirectory() as t:
+        root=Path(t);stage=root/'stage';archive=root/'archive';stage.mkdir();archive.mkdir();valid=[True];attempts=[]
+        def probe(slug):valid[0]=False;return 'h264'
+        worker=Supervisor(stage,archive,active=lambda p:False,spawn=lambda cmd:(attempts.append(cmd) or FakeProcess()),codec_probe=probe)
+        with self.assertRaisesRegex(RuntimeError,'storage changed'):worker.tick({'cam'},100,mount_check=lambda:valid[0])
+        self.assertEqual(attempts,[]);self.assertEqual(list(stage.iterdir()),[])
+        valid[0]=True;worker.codec_probe=lambda slug:'h264';worker.tick({'cam'},105,mount_check=lambda:valid[0]);self.assertEqual(len(attempts),1)
+ def test_mount_disappearing_during_inspection_keeps_staged_file(self):
+    with tempfile.TemporaryDirectory() as t:
+        root=Path(t);stage=root/'stage';archive=root/'archive';stage.mkdir();archive.mkdir();valid=[True]
+        def inspect(path):valid[0]=False;return {}
+        worker=Supervisor(stage,archive,active=lambda p:False,spawn=lambda cmd:FakeProcess(),inspect=inspect)
+        now=dt.datetime(2026,11,21,12,tzinfo=dt.timezone.utc).timestamp();worker.tick({'cam'},now,mount_check=lambda:valid[0])
+        source=stage/'cam'/worker.running['cam'].session/'2026/11/21/20261121T130000.mp4';source.write_bytes(b'video')
+        with self.assertRaisesRegex(RuntimeError,'storage changed'):worker.tick({'cam'},now+1,mount_check=lambda:valid[0])
+        self.assertTrue(source.exists());self.assertEqual(list(archive.rglob('*.mp4')),[])
+        valid[0]=True;worker.inspect=lambda p:{};worker.tick({'cam'},now+5,mount_check=lambda:valid[0]);self.assertFalse(source.exists());self.assertEqual(len(list(archive.rglob('*.mp4'))),1)
+ def test_planned_disk_space_pause_does_not_increase_failure_backoff(self):
+    with tempfile.TemporaryDirectory() as t:
+        root=Path(t);stage=root/'stage';archive=root/'archive';stage.mkdir();archive.mkdir();worker=Supervisor(stage,archive,active=lambda p:False,spawn=lambda cmd:FakeProcess(),inspect=lambda p:{})
+        worker.tick({'cam'},100);old=worker.running['cam'];worker.failures['cam']=5
+        worker.tick(set(),101,configured_cameras={'cam'});self.assertTrue(old.process.stopped);self.assertEqual(worker.failures['cam'],5);self.assertNotIn('cam',worker.next_attempt)
+        worker.tick({'cam'},102);self.assertIn('cam',worker.running);self.assertIsNot(worker.running['cam'],old)
  def test_spawn_failure_retries_with_backoff(self):
     with tempfile.TemporaryDirectory() as t:
         root=Path(t);stage=root/'stage';archive=root/'archive';stage.mkdir();archive.mkdir();attempts=[]
