@@ -1948,22 +1948,9 @@ $('upgrade-form').addEventListener('submit',async(event)=>{
 $('rollback-form')?.addEventListener('submit',async event=>{event.preventDefault();const form=event.target,button=form.querySelector('button');if(!form.elements.confirm.checked||!form.elements.point.value)return;button.disabled=true;try{await api('/api/updates','POST',{restore_point:form.elements.point.value,expected:form.dataset.version,confirm:true});form.elements.confirm.checked=false;watchUpgrade();await refreshUpgradeStatus();notify('Przywrócenie wersji oczekuje na wykonanie.');}catch(error){notify(error.message,'error');button.disabled=false;}});
 let syncItems=[],syncTimer=null,syncSeconds=0,syncStarted=0,syncBase=0,syncPlaying=false,syncDay='',syncGeneration=0,syncLoading=null;
 function setSyncSeekEnabled(enabled){for(const button of document.querySelectorAll('[data-sync-seek]'))button.disabled=!enabled;}
-function discardSyncBuffer(item){
-  if(!item.standby)return;const video=item.standby.video;item.standby=null;video.pause();video.removeAttribute('src');video.load();
-}
 function resetSyncMedia(item){
   item.overlay.hidden=true;item.metadataCache=null;
-  discardSyncBuffer(item);item.request=(item.request||0)+1;item.active=null;item.video.pause();item.video.removeAttribute('src');item.video.load?.();item.video.playbackRate=1;
-}
-function warmSyncNext(item,record,now){
-  if(!syncPlaying||!record.utc_first||record.utc_second){discardSyncBuffer(item);return;}
-  const end=Date.parse(record.utc_first)/1000+record.duration;
-  if(end-now>8||end<=now||cameraDay(end*1000)!==syncDay){discardSyncBuffer(item);return;}
-  const next=item.records.find(r=>r.id!==record.id&&!r.utc_second&&containsInstant(r,end)&&Date.parse(r.utc_first)/1000>=Date.parse(record.utc_first)/1000);
-  if(!next){discardSyncBuffer(item);return;}
-  if(item.standby?.id===next.id)return;
-  discardSyncBuffer(item);const video=element('video');video.controls=true;video.playsInline=true;video.muted=true;video.preload='auto';video.className='sync-video';video.setAttribute('aria-label',item.video.getAttribute('aria-label'));
-  bindSyncObjects(item,video);item.standby={id:next.id,video};video.src=`/api/recordings/${next.id}/file`;
+  item.request=(item.request||0)+1;item.active=null;item.playPending=null;item.video.pause();item.video.removeAttribute('src');item.video.load?.();item.video.playbackRate=1;
 }
 function stopSync(){setSyncSeekEnabled(false);syncGeneration++;syncLoading=null;if(syncTimer)clearInterval(syncTimer);syncTimer=null;syncPlaying=false;for(const item of syncItems)resetSyncMedia(item);syncItems=[];$('sync-grid').replaceChildren();}
 function openSync(){
@@ -2029,26 +2016,33 @@ function renderSync(force=false){
   if(syncLoading||cameraDay(syncSeconds*1000)!==syncDay)return;
   for(const item of syncItems){
     const record=item.records[recordIndexAt(item.records,syncSeconds)];
-    if(!record||record.utc_second){if(item.active!==null||item.standby)resetSyncMedia(item);setSyncStatus(item,record?'Niejednoznaczny czas':'Brak nagrania','gap');continue;}
+    if(!record||record.utc_second){if(item.active!==null)resetSyncMedia(item);setSyncStatus(item,record?'Niejednoznaczny czas':'Brak nagrania','gap');continue;}
     const align=(initial=false)=>{
       if(item.active!==record.id||!syncItems.includes(item)||syncLoading||cameraDay(syncSeconds*1000)!==syncDay)return;
       const now=syncCurrentSeconds();if(!containsInstant(record,now))return;
       const offset=Math.max(0,now-Date.parse(record.utc_first)/1000);
-      const drift=offset-item.video.currentTime;
-      if(initial||force||(!item.video.seeking&&Math.abs(drift)>1.5)){item.video.currentTime=offset;item.video.playbackRate=1;}
-      else if(syncPlaying&&!item.video.seeking&&item.video.readyState>=2)item.video.playbackRate=Math.abs(drift)>.25?Math.max(.95,Math.min(1.05,1+drift*.08)):1;
-      if(syncPlaying){if(item.video.paused)item.video.play().catch(()=>{});}else{item.video.pause();item.video.playbackRate=1;}
-
+      const video=item.video;
+      // One player per camera. Do not repeatedly seek while the browser is
+      // fetching/decoding a new position: this cancels range requests and
+      // competes with the other cameras. Explicit user seeks still win.
+      if(initial||force||(!video.seeking&&video.readyState>=3&&Math.abs(offset-video.currentTime)>1.5)){
+        video.currentTime=offset;video.playbackRate=1;
+      }
+      if(syncPlaying){
+        if(video.paused&&!video.seeking&&video.readyState>=2&&!item.playPending){
+          const attempt=video.play();item.playPending=attempt;
+          attempt.catch(()=>{}).finally(()=>{if(item.playPending===attempt)item.playPending=null;});
+        }
+      }else{video.pause();video.playbackRate=1;}
     };
     if(item.active!==record.id){
-      const ready=item.standby?.id===record.id&&item.standby.video.readyState>=2&&!item.standby.video.error;
-      item.overlay.hidden=true;item.metadataCache=null;item.active=record.id;const request=(item.request||0)+1;item.request=request;
-      if(ready){const old=item.video;item.video=item.standby.video;item.standby=null;item.video.muted=old.muted;item.video.volume=old.volume;old.pause();old.replaceWith(item.video);old.removeAttribute('src');old.load();align(true);}
-      else{discardSyncBuffer(item);item.video.playbackRate=1;item.video.addEventListener('loadedmetadata',()=>{if(item.request===request){align(true);if(!syncPlaying&&item.active===record.id&&!syncLoading)setSyncStatus(item,'Pauza','ready');}},{once:true});item.video.src=`/api/recordings/${record.id}/file`;}
+      item.overlay.hidden=true;item.metadataCache=null;item.active=record.id;item.playPending=null;const request=(item.request||0)+1;item.request=request;
+      item.video.pause();item.video.playbackRate=1;
+      item.video.addEventListener('loadedmetadata',()=>{if(item.request===request){align(true);if(!syncPlaying&&item.active===record.id&&!syncLoading)setSyncStatus(item,'Pauza','ready');}},{once:true});
+      item.video.src=`/api/recordings/${record.id}/file`;
     }else if(item.video.readyState>=1)align();
     void drawSyncObjects(item);
-    warmSyncNext(item,record,syncSeconds);
-    if(item.video.error)setSyncStatus(item,'Błąd nagrania','error');else if(item.video.readyState<2)setSyncStatus(item,'Wczytywanie','loading');else if(!syncPlaying)setSyncStatus(item,'Pauza','ready');else if(item.video.paused)setSyncStatus(item,'Wczytywanie','loading');else setSyncStatus(item,'Odtwarzanie','playing');
+    if(item.video.error)setSyncStatus(item,'Błąd nagrania','error');else if(item.video.readyState<2||item.video.seeking)setSyncStatus(item,'Wczytywanie','loading');else if(!syncPlaying)setSyncStatus(item,'Pauza','ready');else if(item.video.paused)setSyncStatus(item,'Wczytywanie','loading');else setSyncStatus(item,'Odtwarzanie','playing');
   }
 }
 function tickSync(){
@@ -2067,7 +2061,7 @@ async function seekSync(delta){
   if(generation!==syncGeneration)return;
   syncSeconds=syncCurrentSeconds();renderSync(true);
 }
-function pauseSync(){if(syncPlaying)syncSeconds=syncCurrentSeconds();syncPlaying=false;if(syncTimer)clearInterval(syncTimer);syncTimer=null;for(const item of syncItems){discardSyncBuffer(item);item.video.pause();item.video.playbackRate=1;if(item.active!==null&&!item.video.error)setSyncStatus(item,'Pauza','ready');}}
+function pauseSync(){if(syncPlaying)syncSeconds=syncCurrentSeconds();syncPlaying=false;if(syncTimer)clearInterval(syncTimer);syncTimer=null;for(const item of syncItems){item.video.pause();item.video.playbackRate=1;if(item.active!==null&&!item.video.error)setSyncStatus(item,'Pauza','ready');}}
 for(const button of document.querySelectorAll('[data-sync-seek]'))button.addEventListener('click',()=>{seekSync(Number(button.dataset.syncSeek)).catch(error=>notify(error.message,'error'));});
 $('sync-load').addEventListener('click',async()=>{try{await prepareSync();notify('Widok przygotowany.');}catch(error){notify(error.message,'error');}});
 $('sync-play').addEventListener('click',()=>{if(syncPlaying)return;if(!syncItems.length){notify('Najpierw przygotuj widok.');return;}syncBase=syncSeconds;syncStarted=performance.now();syncPlaying=true;tickSync();syncTimer=setInterval(tickSync,500);});

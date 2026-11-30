@@ -1,6 +1,6 @@
 # Sunhill NVR
 
-1.4.0 Stability: minimalna korekta indeksowania anomalii czasu MP4, spójne pokrycie archiwum i jawna diagnostyka/naprawa indeksu bez zmiany oryginalnych plików. Kandydat instalacyjny, bez odbioru produkcyjnego. Szczegóły i ograniczenia: [CHANGELOG](CHANGELOG.md), [HANDOVER](HANDOVER.md).
+1.4.1 Stability: jeden odtwarzacz na kamerę w archiwum wielokamerowym, bez dodatkowego bufora wideo; priorytet ciągłego zapisu i zachowane zabezpieczenia czasu MP4 z 1.4.0. Kandydat instalacyjny, bez odbioru produkcyjnego. Szczegóły i ograniczenia: [CHANGELOG](CHANGELOG.md), [HANDOVER](HANDOVER.md).
 
 **Niezależny rejestrator sieciowy IP do monitoringu wizyjnego.**
 
@@ -8,7 +8,7 @@ Sunhill NVR to samodzielnie hostowany system monitoringu dla Ubuntu Server, łą
 
 System jest używany w rzeczywistej instalacji monitoringu z 11 kamerami IP i wieloterabajtowym archiwum.
 
-**1.3.3: kandydat do odbioru.** Analiza wyłącznie z natywnych danych kamer. Nie uzyskano jeszcze wyników CI Ubuntu 26.04 i odbioru fizycznych kamer. Nie wdrażać na produkcyjne archiwum przed weryfikacją na kopii instalacji.
+**1.4.1: kandydat do odbioru.** Analiza wyłącznie z natywnych danych kamer. Nie uzyskano jeszcze wyników CI Ubuntu 26.04 i odbioru fizycznych kamer. Nie wdrażać na produkcyjne archiwum przed weryfikacją na kopii instalacji.
 
 ## Najważniejsze funkcje
 
