@@ -21,7 +21,7 @@ import secrets
 from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
-from . import security,database,workers
+from . import security,database,workers,archive_time
 from .media_layout import validate_media_layout,nested_auxiliary
 from .cameras import Camera, validate, with_credentials
 from . import camera_discovery,player_assets,camera_statistics,camera_control,camera_settings,camera_events,live_workspace,camera_reboot,motion_search,object_analytics,onvif_capabilities,camera_firmware
@@ -131,8 +131,14 @@ class Application:
             # directly. Permit only the read-only activation health probe.
             if not workers.writes_permitted() and not (environ.get('REQUEST_METHOD','GET').upper()=='GET' and environ.get('PATH_INFO')=='/internal/health'):
                 raise APIError('503 Service Unavailable','Trwa konserwacja systemu')
-            db=database.open_db(self.db_path)
-            status,payload,extra=self.dispatch(db,environ)
+            # Public application assets need neither a session nor SQLite.
+            asset_path=environ.get('PATH_INFO','')
+            if environ.get('REQUEST_METHOD','GET').upper() in ('GET','HEAD') and asset_path in ('/assets/app.css','/assets/app.js'):
+                status,payload,extra=self.static_asset(asset_path,environ.get('QUERY_STRING',''))
+                if extra:headers=[(k,v) for k,v in headers if k!='Cache-Control']
+            else:
+                db=database.open_db(self.db_path)
+                status,payload,extra=self.dispatch(db,environ)
             if isinstance(payload,FileBody):
                 try:start_response(status,headers+extra)
                 except BaseException:
@@ -167,6 +173,14 @@ class Application:
         finally:
             if db is not None:db.close()
 
+    @staticmethod
+    def static_asset(url, query):
+        name={'/':'index.html','/assets/app.css':'app.css','/assets/app.js':'app.js'}[url]
+        data=(Path(__file__).parent/'static'/name).read_bytes()
+        if url=='/':data=data.replace(b'__SUNHILL_VERSION__',__version__.encode('ascii'))
+        cache=[('Cache-Control','public, max-age=31536000, immutable')] if url!='/' and query=='v='+__version__ else []
+        return '200 OK',data,cache
+
     def dispatch(self,db,environ):
         method=environ.get('REQUEST_METHOD','GET').upper()
         url=environ.get('PATH_INFO','/')
@@ -187,10 +201,7 @@ class Application:
             return '200 OK',{'status':'ok'},[]
         static={'/':'index.html','/assets/app.css':'app.css','/assets/app.js':'app.js'}
         if method in ('GET','HEAD') and url in static:
-            data=(Path(__file__).parent/'static'/static[url]).read_bytes()
-            if url=='/':
-                data=data.replace(b'__SUNHILL_VERSION__',__version__.encode('ascii'))
-            return '200 OK',data,[]
+            return self.static_asset(url,environ.get('QUERY_STRING',''))
         player_asset=player_assets.ASSET_PATH.fullmatch(url)
         if method in ('GET','HEAD') and player_asset:
             try:data=player_assets.load_player_asset(player_asset.group(1))
@@ -644,6 +655,12 @@ class Application:
                 db.rollback();raise APIError('400 Bad Request',str(error))
             except (ValueError,TypeError,sqlite3.IntegrityError):
                 db.rollback();raise APIError('400 Bad Request','Nieprawidłowe dane lub ostatni aktywny administrator')
+        if url=='/api/live-bootstrap' and method=='GET':
+            result={}
+            for path in ('/api/cameras','/api/layouts','/api/live-workspace'):
+                _,payload,_=self.dispatch(db,{**environ,'PATH_INFO':path})
+                result.update(payload)
+            return '200 OK',result,[]
         if url=='/api/live-workspace' and method in ('GET','POST'):
             if method=='GET':
                 return '200 OK',{'workspace':live_workspace.read(db,user)},[]
@@ -1086,17 +1103,22 @@ class Application:
                 next_month=date(month.year+1,1,1) if month.month==12 else date(month.year,month.month+1,1)
             except ValueError:raise APIError('400 Bad Request','Nieprawidłowy miesiąc')
             slug=db.execute('SELECT slug FROM cameras WHERE id=?',(cid,)).fetchone()[0]
-            rows=db.execute('SELECT local_time,utc_first,utc_second,duration FROM recordings WHERE camera=? AND local_time>=? AND local_time<?',
+            as_of=archive_time.now()
+            rows=db.execute('SELECT local_time,utc_first,utc_second,duration,relative_path,mtime_ns FROM recordings WHERE camera=? AND local_time>=? AND local_time<?',
                             (slug,(month-timedelta(days=2)).isoformat(),(next_month+timedelta(days=1)).isoformat()))
             days=set();zone=ZoneInfo(self.timezone)
-            for local,first,second,duration in rows:
+            for local,first,second,duration,relative,mtime in rows:
                 try:
                     instants=[datetime.fromisoformat(x) for x in (first,second) if x]
                     intervals=[]
-                    for start in instants:
-                        end=start+timedelta(seconds=max(0,float(duration)-0.001))
-                        intervals.append((start.astimezone(zone).date(),end.astimezone(zone).date()))
-                    if not intervals:
+                    if instants:
+                        coverage=archive_time.coverage_duration(relative,first,second,duration,mtime,as_of)
+                        for start in instants:
+                            seconds=min(coverage,as_of-start.timestamp())
+                            if seconds<=0:continue
+                            end=start+timedelta(seconds=max(0,seconds-0.001))
+                            intervals.append((start.astimezone(zone).date(),end.astimezone(zone).date()))
+                    if not instants:
                         local_start=datetime.fromisoformat(local)
                         intervals=[(local_start.date(),(local_start+timedelta(seconds=max(0,float(duration)-0.001))).date())]
                     for start_day,end_day in intervals:
@@ -1126,22 +1148,33 @@ class Application:
             last=datetime.combine(day+timedelta(days=1),datetime.min.time(),tzinfo=zone).astimezone(timezone.utc)
             day_start=first.isoformat();day_end=last.isoformat()
             lower=(first-timedelta(days=1,seconds=1)).isoformat();upper=(last+timedelta(seconds=1)).isoformat()
-            rows=db.execute("""WITH candidates AS (SELECT id,local_time,utc_first,utc_second,duration,
-                  EXISTS(SELECT 1 FROM protected_files WHERE protected_files.relative_path=recordings.relative_path)
+            as_of=archive_time.now();archive_time.register(db,as_of)
+            rows=db.execute("""WITH candidates AS (SELECT id,local_time,utc_first,utc_second,duration,relative_path,mtime_ns,
+                  EXISTS(SELECT 1 FROM protected_files WHERE protected_files.relative_path=recordings.relative_path) AS protected
                   FROM recordings WHERE camera=? AND utc_first>=? AND utc_first<=?
                    AND julianday(utc_first)<julianday(?) AND julianday(utc_first)+duration/86400.0>julianday(?)
                   UNION
-                  SELECT id,local_time,utc_first,utc_second,duration,
-                  EXISTS(SELECT 1 FROM protected_files WHERE protected_files.relative_path=recordings.relative_path)
+                  SELECT id,local_time,utc_first,utc_second,duration,relative_path,mtime_ns,
+                  EXISTS(SELECT 1 FROM protected_files WHERE protected_files.relative_path=recordings.relative_path) AS protected
                   FROM recordings WHERE camera=? AND utc_second>=? AND utc_second<=?
                    AND julianday(utc_second)<julianday(?) AND julianday(utc_second)+duration/86400.0>julianday(?)
-                  ) SELECT * FROM candidates WHERE (? IS NULL OR utc_first>? OR (utc_first=? AND id>?))
+                  ), covered AS MATERIALIZED (
+                    SELECT id,local_time,utc_first,utc_second,duration AS indexed_duration,
+                    sunhill_coverage(relative_path,utc_first,utc_second,duration,mtime_ns) AS coverage,
+                    protected FROM candidates
+                    WHERE (? IS NULL OR utc_first>? OR (utc_first=? AND id>?))
+                  ) SELECT id,local_time,utc_first,utc_second,coverage,protected,indexed_duration
+                  FROM covered WHERE coverage>0 AND (
+                    (julianday(utc_first)<julianday(?) AND julianday(utc_first)+coverage/86400.0>julianday(?)) OR
+                    (julianday(utc_second)<julianday(?) AND julianday(utc_second)+coverage/86400.0>julianday(?)))
                   ORDER BY utc_first,id LIMIT ?""",
                   (slug,lower,upper,day_end,day_start,slug,lower,upper,day_end,day_start,
-                   cursor[0] if cursor else None,cursor[0] if cursor else '',cursor[0] if cursor else '',cursor[1] if cursor else 0,ARCHIVE_PAGE_SIZE+1)).fetchall()
+                   cursor[0] if cursor else None,cursor[0] if cursor else '',cursor[0] if cursor else '',cursor[1] if cursor else 0,
+                   min(last,datetime.fromtimestamp(as_of,timezone.utc)).isoformat(),day_start,
+                   min(last,datetime.fromtimestamp(as_of,timezone.utc)).isoformat(),day_start,ARCHIVE_PAGE_SIZE+1)).fetchall()
             more=len(rows)>ARCHIVE_PAGE_SIZE;rows=rows[:ARCHIVE_PAGE_SIZE]
             next_cursor=f'{rows[-1][2]}|{rows[-1][0]}' if more else None
-            return '200 OK',{'recordings':[{'id':r[0],'local_time':r[1],'utc_first':r[2],'utc_second':r[3],'duration':r[4],'protected':bool(r[5])} for r in rows],'next_cursor':next_cursor},[]
+            return '200 OK',{'recordings':[{'id':r[0],'local_time':r[1],'utc_first':r[2],'utc_second':r[3],'duration':r[4],'protected':bool(r[5]),**({'indexed_duration':r[6]} if r[4]<r[6] else {}),**({'coverage_as_of':as_of} if r[3] else {})} for r in rows],'next_cursor':next_cursor},[]
         match=re.fullmatch(r'/api/cameras/([1-9][0-9]{0,9})/next-recording',url)
         if match and method=='GET':
             from datetime import datetime,timedelta,timezone
@@ -1158,10 +1191,12 @@ class Application:
                 lower=(instant-timedelta(days=1,seconds=2)).isoformat()
             except (ValueError,OverflowError,OSError):raise APIError('400 Bad Request','Nieprawidłowy czas lub nagranie')
             slug=db.execute('SELECT slug FROM cameras WHERE id=?',(cid,)).fetchone()[0]
+            as_of=archive_time.now();archive_time.register(db,as_of)
             row=db.execute("""SELECT id,utc_first,utc_second FROM recordings
-                WHERE camera=? AND id<>? AND utc_first>=?
-                  AND CAST(strftime('%s',COALESCE(utc_second,utc_first)) AS INTEGER)+duration>?
-                ORDER BY utc_first,id LIMIT 1""",(slug,int(exclude_text),lower,after+0.05)).fetchone()
+                WHERE camera=? AND id<>? AND utc_first>=? AND utc_first<?
+                  AND sunhill_coverage(relative_path,utc_first,utc_second,duration,mtime_ns)>0
+                  AND MIN(?,CAST(strftime('%s',COALESCE(utc_second,utc_first)) AS INTEGER)+sunhill_coverage(relative_path,utc_first,utc_second,duration,mtime_ns))>?
+                ORDER BY utc_first,id LIMIT 1""",(slug,int(exclude_text),lower,datetime.fromtimestamp(as_of,timezone.utc).isoformat(),as_of,after+0.05)).fetchone()
             return '200 OK',{'recording':{'id':row[0],'utc_first':row[1],'utc_second':row[2]} if row else None},[]
         capability=re.fullmatch(r'/api/cameras/([1-9][0-9]{0,9})/native-capabilities',url)
         if capability and method=='GET':

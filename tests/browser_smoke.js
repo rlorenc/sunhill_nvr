@@ -68,6 +68,10 @@ eval(code+`
   if(motionCalls.length!==3||!motionCalls[2].url.includes('/12/')||$('motion-search-results').children.length!==3)throw new Error('day motion search did not scan multiple files');
   resetMotionSearch();
   $('archive-date').value='2026-11-21';loadedArchiveDate='2026-11-21';
+  const overlap=[{id:91,utc_first:'2026-11-30T08:00:00Z',duration:33960},{id:92,utc_first:'2026-11-30T08:02:00Z',duration:120}];
+  if(recordIndexAt(overlap,Date.parse('2026-11-30T08:03:00Z')/1000)!==1)throw new Error('older overlapping archive segment shadowed newer recording');
+  const limited={utc_first:'2026-10-25T00:30:00Z',utc_second:'2026-10-25T01:30:00Z',duration:600,coverage_as_of:Date.parse('2026-10-25T01:00:00Z')/1000};
+  if(containsInstant(limited,Date.parse('2026-10-25T01:31:00Z')/1000))throw new Error('future DST occurrence advertised');
   const previous={id:11,local_time:'2026-11-21T23:59:58',utc_first:'2026-11-21T22:59:58+00:00',utc_second:null,duration:2,protected:false};
   const following={id:12,local_time:'2026-11-22T00:00:00',utc_first:'2026-11-21T23:00:00+00:00',utc_second:null,duration:2,protected:false};
   api=async url=>url.includes('cursor=')?{recordings:[following],next_cursor:null}:{recordings:[previous],next_cursor:'first|11'};

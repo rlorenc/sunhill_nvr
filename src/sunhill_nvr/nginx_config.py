@@ -13,9 +13,23 @@ def _locations(app_port: int,stream_port: int, *, client_ip: str, hostname: str,
     websocket_origin=f'https://{hostname}' if lan else '$http_origin'
     return f'''    if ($host != {expected_host}) {{ return 421; }}
 {lan_acl.rstrip()}
+    gzip on;
+    gzip_vary on;
+    gzip_min_length 1024;
+    gzip_types text/css text/javascript application/javascript;
     client_max_body_size 16k;
     if (-f /opt/sunhill-nvr/config/maintenance.flag) {{ return 503; }}
     location = /internal/health {{ return 404; }}
+    location ~ "^/api/(recordings|export-jobs)/[1-9][0-9]{{0,12}}/file$" {{
+        proxy_pass http://127.0.0.1:8089;
+        proxy_set_header Host $host;
+        proxy_set_header Origin $http_origin;
+        proxy_set_header X-Forwarded-Proto {forwarded_proto};
+        proxy_set_header X-Sunhill-LAN-Origin {lan_origin};
+        proxy_set_header X-Sunhill-Client-IP {client_ip};
+        proxy_buffering off;
+        gzip off;
+    }}
     location = /api/settings/tls {{
         client_max_body_size 128k;
         proxy_pass http://127.0.0.1:{app_port};

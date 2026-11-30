@@ -162,7 +162,11 @@ class SystemAdapter:
                 if service in active and not service_ready(service,timeout=3):return False
             opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open('http://127.0.0.1:8088/internal/health',timeout=5) as response:
-                return response.status==200 and response.read(1024)==b'{"status":"ok"}'
+                if response.status!=200 or response.read(1024)!=b'{"status":"ok"}':return False
+            if 'sunhill-media.service' in active:
+                with opener.open('http://127.0.0.1:8089/internal/health',timeout=5) as response:
+                    if response.status!=200 or response.read(1024)!=b'{"status":"ok"}':return False
+            return True
         except (ReleaseError,OSError,urllib.error.URLError):return False
 
     def healthy(self) -> bool:

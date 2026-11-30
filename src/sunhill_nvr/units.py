@@ -11,13 +11,16 @@ def systemd_path(path: Path) -> str:
     return '"'+value.replace('\\','\\\\').replace('"','\\"').replace('%','%%')+'"'
 
 def worker(name: str, command: str, config: Config, *, write_paths: tuple[Path,...], root: bool=False) -> str:
-    if name not in ('export','index','retention','retention-preview','recorder','health','stream-health','clock','activity','controller','web','live-proxy','go2rtc'):
+    if name not in ('export','index','retention','retention-preview','recorder','health','stream-health','clock','activity','controller','web','media','live-proxy','go2rtc'):
         raise ValueError('unknown service')
     if '\n' in command or '\r' in command:raise ValueError('unsafe command')
     user='root' if root else 'sunhill'
     media_paths={config.archive,config.staging,config.exports,Path(os.path.commonpath((str(config.archive),str(config.staging))))}
     writable=' '.join(('-' if p in media_paths else '')+systemd_path(p) for p in dict.fromkeys(write_paths))
     runtime=''
+    if name in ('web','media'):
+        runtime=f'RuntimeDirectory=sunhill-{name}\nRuntimeDirectoryMode=0750\nExecReload=/bin/kill -HUP $MAINPID\n'
+        if name=='media':runtime+='Environment=SUNHILL_WEB_ROLE=media\n'
     if name=='activity':
         parent=config.activity_socket.parent
         if parent.parent!=Path('/run') or not parent.name or not parent.name.replace('-','').replace('_','').isalnum():
@@ -58,7 +61,8 @@ def render(config: Config, *, rtsp_only: bool=True) -> dict[str,str]:
     if recorder_root==Path('/'):raise ValueError('archive and staging need a common non-root directory')
     units={}
     for name,command,paths in [
-        ('web','/usr/bin/gunicorn --bind 127.0.0.1:8088 --workers 2 --threads 4 sunhill_nvr.wsgi:application',(state,lock)),
+        ('web','/usr/bin/gunicorn --config /opt/sunhill-nvr/current/app/sunhill_nvr/gunicorn_settings.py sunhill_nvr.wsgi:application',(state,lock)),
+        ('media','/usr/bin/gunicorn --config /opt/sunhill-nvr/current/app/sunhill_nvr/gunicorn_settings.py sunhill_nvr.wsgi:application',(state,lock)),
         ('live-proxy','/usr/bin/python3 -m sunhill_nvr.live_proxy',(state,)),
         ('export',py+' export-worker',(state,lock,config.exports)),
         ('index',py+' index-worker',(state,lock,config.archive)),

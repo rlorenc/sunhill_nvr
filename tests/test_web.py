@@ -6,6 +6,8 @@ from sunhill_nvr import security,database,archive,jobs
 from sunhill_nvr.web import Application
 class WebTests(unittest.TestCase):
  def setUp(self):
+    from unittest.mock import patch
+    self.archive_clock=patch('sunhill_nvr.archive_time.now',return_value=1800000000);self.archive_clock.start();self.addCleanup(self.archive_clock.stop)
     self.temp=tempfile.TemporaryDirectory();self.file=Path(self.temp.name)/'db.sqlite'
     db=database.open_db(self.file,create=True);security.initialize(db);database.migrate(db);archive.initialize(db);jobs.initialize(db)
     self.uid=security.create_user(db,'admin','password-for-tests','admin');db.close();self.root=Path(self.temp.name)/'archive';self.root.mkdir();self.exports=Path(self.temp.name)/'exports';self.exports.mkdir();self.app=Application(self.file,self.root,self.exports,allowed_origin='https://nvr.example',archive_lock=Path(self.temp.name)/'archive.lock')
@@ -776,6 +778,31 @@ class WebTests(unittest.TestCase):
     file.write_bytes(b'changed fixture')
     with patch('sunhill_nvr.media.probe') as probe:
         self.assertEqual(self.call(url,cookie=cookie)[0]['status'],'404 Not Found');probe.assert_not_called()
+ def test_archive_future_and_inflated_native_segment_coverage(self):
+    from datetime import datetime,timezone
+    from unittest.mock import patch
+    cookie,csrf=self.login();_,body=self.call('/api/cameras','POST',{'slug':'cam','name':'Cam','main_url':'rtsp://x'},cookie,csrf);cid=json.loads(body)['id']
+    def epoch(value):return int(datetime.fromisoformat(value).timestamp())
+    def row(local,utc,duration,written):
+        path='cam/2026/11/30/20261130T'+local[11:].replace(':','')+'+0100.mp4'
+        return path,'cam',local,utc,duration,1,epoch(written)*10**9,1
+    db=database.open_db(self.file)
+    with db:
+        db.executemany('INSERT INTO recordings(relative_path,camera,local_time,utc_first,duration,file_size,mtime_ns,generation) VALUES (?,?,?,?,?,?,?,?)',[
+            row('2026-11-30T09:00:00','2026-11-30T08:00:00+00:00',33960,'2026-11-30T08:02:00+00:00'),
+            row('2026-11-30T09:02:00','2026-11-30T08:02:00+00:00',120,'2026-11-30T08:04:00+00:00'),
+            row('2026-11-30T18:00:00','2026-11-30T17:00:00+00:00',120,'2026-11-30T17:02:00+00:00'),
+            row('2026-11-30T09:59:00','2026-11-30T08:59:00+00:00',120,'2026-11-30T09:01:00+00:00')])
+    db.close()
+    with patch('sunhill_nvr.archive_time.now',return_value=epoch('2026-11-30T09:00:00+00:00')):
+        r,body=self.call(f'/api/cameras/{cid}/recordings',cookie=cookie,extra={'QUERY_STRING':'date=2026-11-30'})
+        self.assertEqual(r['status'],'200 OK');items=json.loads(body)['recordings']
+        self.assertEqual([r['duration'] for r in items],[120,120,60]);self.assertEqual(items[0]['indexed_duration'],33960)
+        r,body=self.call(f'/api/cameras/{cid}/next-recording',cookie=cookie,extra={'QUERY_STRING':f'after_ms={epoch("2026-11-30T08:04:00+00:00")*1000}&exclude={items[1]["id"]}'})
+        self.assertEqual(json.loads(body)['recording']['id'],items[2]['id'])
+        r,body=self.call(f'/api/cameras/{cid}/next-recording',cookie=cookie,extra={'QUERY_STRING':f'after_ms={epoch("2026-11-30T09:00:00+00:00")*1000}&exclude={items[2]["id"]}'})
+        self.assertIsNone(json.loads(body)['recording'])
+    db=database.open_db(self.file);self.assertEqual(db.execute('SELECT duration FROM recordings ORDER BY id').fetchall(),[(33960.0,),(120.0,),(120.0,),(120.0,)]);db.close()
  def test_calendar_shows_days_crossed_by_a_recording(self):
     cookie,csrf=self.login()
     _,body=self.call('/api/cameras','POST',{'slug':'brama','name':'Brama','main_url':'rtsp://x/test'},cookie,csrf);cid=json.loads(body)['id']
@@ -796,7 +823,8 @@ class WebTests(unittest.TestCase):
             db.execute('INSERT INTO recordings(relative_path,camera,local_time,utc_first,duration,file_size,mtime_ns,generation) VALUES (?,?,?,?,?,?,?,?)',(slug+stamp,slug,stamp[:19],stamp,60,1,1,1))
     uid=security.create_user(db,'viewer','viewer-test-password','viewer');session=security.authenticate(db,'viewer','viewer-test-password','client');db.close()
     endpoint=f'/api/cameras/{cid}/next-recording';after=int(datetime(2026,11,20,10,1,tzinfo=timezone.utc).timestamp()*1000)
-    query=f'after_ms={after}&exclude=1';r,body=self.call(endpoint,cookie=cookie,extra={'QUERY_STRING':query})
+    query=f'after_ms={after}&exclude=1'
+    r,body=self.call(endpoint,cookie=cookie,extra={'QUERY_STRING':query})
     self.assertEqual(r['status'],'200 OK');self.assertEqual(json.loads(body)['recording']['utc_first'],'2026-12-02T10:00:00+00:00')
     self.assertEqual(self.call(endpoint,cookie='sunhill_session='+session.token,extra={'QUERY_STRING':query})[0]['status'],'403 Forbidden')
     self.assertEqual(self.call(endpoint,cookie=cookie,extra={'QUERY_STRING':'after_ms=9999999999999&exclude=1'})[0]['status'],'400 Bad Request')
@@ -882,6 +910,26 @@ class WebTests(unittest.TestCase):
     self.assertIn('Content-Security-Policy',dict(r['headers']))
     self.assertIn('wss://nvr.example',dict(r['headers'])['Content-Security-Policy'])
     self.assertTrue(dict(r['headers'])['Content-Type'].startswith('text/html'))
+ def test_versioned_static_does_not_open_database(self):
+    from unittest.mock import patch
+    from sunhill_nvr import __version__
+    r,body=self.call('/')
+    self.assertEqual(r['status'],'200 OK');self.assertIn(('/assets/app.js?v='+__version__).encode(),body)
+    with patch('sunhill_nvr.database.open_db',side_effect=AssertionError('unexpected database access')):
+        for url in ('/assets/app.js','/assets/app.css'):
+            r,body=self.call(url,extra={'QUERY_STRING':'v='+__version__})
+            self.assertEqual(r['status'],'200 OK');self.assertTrue(body)
+            self.assertEqual([v for k,v in r['headers'] if k=='Cache-Control'],['public, max-age=31536000, immutable'])
+            r,_=self.call(url,extra={'QUERY_STRING':'v=old'});self.assertEqual(dict(r['headers'])['Cache-Control'],'no-store')
+ def test_bootstrap_matches_existing_endpoints(self):
+    self.assertEqual(self.call('/api/live-bootstrap')[0]['status'],'401 Unauthorized')
+    cookie,csrf=self.login()
+    result={}
+    for endpoint in ('/api/cameras','/api/layouts','/api/live-workspace'):
+        result.update(json.loads(self.call(endpoint,cookie=cookie)[1]))
+    response,body=self.call('/api/live-bootstrap',cookie=cookie)
+    self.assertEqual(response['status'],'200 OK');self.assertEqual(json.loads(body),result)
+    self.assertEqual(dict(response['headers'])['Cache-Control'],'no-store')
  def test_player_asset_route_is_narrow_and_has_correct_mime(self):
     from unittest.mock import patch
     with patch('sunhill_nvr.player_assets.load_player_asset',return_value=b'/* script */') as load:

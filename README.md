@@ -193,3 +193,7 @@ Menu konta otwiera się kliknięciem nazwy użytkownika. Zawiera ustawienia i wy
 Czysta instalacja: `bash install.sh`. Jedyny transport nagrywania to RTSP (opcja bez zapisu pozostaje); nie ma obsługi ani migracji FTP. Instalacje z niezgodnym manifestem lub trybem zapisu wymagają czystej instalacji. Aktualizacje i rollback zgodnych wersji pozostają. Nie usuwa się automatycznie danych i systemowych pakietów starszych instalacji. Historia Git i dokumentacja historyczna nie są przepisywane.
 
 W Na żywo i Archiwum przycisk „Ukryj ramki AI” / „Pokaż ramki AI” steruje wyłącznie prostokątami, bez zmiany analityki i osi czasu. Ramki bez tekstu, w kolorze legendy. Preferencja zapisywana per konto. Wydanie testowe, CI Ubuntu nieodebrane.
+
+### Pojemność HTTP (od 1.3.9)
+
+Gunicorn API i media mają osobne pule. Przy 11 kamerach: 2 × 15 wątków API oraz 1 × 26 wątków media. Wliczane są wszystkie dodane kamery, także wyłączone. Domyślne limity na proces to 32 API i 64 media. Przy większym obciążeniu administrator może ustawić `SUNHILL_WEB_MAX_THREADS` w drop-in `sunhill-web.service` i `SUNHILL_MEDIA_MAX_THREADS` w `sunhill-media.service` (wartości 4–128); zmiana środowiska wymaga ponownego uruchomienia danej usługi. Zmiana liczby kamer jest rozpoznawana automatycznie przez kontroler i powoduje łagodny HUP tylko gdy zmienia się docelowa liczba wątków. Nagrywanie i go2rtc nie są restartowane przez mechanizm pojemności HTTP. Długie żądania HTTP mogą wymagać ponowienia podczas rotacji workerów. Port 8089 jest lokalny, musi być wolny.

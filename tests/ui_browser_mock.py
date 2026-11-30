@@ -17,7 +17,7 @@ def run():
                 layouts=[{'id':7,'name':'Brama i parking','cameras':[1,2]}] if cams else []
                 state={'layout_error':False,'exports':0}
                 def route(r):
-                    url=r.request.url.removeprefix(ORIGIN);method=r.request.method
+                    url=r.request.url.removeprefix(ORIGIN);url=url.split('?')[0] if url.startswith('/assets/') else url;method=r.request.method
                     if url in ('/','/assets/app.css','/assets/app.js'):
                         name={'/':'index.html','/assets/app.css':'app.css','/assets/app.js':'app.js'}[url]
                         r.fulfill(status=200,content_type={'/':'text/html','/assets/app.css':'text/css','/assets/app.js':'application/javascript'}[url],body=(STATIC/name).read_text().replace('__SUNHILL_VERSION__','0.2.14'));return

@@ -28,7 +28,7 @@ class DomainChangeTests(unittest.TestCase):
     self.assertIn('X-Sunhill-LAN-Origin http://$host;',self.proxy.read_text())
     self.assertNotIn('return 302',self.proxy.read_text())
     self.assertNotIn('https://nvr.example.com$request_uri',self.proxy.read_text())
-    self.assertIn(['/usr/bin/systemctl','restart','sunhill-web.service','sunhill-live-proxy.service'],self.commands)
+    self.assertIn(['/usr/bin/systemctl','restart','sunhill-web.service','sunhill-media.service','sunhill-live-proxy.service'],self.commands)
     check.assert_called_once_with(self.adapter,'new.example.com')
     self.assertIsNone(domain_change._journal(self.adapter))
     self.assertEqual(self.conf.stat().st_mode&0o777,0o640)

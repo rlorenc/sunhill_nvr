@@ -31,8 +31,8 @@ with sync_playwright() as p:
     def fresh_page():
         page=browser.new_page(viewport={'width':1590,'height':960})
         errors=[];page.on('pageerror',lambda error:errors.append(str(error)))
-        local_html=re.sub(r'<link[^>]*href="/assets/app.css"[^>]*>','<style>'+css+'</style>',html)
-        local_html=re.sub(r'<script[^>]*src="/assets/app.js"[^>]*></script>','',local_html)
+        local_html=re.sub(r'<link[^>]*href="/assets/app.css[^"]*"[^>]*>','<style>'+css+'</style>',html)
+        local_html=re.sub(r'<script[^>]*src="/assets/app.js[^"]*"[^>]*></script>','',local_html)
         page.set_content(local_html)
         page.evaluate('''(data)=>{window.testCameras=data;}''',cameras)
         # Replace network access with delayed promises, not the application

@@ -92,6 +92,14 @@ class NginxHttpIntegrationTests(unittest.TestCase):
             worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
             def stop_server():server.shutdown();server.server_close();worker.join(timeout=5)
             stack.callback(stop_server)
+            media_seen=[]
+            def media_app(environ,start_response):
+                media_seen.append(environ['PATH_INFO'])
+                return app(environ,start_response)
+            media_server=make_server('127.0.0.1',0,media_app,handler_class=QuietHandler)
+            media_thread=threading.Thread(target=media_server.serve_forever,daemon=True);media_thread.start()
+            def stop_media():media_server.shutdown();media_server.server_close();media_thread.join(timeout=5)
+            stack.callback(stop_media)
             # Exercise the actual Nginx auth_request and Origin forwarding; the
             # gateway is a sentinel, not a real go2rtc/media test.
             seen=[]
@@ -112,7 +120,7 @@ class NginxHttpIntegrationTests(unittest.TestCase):
                     sock=sockets.enter_context(socket.socket());sock.bind(('127.0.0.1',0));ports.append(sock.getsockname()[1])
             origin_port,tls_port,redirect_port=ports
             cert,key,ca=tls.generate_local('nvr.example',root)
-            config=nginx_config.render('nvr.example',app_port=server.server_port,tls_certificate=cert,tls_key=key).replace('127.0.0.1:1985',f'127.0.0.1:{gateway.server_port}')
+            config=nginx_config.render('nvr.example',app_port=server.server_port,tls_certificate=cert,tls_key=key).replace('127.0.0.1:1985',f'127.0.0.1:{gateway.server_port}').replace('127.0.0.1:8089',f'127.0.0.1:{media_server.server_port}')
             config=config.replace('listen 127.0.0.1:8080;',f'listen 127.0.0.1:{origin_port};').replace('listen 443 ssl;',f'listen 127.0.0.1:{tls_port} ssl;').replace('listen 80;',f'listen 127.0.0.1:{redirect_port};').replace('/opt/sunhill-nvr/config/maintenance.flag',str(root/'maintenance.flag'))
             conf=root/'nginx.conf';conf.write_text(f'pid {root}/nginx.pid;\nerror_log stderr;\nmaster_process off;\ndaemon off;\nevents {{}}\nhttp {{ access_log off; client_body_temp_path {root}/body; proxy_temp_path {root}/proxy; fastcgi_temp_path {root}/fastcgi; uwsgi_temp_path {root}/uwsgi; scgi_temp_path {root}/scgi;\n{config}\n}}\n')
             cmd=[shutil.which('nginx'),'-p',str(root)+'/', '-c',str(conf)]
@@ -186,6 +194,9 @@ class NginxHttpIntegrationTests(unittest.TestCase):
             user,usercsrf=login('viewer','viewer-password-for-test')
             status,_,body=request('/api/cameras',cookie=user)
             self.assertEqual(status,200);self.assertNotIn(b'secret',body);self.assertNotIn(b'rtsp://',body)
+            self.assertEqual(request('/api/recordings/1/file')[0],401)
+            self.assertEqual(request('/api/recordings/1/file',cookie=user)[0],404)
+            self.assertEqual(media_seen,['/api/recordings/1/file','/api/recordings/1/file'])
             status,_,body=request('/api/integrations/events/token','POST',{},cookie=admin,csrf=csrf)
             self.assertEqual(status,201,body);token=json.loads(body)['token']
             now=dt.datetime.now(dt.timezone.utc).replace(microsecond=0)

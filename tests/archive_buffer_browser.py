@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory() as directory:
         browser=p.chromium.launch(executable_path=os.environ.get('SUNHILL_BROWSER_EXECUTABLE','/usr/bin/chromium'),headless=True,args=['--no-sandbox','--disable-dev-shm-usage'])
         page=browser.new_page(viewport={'width':1280,'height':800});errors=[];page.on('pageerror',lambda error:errors.append(str(error)))
         # No network: browser decodes actual media from local Blob URLs.
-        html=(ROOT/'index.html').read_text();html=html.replace('<script src="/assets/app.js" defer></script>','')
+        html=(ROOT/'index.html').read_text();html=html.replace('<script src="/assets/app.js?v=__SUNHILL_VERSION__" defer></script>','')
         import re
         html=re.sub(r'<script\b[^>]*>.*?</script>','',html,flags=re.S)
         page.set_content(html);page.add_style_tag(content=(ROOT/'app.css').read_text())
@@ -86,7 +86,7 @@ with tempfile.TemporaryDirectory() as directory:
         page.evaluate("code=>runArchiveTest(code)","$('protected-panel').open=false")
         # Only supplied coordinates at the observation time are drawn, never a fabricated box.
         page.evaluate("code=>runArchiveTest(code)","eventMarkers=[{id:99,timestamp:1795608002,type:'person',source:'reolink',box:[0.1,0.2,0.3,0.4]}];drawDetectionOverlay($('archive-player'),1795608002)")
-        assert page.locator('#archive-detection-overlay .detection-box').count()==1
+        assert page.locator('#archive-detection-overlay .detection-box').count()==1, page.evaluate("runArchiveTest('JSON.stringify({detectionBoxesVisible, ready:archiveFrameReady($(\"archive-player\")), playbackGeneration, intent:archivePlaybackIntent, count:$(\"archive-detection-overlay\").children.length, events:eventMarkers, seeking:$(\"archive-player\").seeking, state:$(\"archive-player\").readyState})')")
         assert page.locator('#archive-detection-overlay .detection-box').inner_text()==''
         assert page.locator('#archive-detection-overlay .detection-box').evaluate("el=>getComputedStyle(el).borderTopColor")=='rgb(239, 100, 100)'
         page.evaluate("code=>runArchiveTest(code)","paintNativeObjects($('archive-object-overlay'),$('archive-player'),{stamp_ms:1,session:'test',objects:[{kind:'motion',id:9,label:'Ruch',box:[.1,.2,.3,.4]},{kind:'plate',id:10,plate_number:'TEST',box:[.2,.3,.2,.1]},{kind:'face',id:11,face_match:'Name',box:[.3,.4,.2,.1]}]})")
@@ -123,6 +123,10 @@ with tempfile.TemporaryDirectory() as directory:
         # Simulate a browser that rejects the original tag but accepts its remux.
         page.evaluate("code=>runArchiveTest(code)","""archiveCompatCameras.clear();playbackGeneration++;clearArchiveBuffers();const player=$('archive-player');player.pause();player.removeAttribute('src');player.load();archiveRecordId=null;loadedArchiveDate=null;archiveSource=id=>id===2&&!archiveCompatCameras.has(activeCamera.id)?badURL:sampleURLs[id-1];loadArchive(true);""")
         page.wait_for_function("archiveTest.id()===2 && document.querySelector('#archive-player').readyState>=2 && !document.querySelector('#archive-player').paused && document.querySelector('#archive-playback-note').hidden", timeout=15000)
+        # An inflated container duration must not keep playback in the older
+        # segment once its verified wall-clock coverage has ended.
+        page.evaluate("code=>runArchiveTest(code)","""archiveCompatCameras.clear();clearArchiveBuffers();archiveSource=id=>sampleURLs[id-1];records=[{id:1,utc_first:'2026-11-25T12:00:00Z',utc_second:null,duration:12,indexed_duration:24},{id:2,utc_first:'2026-11-25T12:00:12Z',utc_second:null,duration:24}];$('archive-date').value='2026-11-25';playRecord(0,11,false,false,true);""")
+        page.wait_for_function("archiveTest.id()===2 && !document.querySelector('#archive-player').paused",timeout=15000)
         # The logo follows the same navigation path as Na żywo, including playback cleanup.
         page.evaluate("code=>runArchiveTest(code)","$('brand-live').disabled=false;$('app-nav').hidden=false;$('camera-view').hidden=true;$('login-panel').hidden=true;ensureLivePlayer=()=>{}")
         page.locator('#brand-live').click()

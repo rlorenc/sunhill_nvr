@@ -9,6 +9,7 @@ let eventMarkers = [];
 let recordPosition = 0;
 let playbackGeneration = 0;
 let archiveLoadGeneration = 0;
+let archiveListController=null;
 let loadedArchiveDate = null;
 let archiveRecordId = null;
 let archiveRequestedDate = null;
@@ -76,7 +77,7 @@ function renderDetectionBoxes(){
     button.setAttribute('aria-pressed',String(detectionBoxesVisible));button.disabled=!workspaceReady;
   }
 }
-function toggleDetectionBoxes(){if(!workspaceReady||!me||me.id!==workspaceOwner)return;detectionBoxesVisible=!detectionBoxesVisible;renderDetectionBoxes();for(const item of syncItems)void drawSyncObjects(item);queueLiveWorkspace();}
+function toggleDetectionBoxes(){if(!workspaceReady||!me||me.id!==workspaceOwner)return;detectionBoxesVisible=!detectionBoxesVisible;if(!detectionBoxesVisible){for(const overlay of document.querySelectorAll('.native-object-overlay,#archive-detection-overlay')){overlay.hidden=true;overlay.replaceChildren();}nativeTracks.clear();nativeArchivePending?.controller?.abort();}renderDetectionBoxes();for(const item of syncItems)void drawSyncObjects(item);queueLiveWorkspace();}
 for(const id of ['live-detection-boxes','archive-detection-boxes','sync-detection-boxes'])$(id)?.addEventListener('click',toggleDetectionBoxes);
 function queueLiveWorkspace(){
   if(!workspaceReady||typeof me==='undefined'||me?.id!==workspaceOwner)return;
@@ -96,10 +97,10 @@ async function flushLiveWorkspace(){
   })();
   try{await workspaceSavePromise;}finally{workspaceSavePromise=null;}
 }
-async function restoreLiveWorkspace(layoutReady=null,stillCurrent=()=>true){
+async function restoreLiveWorkspace(layoutReady=null,stillCurrent=()=>true,bootstrap=null){
   if(!me||workspaceReady&&workspaceOwner===me.id)return;
   const owner=me.id;workspaceOwner=owner;workspaceReady=false;workspacePending=null;liveLayoutOrder=[];liveLayoutSizes.clear();detectionBoxesVisible=true;renderDetectionBoxes();
-  const result=await api('/api/live-workspace','GET',null,5000);if(layoutReady)await layoutReady;if(me?.id!==owner||!stillCurrent())return;
+  const result=bootstrap??await api('/api/live-workspace','GET',null,5000);if(layoutReady)await layoutReady;if(me?.id!==owner||!stillCurrent())return;
   const state=result.workspace;
   if(state){liveLayoutOrder=state.order.map(String);for(const [id,size] of Object.entries(state.sizes))liveLayoutSizes.set(id,size);$('layout-select').value=state.layout_id==null?'':String(state.layout_id);}
   detectionBoxesVisible=state?.detection_boxes!==false;reconcileLiveLayout();workspaceReady=true;renderDetectionBoxes();
@@ -420,11 +421,11 @@ function element(tag, text, className) {
   const node=document.createElement(tag);if(text)node.textContent=text;if(className)node.className=className;return node;
 }
 function formData(form) { return Object.fromEntries(new FormData(form)); }
-async function archivePages(url,key,stillCurrent=()=>true){
+async function archivePages(url,key,stillCurrent=()=>true,signal=null){
   const items=[];let cursor=null;const seen=new Set();
   do {
     if(!stillCurrent())return {[key]:[]};
-    const page=await api(url+(cursor?'&cursor='+encodeURIComponent(cursor):''));
+    const page=await api(url+(cursor?'&cursor='+encodeURIComponent(cursor):''),'GET',null,0,signal);
     if(!stillCurrent())return {[key]:[]};
     if(!Array.isArray(page[key]))throw new Error('Nieprawidłowa odpowiedź archiwum.');
     items.push(...page[key]);
@@ -444,7 +445,7 @@ function cameraHealthText(camera){
 function view(which) {
   closeAccountMenu();
   const cameraWasHidden=$('camera-view').hidden;
-  if(which!=='archive'&&!$('archive-view').hidden){protectedGeneration++;protectedBusy=false;$('protected-panel').open=false;$('archive-object-overlay').hidden=true;nativeArchiveCache={camera:null,at:0,frames:[]};resetMotionSearch();cancelArchiveFrameWatch();playbackGeneration++;archiveLoadGeneration++;calendarGeneration++;archiveAutoRecovery=null;$('archive-calendar-panel').open=false;clearTimeout(previewTimer);$('timeline-preview').hidden=true;$('archive-player').pause();clearArchiveBuffers();}
+  if(which!=='archive'&&!$('archive-view').hidden){protectedGeneration++;protectedBusy=false;$('protected-panel').open=false;$('archive-object-overlay').hidden=true;nativeArchiveCache={camera:null,at:0,frames:[]};resetMotionSearch();cancelArchiveFrameWatch();playbackGeneration++;archiveLoadGeneration++;archiveListController?.abort();calendarGeneration++;archiveAutoRecovery=null;$('archive-calendar-panel').open=false;clearTimeout(previewTimer);$('timeline-preview').hidden=true;$('archive-player').pause();clearArchiveBuffers();}
   if(which!=='sync')stopSync();$('camera-view').hidden=which!=='cameras';$('archive-view').hidden=which!=='archive';$('sync-view').hidden=which!=='sync';$('admin-view').hidden=which!=='admin';$('settings-view').hidden=which!=='settings';
   for(const [id,active] of [['show-cameras',which==='cameras'],['show-archive',which==='archive'||which==='sync'],['show-sync',which==='sync'],['show-settings',which==='settings'],['show-admin',which==='admin']]){const tab=$(id);if(active)tab.setAttribute('aria-current','page');else tab.removeAttribute('aria-current');}
   if(which==='cameras'&&cameraWasHidden&&!cameraRefreshPending)renderCameras();
@@ -458,7 +459,10 @@ async function refreshCameras() {
   const generation=++cameraRefreshGeneration;cameraRefreshPending=true;
   let inventoryReady=false;
   try{
-    const incoming=(await api('/api/cameras')).cameras;
+    let bootstrap=null;
+    try{const data=await api('/api/live-bootstrap','GET',null,5000);if(Array.isArray(data.cameras)&&Array.isArray(data.layouts)&&'workspace' in data)bootstrap=data;}catch(error){if(error.status===401)throw error;}
+    if(generation!==cameraRefreshGeneration)return;
+    const incoming=bootstrap?.cameras??(await api('/api/cameras')).cameras;
     if(generation!==cameraRefreshGeneration)return;
     if(!Array.isArray(incoming))throw new Error('Nieprawidłowa lista kamer.');
     cameras=incoming;cameraListState='ready';inventoryReady=true;
@@ -467,8 +471,8 @@ async function refreshCameras() {
     let layoutError=null;const current=()=>generation===cameraRefreshGeneration;
     // Independent requests share one bounded wait instead of two consecutive
     // network round trips. Apply the saved selection only after options exist.
-    const layoutReady=refreshLayouts(current).catch(error=>{layoutError=error;});
-    const workspaceReady=restoreLiveWorkspace(layoutReady,current).catch(error=>{layoutError=layoutError||error;});
+    const layoutReady=refreshLayouts(current,bootstrap).catch(error=>{layoutError=error;});
+    const workspaceReady=restoreLiveWorkspace(layoutReady,current,bootstrap).catch(error=>{layoutError=layoutError||error;});
     await Promise.all([layoutReady,workspaceReady]);
     if(!current())return;
     if(layoutError)throw layoutError;
@@ -490,8 +494,8 @@ async function refreshCameraStatus(){
     if(camera&&label){updateLiveHealth(label,camera);const detail=card.querySelector('.live-health-detail');if(detail)detail.textContent=cameraHealthText(camera);}
   }
 }
-async function refreshLayouts(stillCurrent=()=>true){
-  const incoming=(await api('/api/layouts','GET',null,5000)).layouts;if(!stillCurrent())return;if(!Array.isArray(incoming))throw new Error('Nieprawidłowa lista układów kamer.');layouts=incoming;const select=$('layout-select'),old=select.value;
+async function refreshLayouts(stillCurrent=()=>true,bootstrap=null){
+  const incoming=bootstrap?.layouts??(await api('/api/layouts','GET',null,5000)).layouts;if(!stillCurrent())return;if(!Array.isArray(incoming))throw new Error('Nieprawidłowa lista układów kamer.');layouts=incoming;const select=$('layout-select'),old=select.value;
   select.replaceChildren(new Option('Wszystkie kamery',''));for(const layout of layouts)select.add(new Option(layout.name,String(layout.id)));select.value=layouts.some(layout=>String(layout.id)===old)?old:'';
   const manage=$('manage-layout-select'),managed=manage.value;manage.replaceChildren(new Option('Wybierz układ',''));for(const layout of layouts)manage.add(new Option(layout.name,String(layout.id)));manage.value=layouts.some(layout=>String(layout.id)===managed)?managed:'';$('delete-layout').disabled=!manage.value;
   const choices=$('layout-cameras');choices.replaceChildren();for(const camera of cameras){const label=element('label');const input=element('input');input.type='checkbox';input.value=String(camera.id);input.checked=true;label.append(input,document.createTextNode(camera.name));choices.append(label);}
@@ -950,6 +954,7 @@ $('protected-refresh').addEventListener('click',()=>refreshProtected());
 $('protected-more').addEventListener('click',()=>refreshProtected(true));
 async function loadArchive(autoStart=false) {
   syncArchiveDateLabel();
+  archiveListController?.abort();archiveListController=typeof AbortController==='function'?new AbortController():null;const signal=archiveListController?.signal;
   const generation=++archiveLoadGeneration,date=$('archive-date').value,camera=activeCamera;
   if(!camera)return false;
   const player=$('archive-player');
@@ -960,7 +965,7 @@ async function loadArchive(autoStart=false) {
   const current=()=>generation===archiveLoadGeneration&&camera===activeCamera&&date===$('archive-date').value;
   $('archive-status').textContent='Wczytywanie nagrań…';notify('');
   try {
-    const recordingData=await archivePages(`/api/cameras/${camera.id}/recordings?date=${encodeURIComponent(date)}`,'recordings',current);
+    const recordingData=await archivePages(`/api/cameras/${camera.id}/recordings?date=${encodeURIComponent(date)}`,'recordings',current,signal);
     if(!current())return false;
     // Keep playback attached to the recording ID even before loadedmetadata.
     const playingId=loadedArchiveDate===date?(archiveRecordId??(player.currentSrc?records[recordPosition]?.id:null)):null;
@@ -980,7 +985,7 @@ async function loadArchive(autoStart=false) {
     renderTimeline();renderEvents();updateArchiveControls();
     // Events are optional metadata. Never delay the video for them or the calendar.
     $('archive-events-status').textContent='Wczytywanie zdarzeń…';
-    void archivePages(`/api/cameras/${camera.id}/events?date=${encodeURIComponent(date)}`,'events',current).then(data=>{
+    void archivePages(`/api/cameras/${camera.id}/events?date=${encodeURIComponent(date)}`,'events',current,signal).then(data=>{
       if(!current())return;eventMarkers=data.events.filter(e=>!removedDetection(e.type));renderTimeline();renderEvents();$('archive-events-status').textContent=eventMarkers.length?'':'Brak zdarzeń.';
     }).catch(error=>{if(current())$('archive-events-status').textContent='Nie udało się pobrać zdarzeń: '+error.message;});
     return true;
@@ -1168,7 +1173,8 @@ $('archive-fullscreen').addEventListener('click',toggleArchiveFullscreen);
 $('archive-exit-fullscreen').addEventListener('click',toggleArchiveFullscreen);
 $('archive-protect').addEventListener('click',async()=>{const record=records.find(item=>item.id===archiveRecordId),camera=activeCamera,date=$('archive-date').value,button=$('archive-protect');if(!record||!camera?.may_download||button.disabled)return;button.disabled=true;try{await api(`/api/recordings/${record.id}/protection`,record.protected?'DELETE':'POST',record.protected?null:{});if(camera===activeCamera&&date===$('archive-date').value){await loadArchive();if($('protected-panel').open)void refreshProtected();}}catch(e){if(camera===activeCamera&&date===$('archive-date').value)notify(e.message);}finally{button.disabled=false;}});
 function bindArchiveMedia(video){
-  const active=()=>video===$('archive-player');
+  const active=()=>video===$('archive-player');let coverageAdvance=-1;
+  const advance=()=>{if(coverageAdvance===playbackGeneration)return;coverageAdvance=playbackGeneration;playNextRecording().catch(error=>notify(error.message,'error'));};
   video.addEventListener('click',()=>{if(active()&&archiveRecordId!==null)$('archive-play').click();});
   video.addEventListener('keydown',event=>{if(active()&&(event.key===' '||event.key==='Enter')){event.preventDefault();if(archiveRecordId!==null)$('archive-play').click();}});
   for(const event of ['play','pause','volumechange'])video.addEventListener(event,()=>{if(active())updateArchiveControls();});
@@ -1176,10 +1182,12 @@ function bindArchiveMedia(video){
   video.addEventListener('waiting',()=>{if(active()&&!archiveSwitch&&archiveRecordId!==null){$('archive-status').textContent='Buforowanie obrazu…';$('archive-detection-overlay').hidden=true;$('archive-object-overlay').hidden=true;}});
   video.addEventListener('seeking',()=>{if(active()){$('archive-detection-overlay').hidden=true;$('archive-object-overlay').hidden=true;}});
   video.addEventListener('error',()=>{if(active()&&!archiveSwitch&&archiveRecordId!==null){cancelArchiveFrameWatch();hideArchiveBoxes();const record=records.find(item=>item.id===archiveRecordId);if(record)void diagnoseArchiveFailure(record,video.error,playbackGeneration);}});
-  video.addEventListener('ended',()=>{if(active()&&!archiveSwitch)playNextRecording().catch(error=>notify(error.message,'error'));});
+  video.addEventListener('ended',()=>{if(active()&&!archiveSwitch)advance();});
   video.addEventListener('seeked',()=>{if(active()&&archiveFrameReady(video))updateArchiveControls();});
   video.addEventListener('timeupdate',()=>{if(!active()||archiveScrubbing||!archiveFrameReady(video))return;
-    const record=records[recordPosition];if(!record||!video.currentSrc||!record.utc_first||record.utc_second)return;const instant=Date.parse(record.utc_first)+video.currentTime*1000;if(!Number.isFinite(instant)||cameraDay(instant)!==$('archive-date').value)return;drawDetectionOverlay(video,instant/1000);void drawArchiveObjects(video,instant);const position=eventSeconds(instant/1000);$('timeline-position').value=String(position);$('timeline-time').textContent=clock(position);warmArchiveNeighbours();});
+    const record=records[recordPosition];if(!record||!video.currentSrc||!record.utc_first||record.utc_second)return;
+    if(record.indexed_duration>record.duration&&video.currentTime>=record.duration){video.pause();hideArchiveBoxes();advance();return;}
+    const instant=Date.parse(record.utc_first)+video.currentTime*1000;if(!Number.isFinite(instant)||cameraDay(instant)!==$('archive-date').value)return;drawDetectionOverlay(video,instant/1000);void drawArchiveObjects(video,instant);const position=eventSeconds(instant/1000);$('timeline-position').value=String(position);$('timeline-time').textContent=clock(position);warmArchiveNeighbours();});
 }
 bindArchiveMedia($('archive-player'));
 const archiveDigitalZoom=installDigitalZoom($('archive-stage'),()=>[$('archive-player'),$('archive-detection-overlay'),$('archive-object-overlay')],()=>archiveRecordId!==null&&$('motion-region-layer').hidden);
@@ -1290,7 +1298,7 @@ async function timelineMatch(value,allowManualAmbiguous=false){
   const result=await api('/api/time/resolve','POST',{local:date+'T'+clock(value),fold:fold===''?null:Number(fold)});
   const instant=Date.parse(result.utc)/1000;
   if(!Number.isFinite(instant))throw new Error('Nieprawidłowy czas osi.');
-  const index=records.findIndex(record=>containsInstant(record,instant));
+  const index=recordIndexAt(records,instant);
   if(index<0)return null;
   if(records[index].utc_second){if(allowManualAmbiguous)return {index,offset:0,ambiguous:true};throw new Error('Starsze nagranie ma niejednoznaczny czas i nie da się ustalić jego wystąpienia.');}
   return {index,offset:instant-Date.parse(records[index].utc_first)/1000};
@@ -1305,7 +1313,7 @@ function timelineSpans(record){
   const spans=[];
   for(const timestamp of [record.utc_first,record.utc_second]){
     if(!timestamp)continue;
-    let start=Date.parse(timestamp)/1000,end=start+Number(record.duration);
+    let start=Date.parse(timestamp)/1000,end=Math.min(start+Number(record.duration),record.coverage_as_of??Infinity);
     if(!Number.isFinite(start)||!Number.isFinite(end)||end<=start)continue;
     while(start<end){
       const current=offset(start),last=offset(Math.max(start,end-0.001));let boundary=end;
@@ -1339,7 +1347,7 @@ function seekToEvent(event){
   timelineRequestGeneration++;clearTimeout(previewTimer);$('timeline-preview').hidden=true;
   $('timeline-fold').value=fold;$('timeline-position').value=String(position);$('timeline-time').textContent=clock(position);rememberTimelineSelection(position);
   const instant=event.day_timestamp??event.timestamp;
-  const index=records.findIndex(r=>!r.utc_second&&r.utc_first&&Date.parse(r.utc_first)/1000<=instant&&instant<Date.parse(r.utc_first)/1000+r.duration);
+  const index=recordIndexAt(records,instant,true);
   if(index>=0){if(!removedDetection(event.type)&&event.box&&!eventMarkers.some(e=>e.id===event.id))eventMarkers=[...eventMarkers,event];playRecord(index,instant-Date.parse(records[index].utc_first)/1000);}else notify('Brak jednoznacznego nagrania dla tego zdarzenia.');
 }
 function renderEvents(){
@@ -1370,17 +1378,19 @@ function drawDetectionOverlay(video,instant){
 }
 // Use only observed camera coordinates, never generated boxes. Keep trails session-local.
 function paintNativeObjects(overlay,video,frame,tracks=null){
-  if(!overlay)return;overlay.hidden=true;overlay.replaceChildren();
-  if(!frame||!video?.videoWidth||!video.videoHeight||!video.clientWidth||!video.clientHeight)return;
+  if(!overlay)return;overlay.hidden=true;let used=0;
+  const reuse=(kind)=>{let node=overlay.children[used];if(!node||node.className!==kind){const fresh=element('span',null,kind);if(node)node.replaceWith(fresh);else overlay.append(fresh);node=fresh;}used++;return node;};
+  if(!frame||!video?.videoWidth||!video.videoHeight||!video.clientWidth||!video.clientHeight){overlay.replaceChildren();return;}
   const scale=Math.min(video.clientWidth/video.videoWidth,video.clientHeight/video.videoHeight),w=video.videoWidth*scale,h=video.videoHeight*scale,x=(video.clientWidth-w)/2,y=(video.clientHeight-h)/2;
   if(tracks&&tracks.session!==frame.session){tracks.session=frame.session;tracks.paths.clear();}
   const seen=new Set();
   for(const obj of frame.objects||[]){if(removedDetection(obj.kind))continue;const b=obj.box;if(!Array.isArray(b)||b.length!==4||!b.every(Number.isFinite))continue;const [bx,by,bw,bh]=b;if(bx<0||by<0||bw<=0||bh<=0||bx+bw>1.000001||by+bh>1.000001)continue;
-    const box=element('span',null,'detection-box');box.dataset.kind=obj.kind;Object.assign(box.style,{left:(x+bx*w)+'px',top:(y+by*h)+'px',width:bw*w+'px',height:bh*h+'px'});overlay.append(box);seen.add(obj.id);
-    if(tracks&&obj.tracked!==false){let path=tracks.paths.get(obj.id)||[];if(path.length&&frame.stamp_ms-path[path.length-1].t>3000)path=[];if(!path.length||path[path.length-1].t<frame.stamp_ms)path.push({t:frame.stamp_ms,x:bx+bw/2,y:by+bh/2});path=path.slice(-12);tracks.paths.set(obj.id,path);for(const point of path){const dot=element('span',null,'native-track-dot');dot.style.left=(x+point.x*w)+'px';dot.style.top=(y+point.y*h)+'px';overlay.append(dot);}}
+    const box=reuse('detection-box');box.dataset.kind=obj.kind;Object.assign(box.style,{left:(x+bx*w)+'px',top:(y+by*h)+'px',width:bw*w+'px',height:bh*h+'px'});seen.add(obj.id);
+    if(tracks&&obj.tracked!==false){let path=tracks.paths.get(obj.id)||[];if(path.length&&frame.stamp_ms-path[path.length-1].t>3000)path=[];if(!path.length||path[path.length-1].t<frame.stamp_ms)path.push({t:frame.stamp_ms,x:bx+bw/2,y:by+bh/2});path=path.slice(-12);tracks.paths.set(obj.id,path);for(const point of path){const dot=reuse('native-track-dot');dot.style.left=(x+point.x*w)+'px';dot.style.top=(y+point.y*h)+'px';}}
   }
   if(tracks)for(const key of tracks.paths.keys())if(!seen.has(key))tracks.paths.delete(key);
-  overlay.hidden=!overlay.children.length;
+  while(overlay.children.length>used)overlay.lastElementChild.remove();
+  overlay.hidden=!used;
 }
 // Approximate alignment using the local MSE buffer and server receipt clock.
 // No camera-to-screen clock is established by RTSP; never invent coordinates
@@ -1409,7 +1419,7 @@ async function pollNativeObjects(){
 setInterval(pollNativeObjects,1000);
 let nativeArchiveCache={camera:null,at:0,frames:[]},nativeArchivePending=null;
 async function drawArchiveObjects(video,instant){
-  const overlay=$('archive-object-overlay');if(!overlay||!activeCamera)return;if(!archiveFrameReady(video)){overlay.hidden=true;return;}
+  const overlay=$('archive-object-overlay');if(!overlay||!activeCamera)return;if(!detectionBoxesVisible){overlay.hidden=true;nativeArchivePending?.controller?.abort();return;}if(!archiveFrameReady(video)){overlay.hidden=true;return;}
   const cid=activeCamera.id,gen=playbackGeneration;
   if(nativeArchiveCache.camera!==cid||Math.abs(nativeArchiveCache.at-instant)>4000){
     overlay.hidden=true;
@@ -1419,7 +1429,7 @@ async function drawArchiveObjects(video,instant){
     const timeout=pending.controller?setTimeout(()=>pending.controller.abort(),5000):null;
     try{const result=await api(`/api/cameras/${cid}/metadata-history?at_ms=${Math.round(instant)}`,'GET',null,0,pending.controller?.signal);if(activeCamera?.id!==cid||gen!==playbackGeneration||$('archive-view').hidden)return;nativeArchiveCache={camera:cid,at:instant,frames:result.frames||[]};}catch(error){return;}finally{if(timeout!==null)clearTimeout(timeout);if(nativeArchivePending===pending)nativeArchivePending=null;}
   }
-  if(!me||activeCamera?.id!==cid||gen!==playbackGeneration||$('archive-view').hidden||!archiveFrameReady(video))return;
+  if(!me||!detectionBoxesVisible||activeCamera?.id!==cid||gen!==playbackGeneration||$('archive-view').hidden||!archiveFrameReady(video))return;
   const record=records[recordPosition],now=record?Date.parse(record.utc_first)+video.currentTime*1000:NaN;if(!Number.isFinite(now))return;
   const frame=nativeArchiveCache.frames.filter(f=>Math.abs(f.stamp_ms-now)<=600).sort((a,b)=>Math.abs(a.stamp_ms-now)-Math.abs(b.stamp_ms-now))[0];paintNativeObjects(overlay,video,frame);
 }
@@ -1720,12 +1730,26 @@ $('show-admin').addEventListener('click',async()=>{try{if(!me||me.role!=='admin'
 $('load-archive').addEventListener('click',()=>loadArchive(true));
 $('archive-date').addEventListener('change',()=>loadArchive(true));
 function containsInstant(record,instant){
+  if(!Number.isFinite(instant)||instant>=(record.coverage_as_of??Infinity))return false;
   return [record.utc_first,record.utc_second].some(value=>value&&Date.parse(value)/1000<=instant&&instant<Date.parse(value)/1000+record.duration);
+}
+// An older overlapping segment must not shadow a newer valid recording.
+// Prefer an unambiguous offset; preserve the legacy DST warning when it is
+// the only match. Stable tie-break avoids switching identical-start files.
+function recordIndexAt(list,instant,requireUnambiguous=false){
+  let best=-1,bestStart=-Infinity,bestAmbiguous=true;
+  for(let i=0;i<list.length;i++){
+    const record=list[i],ambiguous=Boolean(record.utc_second);
+    if((requireUnambiguous&&ambiguous)||!containsInstant(record,instant))continue;
+    const start=Math.max(...[record.utc_first,record.utc_second].filter(Boolean).map(v=>Date.parse(v)/1000).filter(v=>v<=instant&&instant<v+record.duration));
+    if(best<0||(!ambiguous&&bestAmbiguous)||(ambiguous===bestAmbiguous&&start>bestStart)){best=i;bestStart=start;bestAmbiguous=ambiguous;}
+  }
+  return best;
 }
 for(const button of document.querySelectorAll('[data-recent]'))button.addEventListener('click',async()=>{
   const target=Date.now()/1000-Number(button.dataset.recent)*60;$('archive-date').value=cameraDay(target*1000);
   if(!await loadArchive())return;
-  const index=records.findIndex(record=>containsInstant(record,target));
+  const index=recordIndexAt(records,target);
   if(index<0){notify('Brak ukończonego nagrania dla wybranego czasu.');return;}
   if(records[index].utc_second){notify('Czas nagrania jest niejednoznaczny po zmianie czasu.');return;}
   playRecord(index,target-Date.parse(records[index].utc_first)/1000);
@@ -1763,7 +1787,7 @@ async function seekArchive(delta){
   timelineRequestGeneration++;clearTimeout(previewTimer);$('timeline-preview').hidden=true;archiveScrubbing=false;archiveAutoRecovery=null;
   const day=cameraDay(target*1000),camera=activeCamera;
   if(day!==$('archive-date').value){$('archive-date').value=day;if(!await loadArchive()||activeCamera!==camera||request!==archiveSeekRequest)return;}
-  const index=records.findIndex(r=>containsInstant(r,target));
+  const index=recordIndexAt(records,target);
   if(index<0){notify('Brak nagrania w wybranym czasie.');return;}
   if(records[index].utc_second){notify('Wybrany czas jest niejednoznaczny po zmianie czasu.');return;}
   const offset=target-Date.parse(records[index].utc_first)/1000;
@@ -2004,7 +2028,7 @@ function syncCurrentSeconds(){return syncPlaying?syncBase+(performance.now()-syn
 function renderSync(force=false){
   if(syncLoading||cameraDay(syncSeconds*1000)!==syncDay)return;
   for(const item of syncItems){
-    const record=item.records.find(r=>containsInstant(r,syncSeconds));
+    const record=item.records[recordIndexAt(item.records,syncSeconds)];
     if(!record||record.utc_second){if(item.active!==null||item.standby)resetSyncMedia(item);setSyncStatus(item,record?'Niejednoznaczny czas':'Brak nagrania','gap');continue;}
     const align=(initial=false)=>{
       if(item.active!==record.id||!syncItems.includes(item)||syncLoading||cameraDay(syncSeconds*1000)!==syncDay)return;

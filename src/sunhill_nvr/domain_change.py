@@ -40,7 +40,7 @@ def _clean(adapter: SystemAdapter) -> None:
     tls_apply._sync(adapter.state)
 
 def _restart(adapter: SystemAdapter) -> None:
-    adapter._command(['/usr/bin/systemctl','restart','sunhill-web.service','sunhill-live-proxy.service'])
+    adapter._command(['/usr/bin/systemctl','restart','sunhill-web.service','sunhill-media.service','sunhill-live-proxy.service'])
     adapter._command(['/usr/bin/systemctl','reload','nginx.service'])
 
 def _check(adapter: SystemAdapter, hostname: str) -> None:
@@ -49,7 +49,7 @@ def _check(adapter: SystemAdapter, hostname: str) -> None:
     deadline=time.monotonic()+30
     while True:
         try:
-            for unit in ('sunhill-web.service','sunhill-live-proxy.service','nginx.service'):
+            for unit in ('sunhill-web.service','sunhill-media.service','sunhill-live-proxy.service','nginx.service'):
                 adapter._command(['/usr/bin/systemctl','is-active','--quiet',unit])
             with opener.open(request,timeout=5) as response:
                 if response.status!=200 or not response.headers.get('Content-Type','').startswith('text/html'):

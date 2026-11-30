@@ -11,7 +11,7 @@ from .controller import service_ready
 from .lifecycle import ENABLED
 
 SERVICES = (
-    'nginx.service', 'sunhill-activity.service', 'sunhill-web.service',
+    'nginx.service', 'sunhill-activity.service', 'sunhill-web.service', 'sunhill-media.service',
     'sunhill-live-proxy.service', 'sunhill-go2rtc.service',
     'sunhill-export.service', 'sunhill-index.service', 'sunhill-recorder.service',
     'sunhill-health.service', 'sunhill-stream-health.service', 'sunhill-clock.service',
@@ -46,6 +46,9 @@ def check(host: str, *, run=subprocess.run, opener=None, readiness=None, rtsp_on
     with opener.open('http://127.0.0.1:8088/internal/health', timeout=3) as response:
         if response.status != 200 or response.read(1024) != b'{"status":"ok"}':
             raise RuntimeError('web application health check failed')
+    with opener.open('http://127.0.0.1:8089/internal/health', timeout=3) as response:
+        if response.status != 200 or response.read(1024) != b'{"status":"ok"}':
+            raise RuntimeError('media application health check failed')
     request = urllib.request.Request('http://127.0.0.1:8080/', headers={'Host': host})
     with opener.open(request, timeout=3) as response:
         if response.status != 200 or not response.headers.get('Content-Type', '').startswith('text/html'):

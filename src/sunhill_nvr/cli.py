@@ -197,6 +197,9 @@ def control_rtsp_once(config, service_user: str='sunhill') -> None:
     uri='file:'+quote(str(config.database),safe='/')+'?mode=ro'
     with contextlib.closing(sqlite3.connect(uri,uri=True,timeout=10)) as db:
         database.require_recording_modes(db)
+        from . import web_capacity
+        web_capacity.reconcile(db)
+        web_capacity.reconcile(db,marker=web_capacity.MEDIA_MARKER,media=True)
         controller.reconcile_gateway(db,config.control_state,account.pw_gid)
 
 

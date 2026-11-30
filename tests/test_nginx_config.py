@@ -4,8 +4,14 @@ from sys import path
 path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
 from sunhill_nvr.nginx_config import render
 class NginxTests(unittest.TestCase):
+ def test_public_asset_compression(self):
+    c=render('nvr.example.com')
+    self.assertIn('gzip on;',c);self.assertIn('gzip_vary on;',c)
+    self.assertIn('gzip_types text/css text/javascript application/javascript;',c)
+    self.assertNotIn('gzip_types application/json',c)
  def test_restricted_proxy(self):
     c=render('nvr.example.com')
+    self.assertIn('proxy_pass http://127.0.0.1:8089;',c);self.assertIn('location ~ "^/api/(recordings|export-jobs)/[1-9][0-9]{0,12}/file$"',c)
     self.assertIn('auth_request /internal/live-auth;',c);self.assertIn('location /live/ { return 404; }',c)
     self.assertIn('listen 127.0.0.1:8080;',c);self.assertNotIn('location /api/streams',c)
     self.assertIn('if (-f /opt/sunhill-nvr/config/maintenance.flag) { return 503; }',c)

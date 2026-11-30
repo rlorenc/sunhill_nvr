@@ -8,7 +8,7 @@ import subprocess
 # but rejecting a port used on a specific interface also avoids IPv6/dual-stack
 # ambiguity and unintentional connection to a different application's service.
 REQUIRED_TCP_PORTS = {1984: 'go2rtc', 1985: 'live proxy', 1986: 'audio backchannel',
-                      80: 'LAN HTTP access', 8080: 'Nginx tunnel endpoint', 8088: 'web application',
+                      80: 'LAN HTTP access', 8080: 'Nginx tunnel endpoint', 8088: 'web application', 8089: 'media application',
                       8554: 'local RTSP gateway'}
 
 def require_systemd_operational(*, run=subprocess.run) -> str:

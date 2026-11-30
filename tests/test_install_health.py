@@ -38,7 +38,7 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(calls, [('is-active',unit) for unit in SERVICES]+[('is-enabled',unit) for unit in BOOT_UNITS])
         self.assertNotIn('sunhill-go2rtc.service',BOOT_UNITS)
         self.assertEqual(probes, [('sunhill-go2rtc.service', 3)])
-        self.assertEqual(opener.requests[1].get_header('Host'), 'nvr.example.com')
+        self.assertEqual(opener.requests[2].get_header('Host'), 'nvr.example.com')
 
     def test_running_but_disabled_service_is_rejected(self):
         def run(command,**kwargs):

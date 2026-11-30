@@ -342,7 +342,7 @@ nginx -t
 PYTHONPATH=/opt/sunhill-nvr/recovery/app /usr/bin/python3 -c 'from sunhill_nvr.upgrade_admin import context; context()'
 systemctl daemon-reload
 start_initial_services
-systemctl enable --now sunhill-activity.service sunhill-web.service sunhill-live-proxy.service sunhill-export.service \
+systemctl enable --now sunhill-activity.service sunhill-web.service sunhill-media.service sunhill-live-proxy.service sunhill-export.service \
     sunhill-index.service sunhill-recorder.service sunhill-health.service sunhill-stream-health.service sunhill-clock.service sunhill-retention.service sunhill-retention-preview.service \
     sunhill-controller.timer sunhill-upgrade-ready.service sunhill-upgrade-apply.timer
 systemctl enable --now nginx
