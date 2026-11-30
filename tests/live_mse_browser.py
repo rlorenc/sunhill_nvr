@@ -39,10 +39,10 @@ with sync_playwright() as p:
     page=browser.new_page()
     page.set_content('<video id="v" muted playsinline></video>')
     page.evaluate('()=>{'+update+'''
-window.startBurst=async(parts)=>{
+window.startBurst=async(parts,startup=4.5)=>{
   const video=document.querySelector('video');video.muted=true;
   const ms=new MediaSource();video.src=URL.createObjectURL(ms);
-  const state={video,sunhillBufferTarget:4.5,play(){video.play().catch(()=>{});}};
+  const state={video,sunhillBufferTarget:4.5,sunhillStartupBuffer:startup,play(){video.play().catch(()=>{});}};
   window.state=state;window.seeks=0;video.addEventListener('seeking',()=>window.seeks++);
   await new Promise(resolve=>ms.addEventListener('sourceopen',resolve,{once:true}));
   const buffer=ms.addSourceBuffer('video/mp4; codecs="avc1.42C01E"');
@@ -68,5 +68,11 @@ window.startBurst=async(parts)=>{
     assert page.evaluate('seeks')==initial_seeks
     assert page.evaluate('state.video.getVideoPlaybackQuality().totalVideoFrames')>=40
     assert page.evaluate('state.video.playbackRate')==1
+    # With the adaptive startup threshold, the same first four-second GOP
+    # is enough to play; steady-state threshold remains covered by unit tests.
+    page.set_content('<video id="v" muted playsinline></video>')
+    page.evaluate('(parts)=>startBurst(parts,2.5)',encoded)
+    page.wait_for_function('!state.sunhillBufferWaiting && !state.video.paused && state.video.currentTime>.25')
+    assert page.evaluate('state.video.getVideoPlaybackQuality().totalVideoFrames')>0
     browser.close()
 print('Chromium MSE: real H.264 four-second fragments, contiguous buffer, continuous clock and decoded frames OK')

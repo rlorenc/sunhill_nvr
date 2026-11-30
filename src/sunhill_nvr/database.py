@@ -145,6 +145,10 @@ CREATE TABLE camera_native_capabilities (camera_id INTEGER NOT NULL REFERENCES c
 UPDATE camera_metadata_options SET source_mode='auto';
 DELETE FROM camera_metadata_latest;
 DELETE FROM camera_motion_latest;
+''',
+16: '''
+CREATE INDEX idx_event_interval_end ON event_markers(COALESCE(ended_at,last_seen,started_at),started_at,camera_id);
+CREATE INDEX idx_event_object_recent ON event_markers(camera_id,event_type,started_at DESC) WHERE source='camera-object';
 '''
 }
 

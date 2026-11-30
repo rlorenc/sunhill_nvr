@@ -18,6 +18,7 @@ with sync_playwright() as p:
     assert page.locator('#cameras>.camera').count()==11
     assert page.locator('#cameras .live-options:visible').count()==0
     assert page.locator('#cameras video[controls]').count()==0
+    assert page.evaluate('controlCalls.length===0')
     assert page.locator('#cameras video-stream .info .mode').count()==11
     assert page.locator('#cameras video-stream .info .mode:visible').count()==0
     page.evaluate('document.querySelector("video-stream .info .status").textContent="Test błędu"')
@@ -50,7 +51,8 @@ with sync_playwright() as p:
     page.evaluate('testResetLayout()')
     first.locator('.live-options-trigger').click();assert menu.is_visible()
     assert first.bounding_box()['height']==b['height']
-    page.wait_for_function('controlCalls.length>=11')
+    page.wait_for_function('controlCalls.length>=2')
+    assert page.evaluate('controlCalls.every(x=>x.url.includes("/cameras/1/"))')
     assert menu.locator('.device-controls').count()==0
     assert menu.get_by_role('button',name='Powiększ',exact=True).count()==0
     assert menu.get_by_role('button',name='Zmniejsz',exact=True).count()==0

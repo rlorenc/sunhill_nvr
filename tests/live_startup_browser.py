@@ -99,5 +99,16 @@ start();
         page.locator('#show-cameras').click()
         assert page.locator('#account-options').is_hidden()
     assert not errors,errors
+    page.close();page,errors=fresh_page();page.wait_for_function('window.connections===11')
+    # A group outage must no longer require five additional five-second cycles.
+    page.evaluate("""()=>{let now=Date.now();Date.now=()=>now;testRecover();now+=21000;testRecover();}""")
+    page.wait_for_function('connections===22',timeout=3000)
+    assert page.evaluate('disconnects===11 && badAutoplay===0')
+    assert not errors,errors
+    page.close();page,errors=fresh_page();page.wait_for_function('connections===11')
+    # Any random tile can fail startup; do not wait for the steady-state 20 s watchdog.
+    page.evaluate("""()=>{let now=Date.now();Date.now=()=>now;testRecover();now+=9000;for(const card of document.querySelectorAll('.camera'))if(card.dataset.cameraId!=='7')card.querySelector('video').currentTime=9;testRecover();}""")
+    assert page.evaluate('connections===12 && disconnects===1')
+    assert not errors,errors
     browser.close()
 print('Chromium live startup: 11 connections once, restored layout, muted before connect, overlay, resize, targeted recovery, refresh/reload OK')

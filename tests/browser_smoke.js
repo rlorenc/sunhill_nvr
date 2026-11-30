@@ -84,10 +84,20 @@ eval(code+`
   await playNextRecording();
   if($('archive-date').value!=='2026-11-22'||!$('archive-player').src.endsWith('/12/file'))throw new Error('midnight transition failed');
   if(cameraDay(Date.parse('2026-11-21T23:10:00Z'))!=='2026-11-22')throw new Error('camera timezone date failed');
-  records=[previous];recordPosition=0;$('archive-date').value='2026-11-21';loadedArchiveDate='2026-11-21';
+  records=[previous];recordPosition=0;archiveRecordId=11;archivePlaybackIntent=null;$('archive-date').value='2026-11-21';loadedArchiveDate='2026-11-21';
   $('archive-player').currentSrc='https://nvr.example/11/file';$('archive-player').currentTime=1;
   await seekArchive(1);
   if($('archive-date').value!=='2026-11-22'||!$('archive-player').src.endsWith('/12/file'))throw new Error('midnight seek failed');
+  // A relative seek during the initial load must use the requested position, not stale media time or first event.
+  records=[{...previous,id:21,utc_first:'2026-11-21T12:00:00Z',local_time:'2026-11-21T13:00:00',duration:120}];
+  $('archive-date').value='2026-11-21';loadedArchiveDate='2026-11-21';
+  $('archive-player').currentSrc='';$('archive-player').currentTime=0;$('archive-player').readyState=0;
+  eventMarkers=[{id:1,timestamp:Date.parse(records[0].utc_first)/1000+5,type:'person'}];
+  playRecord(0,60,false,true);await seekArchive(-10);
+  if(archivePlaybackIntent.offset!==50||archiveRecordId!==21||!archivePlaybackIntent.keepPaused)throw new Error('seek lost pending target');
+  await seekArchive(-10);if(archivePlaybackIntent.offset!==40)throw new Error('repeated seek lost pending target');
+  // Restore actual media state for the refresh test below.
+  archivePlaybackIntent=null;archiveRecordId=12;$('archive-player').readyState=2;
   // A same-day archive refresh must not silently change the playing recording.
   records=[previous,following];recordPosition=1;loadedArchiveDate='2026-11-22';$('archive-date').value='2026-11-22';
   $('archive-player').currentSrc='https://nvr.example/api/recordings/12/file';
@@ -170,7 +180,7 @@ eval(code+`
   $('timeline-fold').value='';let ambiguous=false;try{await timelineMatch(9020);}catch(error){ambiguous=true;}if(!ambiguous)throw new Error('ambiguous time was silently selected');
   records=[{id:58,local_time:'2026-10-25T02:59:50',utc_first:'2026-10-25T00:59:50Z',utc_second:null,duration:30}];recordPosition=0;
   const spans=timelineSpans(records[0]);if(spans.length!==2||Math.abs(spans[0][0]-10790)>0.01||Math.abs(spans[1][0]-7200)>0.01)throw new Error('timeline coverage did not split at the DST transition');
-  $('archive-player').currentSrc='https://nvr.example/58/file';$('archive-player').currentTime=20;$('archive-player').listeners.timeupdate();
+  archivePlaybackIntent=null;archiveRecordId=58;$('archive-player').videoWidth=160;$('archive-player').videoHeight=90;$('archive-player').currentSrc='https://nvr.example/api/recordings/58/file';$('archive-player').currentTime=20;$('archive-player').listeners.timeupdate();
   if($('timeline-time').textContent!=='02:00:10')throw new Error('timeline did not follow the DST clock transition');
   $('export-form').elements={start:{value:''},end:{value:''},start_fold:{value:''},end_fold:{value:''}};
   $('archive-date').value='2026-11-21';$('timeline-fold').value='';

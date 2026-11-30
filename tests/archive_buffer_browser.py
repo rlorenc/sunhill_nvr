@@ -9,7 +9,7 @@ with tempfile.TemporaryDirectory() as directory:
     samples=[]
     for color in ('red','blue'):
         path=Path(directory)/(color+'.mp4')
-        subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i',f'color={color}:s=160x90:r=10','-t','4','-c:v','libx264','-pix_fmt','yuv420p','-movflags','+faststart',str(path)],check=True)
+        subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i',f'color={color}:s=160x90:r=10','-t','24','-c:v','libx264','-pix_fmt','yuv420p','-movflags','+faststart',str(path)],check=True)
         samples.append(base64.b64encode(path.read_bytes()).decode())
     with sync_playwright() as p:
         browser=p.chromium.launch(executable_path=os.environ.get('SUNHILL_BROWSER_EXECUTABLE','/usr/bin/chromium'),headless=True,args=['--no-sandbox','--disable-dev-shm-usage'])
@@ -24,11 +24,11 @@ with tempfile.TemporaryDirectory() as directory:
         js=js.rstrip()[:-len('start();')]
         page.evaluate(js+'''\nme={timezone:'Europe/Warsaw'};activeCamera={id:1,name:'Test',may_download:true};
         $('application').hidden=false;$('archive-view').hidden=false;$('archive-date').value='2026-11-25';
-        records=[{id:1,utc_first:'2026-11-25T12:00:00Z',utc_second:null,duration:4},{id:2,utc_first:'2026-11-25T12:00:04Z',utc_second:null,duration:4}];
+        records=[{id:1,utc_first:'2026-11-25T12:00:00Z',utc_second:null,duration:24},{id:2,utc_first:'2026-11-25T12:00:24Z',utc_second:null,duration:24}];
         archiveSource=id=>sampleURLs[id-1];
-        window.archiveTest={play:()=>playRecord(0,1,true,true),warm:warmArchiveNeighbours,seek:()=>playRecord(1,1,false,true),back:()=>playRecord(0,2,false,true),id:()=>archiveRecordId,count:()=>archiveBuffers.size,clear:clearArchiveBuffers,pending:()=>Boolean(archiveSwitch)};
+        window.archiveTest={play:()=>playRecord(0,12,true,true),warm:warmArchiveNeighbours,seek:()=>playRecord(1,1,false,true),back:()=>playRecord(0,2,false,true),id:()=>archiveRecordId,count:()=>archiveBuffers.size,clear:clearArchiveBuffers,pending:()=>Boolean(archiveSwitch)};
         window.runArchiveTest=code=>eval(code);archiveTest.play();''')
-        page.wait_for_function('document.querySelector("#archive-player").readyState>=2 && Math.abs(document.querySelector("#archive-player").currentTime-1)<0.15')
+        page.wait_for_function('document.querySelector("#archive-player").readyState>=2 && Math.abs(document.querySelector("#archive-player").currentTime-12)<0.15')
         page.evaluate('archiveTest.warm()');page.wait_for_function('archiveTest.count()===1 && document.querySelector(".archive-standby").readyState>=2')
         page.evaluate('window.oldVideo=document.querySelector("#archive-player");archiveTest.seek()')
         page.wait_for_function('archiveTest.id()===2 && !archiveTest.pending() && Math.abs(document.querySelector("#archive-player").currentTime-1)<0.15')
@@ -39,6 +39,35 @@ with tempfile.TemporaryDirectory() as directory:
         assert page.evaluate('document.fullscreenElement?.id==="archive-stage"')
         page.locator('#archive-exit-fullscreen').click();page.wait_for_function('!document.fullscreenElement')
         page.evaluate('archiveTest.clear()');assert page.evaluate('archiveTest.count()===0 && document.querySelectorAll("#archive-stage video").length===1')
+        # Seek twice while the browser is still opening the file, with an unrelated event present.
+        page.evaluate("code=>runArchiveTest(code)","""(async()=>{const video=$('archive-player');video.pause();video.removeAttribute('src');video.load();eventMarkers=[{id:1,timestamp:Date.parse(records[0].utc_first)/1000+5,type:'person'}];playRecord(0,22,false,true);await seekArchive(-10);await seekArchive(-10);})()""")
+        page.wait_for_function('document.querySelector("#archive-player").readyState>=2 && Math.abs(document.querySelector("#archive-player").currentTime-2)<0.15')
+        assert page.evaluate('archiveTest.id()===1 && document.querySelector("#archive-player").paused')
+        # A new seek with no compositor acknowledgement must not show stale boxes.
+        # Drop only the first frame callback, accelerate the watchdog, then let
+        # the same MP4 decode normally after its one retry.
+        page.wait_for_function("runArchiveTest('archivePlaybackIntent.pending===false')")
+        page.evaluate("code=>runArchiveTest(code)","""playRecord(0,12,false,true)""")
+        page.wait_for_function("runArchiveTest('archivePlaybackIntent.pending===false')")
+        page.evaluate("code=>runArchiveTest(code)","""(()=>{
+          const video=$('archive-player'),request=video.requestVideoFrameCallback.bind(video),timer=window.setTimeout;
+          video.requestVideoFrameCallback=()=>{video.requestVideoFrameCallback=request;return -1;};
+          window.setTimeout=(fn,ms,...args)=>timer(fn,ms===8000?700:ms,...args);
+          window.seekGeneration=playbackGeneration;window.restoreTimer=()=>{window.setTimeout=timer;};
+          $('archive-detection-overlay').hidden=false;$('archive-object-overlay').hidden=false;
+          eventMarkers=[{id:9,timestamp:Date.parse(records[0].utc_first)/1000+2,type:'motion',source:'reolink',box:[.1,.1,.2,.2]}];
+          seekArchive(-10);drawDetectionOverlay(video,Date.parse(records[0].utc_first)/1000+2);
+        })()""")
+        assert page.locator('#archive-object-overlay').is_hidden()
+        assert page.locator('#archive-detection-overlay').is_hidden()
+        assert page.evaluate("runArchiveTest('archivePlaybackIntent.pending')")
+        page.wait_for_function("runArchiveTest('playbackGeneration===seekGeneration+2 && archivePlaybackIntent.pending===false && archiveRecordId===1')",timeout=10000)
+        page.evaluate('restoreTimer()')
+        assert page.evaluate("Math.abs(document.querySelector('#archive-player').currentTime-2)<.15 && document.querySelector('#archive-player').paused")
+        # Check rendered pixels rather than only readyState or currentTime.
+        screenshot=base64.b64encode(page.locator('#archive-player').screenshot()).decode()
+        r,g,b=page.evaluate("""async data=>{const image=new Image();image.src='data:image/png;base64,'+data;await image.decode();const canvas=document.createElement('canvas');canvas.width=image.width;canvas.height=image.height;const ctx=canvas.getContext('2d');ctx.drawImage(image,0,0);return Array.from(ctx.getImageData(Math.floor(image.width/2),Math.floor(image.height/2),1,1).data).slice(0,3);}""",screenshot)
+        assert r>150 and g<60 and b<60,(r,g,b)
         # Protection has its own stripe and does not replace recording/event colours.
         page.evaluate("code=>runArchiveTest(code)","records[0].protected=true;eventMarkers=[{id:1,timestamp:1795608002,type:'person'}];renderTimeline()")
         assert page.locator('#timeline-track .timeline-segment').count()==1

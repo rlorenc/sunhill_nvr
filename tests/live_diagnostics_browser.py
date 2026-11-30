@@ -14,7 +14,9 @@ with sync_playwright() as p:
     assert result['stats']['fps']==25 and abs(result['stats']['droppedPercent']-100*5/30)<.001
     assert result['matches'][:4]==[None]*4 and result['matches'][4:]==[None,1000,2000],result
     assert result['paused'] is None and result['hole'] is None and result['newSession'] is None
-    assert sorted(result['calls'])==list(range(11)),result
+    assert result['calls']==[0,1],result
+    page.wait_for_function('calls.length===11',timeout=3000)
+    assert sorted(page.evaluate('calls'))==list(range(11))
     page.evaluate('()=>{calls=[];test.recoverLivePlayers();}');assert page.evaluate('calls.length')==2
     browser.close()
 print('Chromium diagnostics: browser frame counters, delayed native coordinates, paused/discontinuous video, session reset and fair bounded reconnect OK')

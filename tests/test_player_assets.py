@@ -81,6 +81,18 @@ console.log(JSON.stringify(results));
         self.assertEqual(result[12],[False,False,3,1,47.5,1])
         self.assertEqual(result[13][:4],[True,True,3,1])
 
+    @unittest.skipUnless(shutil.which('node'), 'Node required for JS execution')
+    def test_adaptive_startup_buffer_retains_steady_state_target(self):
+        script=assets.patch_rtc(FIXTURE)+'''
+const state={sunhillBufferTarget:4.5,sunhillStartupBuffer:2.5,plays:0,play(){this.plays++;this.video.paused=false;}};
+let end=3;const video={paused:true,currentTime:0,readyState:4,seeking:false,playbackRate:1,src:'blob:a',pause(){this.paused=true;},buffered:{length:1,start:()=>0,end:()=>end}};state.video=video;
+update.call(state,end);const startup=[state.plays,video.paused];
+video.currentTime=2.9;video.readyState=2;update.call(state,end);end=6;update.call(state,end);const waiting=[state.plays,video.paused];end=8;update.call(state,end);const recovered=[state.plays,video.paused];
+console.log(JSON.stringify([startup,waiting,recovered]));
+'''
+        out=subprocess.run(['node','-'],input=script,text=True,capture_output=True,check=True)
+        self.assertEqual(json.loads(out.stdout), [[1,False],[1,True],[2,False]])
+
     def test_loopback_only_and_dependency_import(self):
         response = MagicMock(status=200)
         response.getheader.return_value='identity'

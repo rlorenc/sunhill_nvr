@@ -37,6 +37,24 @@ VISIBLE_EVENT_SQL = """(e.source NOT IN ('camera-object','reolink','onvif-events
  OR (CASE alarm.source WHEN 'reolink' THEN 0 WHEN 'onvif-events' THEN 1 ELSE 2 END)<(CASE e.source WHEN 'reolink' THEN 0 WHEN 'onvif-events' THEN 1 ELSE 2 END))))"""
 
 
+DAY_VISIBLE_EVENT_SQL = VISIBLE_EVENT_SQL.replace("FROM event_markers alarm", "FROM day_events alarm")
+
+
+def day_candidates(camera=False):
+    """Disjoint indexed ranges; include intervals crossing midnight without scanning history."""
+    scope='camera_id=? AND ' if camera else ''
+    return (f'SELECT id FROM event_markers WHERE {scope}started_at>=? AND started_at<? '
+            f'UNION ALL SELECT id FROM event_markers INDEXED BY idx_event_interval_end WHERE {scope}started_at<? '
+            'AND COALESCE(ended_at,last_seen,started_at)>=?')
+
+
+def day_events_sql(camera=False):
+    # Any interval covering a candidate must itself overlap this same day.
+    # Materialize once rather than repeatedly scanning the full event history.
+    return ('WITH day_events AS MATERIALIZED (SELECT e.* FROM ('
+            + day_candidates(camera) + ') candidate JOIN event_markers e ON e.id=candidate.id) ')
+
+
 def normalize_box(value):
     if not isinstance(value,list) or len(value)!=4 or any(type(n) not in (int,float) or not 0<=n<=1 or not math.isfinite(n) for n in value):raise ValueError('invalid box')
     x,y,w,h=value

@@ -31,6 +31,7 @@ _SYNC_REPLACEMENT = '''{ // Sunhill NVR: smooth live playback (seconds).
                                 this.sunhillBufferInitialized = true;
                                 this.sunhillBufferSource = source;
                                 this.sunhillBufferWaiting = true;
+                                this.sunhillBufferPrimed = false;
                             }
                             let index = -1;
                             for (let i = 0; i < ranges.length; i++) {
@@ -42,12 +43,14 @@ _SYNC_REPLACEMENT = '''{ // Sunhill NVR: smooth live playback (seconds).
                             }
                             if (this.sunhillBufferWaiting) {
                                 if (!video.paused) video.pause();
-                                const target = this.sunhillBufferTarget;
+                                const target = this.sunhillBufferPrimed ? this.sunhillBufferTarget :
+                                    Math.min(this.sunhillBufferTarget, this.sunhillStartupBuffer || this.sunhillBufferTarget);
                                 const canContinue = index >= 0 && video.currentTime >= start && ahead >= target;
                                 const canJump = liveEnd - liveStart >= target && (index < 0 || index !== last || video.currentTime < start);
                                 if (!video.seeking && (canContinue || canJump)) {
                                     if (!canContinue) video.currentTime = Math.max(liveStart, liveEnd - target);
                                     this.sunhillBufferWaiting = false;
+                                    this.sunhillBufferPrimed = true;
                                     this.play();
                                 }
                             }

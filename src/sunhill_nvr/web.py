@@ -1245,11 +1245,11 @@ class Application:
                 cursor=archive_cursor(params.get('cursor',[None])[0],event=True)
             except (ValueError,OverflowError):raise APIError('400 Bad Request','Nieprawidłowy filtr zdarzeń')
             if cid is not None and not security.may_access(db,user,cid):raise APIError('403 Forbidden','Odmowa dostępu')
-            rows=db.execute(f'''SELECT e.id,e.started_at,e.event_type,e.ended_at,e.source,e.zone,e.box_json,c.id,c.name
-                FROM event_markers e JOIN cameras c ON c.id=e.camera_id WHERE (e.started_at>=? OR COALESCE(e.ended_at,e.last_seen,e.started_at)>=?) AND e.started_at<?
-                AND e.event_type NOT IN ('package','line_cross','intrusion','abandoned') AND e.source NOT IN ('nvr-motion','nvr-tamper','nvr-plate') AND e.source NOT LIKE 'local-rule:%' AND {camera_events.VISIBLE_EVENT_SQL} AND (? IS NULL OR c.id=?) AND (?='' OR e.event_type=?) AND (?='admin' OR EXISTS(SELECT 1 FROM camera_permissions p WHERE p.user_id=? AND p.camera_id=c.id))
+            rows=db.execute(f'''{camera_events.day_events_sql()} SELECT e.id,e.started_at,e.event_type,e.ended_at,e.source,e.zone,e.box_json,c.id,c.name
+                FROM day_events e JOIN cameras c ON c.id=e.camera_id WHERE 1=1
+                AND e.event_type NOT IN ('package','line_cross','intrusion','abandoned') AND e.source NOT IN ('nvr-motion','nvr-tamper','nvr-plate') AND e.source NOT LIKE 'local-rule:%' AND {camera_events.DAY_VISIBLE_EVENT_SQL} AND (? IS NULL OR c.id=?) AND (?='' OR e.event_type=?) AND (?='admin' OR EXISTS(SELECT 1 FROM camera_permissions p WHERE p.user_id=? AND p.camera_id=c.id))
                 AND (? IS NULL OR e.started_at<? OR (e.started_at=? AND e.id<?)) ORDER BY e.started_at DESC,e.id DESC LIMIT 201''',
-                (first,first,last,cid,cid,kind,kind,user[2],user[0],cursor[0] if cursor else None,cursor[0] if cursor else 0,cursor[0] if cursor else 0,cursor[1] if cursor else 0)).fetchall()
+                (first,last,first,first,cid,cid,kind,kind,user[2],user[0],cursor[0] if cursor else None,cursor[0] if cursor else 0,cursor[0] if cursor else 0,cursor[1] if cursor else 0)).fetchall()
             more=len(rows)>200;rows=rows[:200]
             from .timeline import utc_candidates
             def fold_for(timestamp):
@@ -1271,8 +1271,8 @@ class Application:
                 first=int(datetime.combine(day,datetime.min.time(),tzinfo=zone).timestamp())
                 last=int(datetime.combine(day+timedelta(days=1),datetime.min.time(),tzinfo=zone).timestamp())
             except ValueError:raise APIError('400 Bad Request','Nieprawidłowa data')
-            rows=db.execute(f"SELECT e.id,e.started_at,e.event_type,e.ended_at,e.source,e.zone,e.box_json FROM event_markers e WHERE e.camera_id=? AND (e.started_at>=? OR COALESCE(e.ended_at,e.last_seen,e.started_at)>=?) AND e.started_at<? AND e.event_type NOT IN ('package','line_cross','intrusion','abandoned') AND e.source NOT IN ('nvr-motion','nvr-tamper','nvr-plate') AND e.source NOT LIKE 'local-rule:%' AND {camera_events.VISIBLE_EVENT_SQL} AND (? IS NULL OR started_at>? OR (started_at=? AND id>?)) ORDER BY started_at,id LIMIT ?",
-                            (cid,first,first,last,cursor[0] if cursor else None,cursor[0] if cursor else 0,cursor[0] if cursor else 0,cursor[1] if cursor else 0,ARCHIVE_PAGE_SIZE+1)).fetchall()
+            rows=db.execute(f"{camera_events.day_events_sql(camera=True)} SELECT e.id,e.started_at,e.event_type,e.ended_at,e.source,e.zone,e.box_json FROM day_events e WHERE e.event_type NOT IN ('package','line_cross','intrusion','abandoned') AND e.source NOT IN ('nvr-motion','nvr-tamper','nvr-plate') AND e.source NOT LIKE 'local-rule:%' AND {camera_events.DAY_VISIBLE_EVENT_SQL} AND (? IS NULL OR e.started_at>? OR (e.started_at=? AND e.id>?)) ORDER BY e.started_at,e.id LIMIT ?",
+                            (cid,first,last,cid,first,first,cursor[0] if cursor else None,cursor[0] if cursor else 0,cursor[0] if cursor else 0,cursor[1] if cursor else 0,ARCHIVE_PAGE_SIZE+1)).fetchall()
             more=len(rows)>ARCHIVE_PAGE_SIZE;rows=rows[:ARCHIVE_PAGE_SIZE]
             next_cursor=f'{rows[-1][1]}|{rows[-1][0]}' if more else None
             from .timeline import utc_candidates
