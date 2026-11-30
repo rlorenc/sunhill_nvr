@@ -1,6 +1,6 @@
 # Sunhill NVR
 
-1.3.3: spójniejsze kontrolki i nawigacja mobilna, bezpieczniejsza walidacja JSON oraz lokalna regresja aktualizacji i rollbacku. Zachowano ochronę nagrań, diagnostykę, poprawki Live i archiwum z 1.3.0–1.3.2. [Odbiór stabilności](docs/stability-acceptance-1.3.3.md). [Roadmapa 1.3](docs/roadmap-1.3.md) · [Baichuan](docs/baichuan-motion-boxes.md).
+1.4.0 Stability: minimalna korekta indeksowania anomalii czasu MP4, spójne pokrycie archiwum i jawna diagnostyka/naprawa indeksu bez zmiany oryginalnych plików. Kandydat instalacyjny, bez odbioru produkcyjnego. Szczegóły i ograniczenia: [CHANGELOG](CHANGELOG.md), [HANDOVER](HANDOVER.md).
 
 **Niezależny rejestrator sieciowy IP do monitoringu wizyjnego.**
 

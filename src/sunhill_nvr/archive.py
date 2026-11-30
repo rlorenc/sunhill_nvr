@@ -15,6 +15,7 @@ from .rotation import iter_recordings,recording_info
 from itertools import islice
 from .files import open_confined
 from .timeline import utc_candidates
+from .archive_time import index_duration
 
 SCHEMA='''
 CREATE TABLE IF NOT EXISTS recordings (
@@ -65,7 +66,7 @@ class ScanReport:
     empty_deferred: int = 0
 
 def refresh(db: sqlite3.Connection, root: Path, timezone_name: str, *,
-            inspect_duration: Callable[[Path], float], is_open: Callable[[Path], bool],
+            inspect_duration: Callable[[Path], float | dict], is_open: Callable[[Path], bool],
             mount_check: Callable[[], bool], min_age_seconds: int = 900,
             now: float | None = None, dates: set | None = None,
             on_verified: Callable[[Path,os.stat_result],None] | None = None,
@@ -166,11 +167,11 @@ def refresh(db: sqlite3.Connection, root: Path, timezone_name: str, *,
                     if remove_empty(r.path,info):empty_removed+=1
                     else:empty_deferred+=1
                     continue
-                duration=float(cached[2] if unchanged else inspect_duration(r.path))
+                times=(r.utc_timestamp,) if r.utc_timestamp is not None else utc_candidates(r.timestamp,zone)
+                duration=float(cached[2]) if unchanged else index_duration(relative,times[0].isoformat() if times else None,times[1].isoformat() if len(times)>1 else None,info.st_mtime_ns,inspect_duration(r.path))
                 if not math.isfinite(duration) or duration <= 0 or duration > 86400:raise ValueError('invalid duration')
                 after=r.path.lstat()
                 if (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)!=(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns):raise RuntimeError('file changed')
-                times=(r.utc_timestamp,) if r.utc_timestamp is not None else utc_candidates(r.timestamp,zone)
                 local_time=r.utc_timestamp.astimezone(zone).replace(tzinfo=None) if r.utc_timestamp is not None else r.timestamp
                 items.append((relative,r.path.relative_to(root).parts[0],local_time.isoformat(),times[0].isoformat() if times else None,
                               times[1].isoformat() if len(times)>1 else None,duration,info.st_size,info.st_mtime_ns,
@@ -212,8 +213,6 @@ def index_published(db: sqlite3.Connection, root: Path, path: Path, timezone_nam
     """
     if not mount_check():raise RuntimeError('archive mount unavailable')
     relative=str(path.relative_to(root))
-    duration=float(inspection['format']['duration'])
-    if not math.isfinite(duration) or not 0<duration<=86400:raise ValueError('invalid duration')
     streams=inspection.get('streams')
     if not isinstance(streams,list) or not all(isinstance(x,dict) for x in streams) or not any(x.get('codec_type')=='video' for x in streams):raise ValueError('invalid streams')
     fd,info=open_confined(root,relative)
@@ -223,6 +222,7 @@ def index_published(db: sqlite3.Connection, root: Path, path: Path, timezone_nam
         if recording is None or (recording.device,recording.inode,recording.size,recording.mtime_ns,recording.ctime_ns)!=(info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns):raise ValueError('invalid published recording')
         zone=ZoneInfo(timezone_name)
         times=(recording.utc_timestamp,) if recording.utc_timestamp is not None else utc_candidates(recording.timestamp,zone)
+        duration=index_duration(relative,times[0].isoformat() if times else None,times[1].isoformat() if len(times)>1 else None,info.st_mtime_ns,inspection)
         local=recording.utc_timestamp.astimezone(zone).replace(tzinfo=None) if recording.utc_timestamp is not None else recording.timestamp
         db.execute('BEGIN IMMEDIATE')
         try:

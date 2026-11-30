@@ -1333,6 +1333,8 @@ class Application:
             if 'boxes' not in native_capabilities.supported(db,row[4]):raise APIError('422 Unprocessable Entity','Kamera nie udostępnia współrzędnych obiektów')
             first,second=db.execute('SELECT utc_first,utc_second FROM recordings WHERE id=?',(rid,)).fetchone()
             if not first or second:raise APIError('422 Unprocessable Entity','Brak jednoznacznego czasu nagrania')
+            covered=archive_time.coverage_duration(row[0],first,second,row[3],row[2],archive_time.now())
+            if start+duration>covered+.000001:raise APIError('400 Bad Request','Zakres poza nagraniem')
             try:
                 fd,_=open_confined(self.archive_root,row[0],expected_size=row[1],expected_mtime_ns=row[2],expected_identity=recorded_identity(*row[6:9]))
                 os.close(fd)
@@ -1355,7 +1357,9 @@ class Application:
             row=db.execute('SELECT recordings.relative_path,recordings.file_size,recordings.mtime_ns,recordings.duration,cameras.id,i.device,i.inode,i.ctime_ns FROM recordings JOIN cameras ON cameras.slug=recordings.camera LEFT JOIN recording_identity i ON i.relative_path=recordings.relative_path WHERE recordings.id=?',(rid,)).fetchone()
             if not row:raise APIError('404 Not Found','Nie znaleziono nagrania')
             if not security.may_access(db,user,row[4],download=(download=='1')):raise APIError('403 Forbidden','Odmowa dostępu')
-            if offset>=row[3]:raise APIError('400 Bad Request','Czas poza nagraniem')
+            first,second=db.execute('SELECT utc_first,utc_second FROM recordings WHERE id=?',(rid,)).fetchone()
+            covered=archive_time.coverage_duration(row[0],first,second,row[3],row[2],archive_time.now()) if first else row[3]
+            if offset>=covered:raise APIError('400 Bad Request','Czas poza nagraniem')
             try:
                 fd,_=open_confined(self.archive_root,row[0],expected_size=row[1],expected_mtime_ns=row[2],expected_identity=recorded_identity(*row[5:8]))
                 try:
@@ -1376,8 +1380,9 @@ class Application:
             before=params.get('before',[None])[0]
             if before is not None and not re.fullmatch(r'[1-9][0-9]{0,12}',before):
                 raise APIError('400 Bad Request','Nieprawidłowa strona nagrań')
+            archive_time.register(db,archive_time.now())
             rows=db.execute("""SELECT r.id,c.id,c.name,r.local_time,r.utc_first,r.utc_second,
-                r.duration,r.file_size,p.created_at FROM protected_files p
+                CASE WHEN r.utc_first IS NULL THEN r.duration ELSE sunhill_coverage(r.relative_path,r.utc_first,r.utc_second,r.duration,r.mtime_ns) END,r.file_size,p.created_at FROM protected_files p
                 JOIN recordings r ON r.relative_path=p.relative_path JOIN cameras c ON c.slug=r.camera
                 WHERE (? IS NULL OR r.id<?) AND (?='admin' OR EXISTS(
                   SELECT 1 FROM camera_permissions a WHERE a.camera_id=c.id AND a.user_id=? AND a.may_download=1))

@@ -7,7 +7,7 @@ import time
 from fractions import Fraction
 from datetime import datetime, timezone
 from .cameras import SLUG
-from . import monitor, storage, native_capabilities, device_diagnosis
+from . import monitor, storage, native_capabilities, device_diagnosis, archive_time
 
 PREFIX = 'camera_stream_stats:'
 DAY = 86400
@@ -188,9 +188,9 @@ def inventory(db, root, *, minimum, buffer, now=None, space=storage.space_for, g
         count,amount=db.execute('SELECT COUNT(*),COALESCE(SUM(file_size),0) FROM recordings WHERE camera=? AND mtime_ns BETWEEN ? AND ?',(slug,cutoff*10**9,now*10**9)).fetchone()
         intervals=[]; ambiguous=0
         low=datetime.fromtimestamp(cutoff-DAY,timezone.utc).isoformat();high=datetime.fromtimestamp(now,timezone.utc).isoformat()
-        for first,second,duration in db.execute('SELECT utc_first,utc_second,duration FROM recordings WHERE camera=? AND utc_first BETWEEN ? AND ? ORDER BY utc_first',(slug,low,high)):
+        for first,second,duration,relative,mtime in db.execute('SELECT utc_first,utc_second,duration,relative_path,mtime_ns FROM recordings WHERE camera=? AND utc_first BETWEEN ? AND ? ORDER BY utc_first',(slug,low,high)):
             try:
-                a=datetime.fromisoformat(first).timestamp(); d=float(duration)
+                a=datetime.fromisoformat(first).timestamp(); d=archive_time.coverage_duration(relative,first,second,duration,mtime,now)
                 if not 0<d<=DAY or a+d<=cutoff:continue
                 if second is not None:ambiguous+=1;continue
                 intervals.append((a,a+d))

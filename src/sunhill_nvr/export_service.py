@@ -200,10 +200,14 @@ def plan(db: sqlite3.Connection, camera_id: int, start: datetime, end: datetime)
                           SELECT r.relative_path,r.utc_first,r.utc_second,r.duration,r.file_size,r.mtime_ns,i.device,i.inode,i.ctime_ns
                           FROM recordings r LEFT JOIN recording_identity i ON i.relative_path=r.relative_path WHERE r.camera=? AND r.utc_second>=? AND r.utc_second<=?''',
                        (row[0],lower,upper,row[0],lower,upper)).fetchall()
+    from . import archive_time
+    as_of=archive_time.now()
     clips=[];meta={}
     for rel,first,second,duration,size,mtime,device,inode,ctime_ns in records:
         if first is None:continue
         first_time=parse_instant(first)
+        duration=archive_time.coverage_duration(rel,first,second,duration,mtime,as_of)
+        if duration<=0:continue
         if second is not None:
             alt=parse_instant(second)
             if any(t<end and t+timedelta(seconds=duration)>start for t in (first_time,alt)):

@@ -127,6 +127,11 @@ with tempfile.TemporaryDirectory() as directory:
         # segment once its verified wall-clock coverage has ended.
         page.evaluate("code=>runArchiveTest(code)","""archiveCompatCameras.clear();clearArchiveBuffers();archiveSource=id=>sampleURLs[id-1];records=[{id:1,utc_first:'2026-11-25T12:00:00Z',utc_second:null,duration:12,indexed_duration:24},{id:2,utc_first:'2026-11-25T12:00:12Z',utc_second:null,duration:24}];$('archive-date').value='2026-11-25';playRecord(0,11,false,false,true);""")
         page.wait_for_function("archiveTest.id()===2 && !document.querySelector('#archive-player').paused",timeout=15000)
+        # After a verified index correction there is no inflated indexed_duration;
+        # the browser still reports the original container length.
+        page.evaluate("code=>runArchiveTest(code)","""clearArchiveBuffers();records=[{id:1,utc_first:'2026-11-25T12:00:00Z',utc_second:null,duration:12},{id:2,utc_first:'2026-11-25T12:00:12Z',utc_second:null,duration:24}];playRecord(0,11,false,false,true);""")
+        page.wait_for_function("archiveTest.id()===1 && document.querySelector('#archive-player').readyState>=2",timeout=10000)
+        page.wait_for_function("archiveTest.id()===2 && !document.querySelector('#archive-player').paused",timeout=15000)
         # The logo follows the same navigation path as Na żywo, including playback cleanup.
         page.evaluate("code=>runArchiveTest(code)","$('brand-live').disabled=false;$('app-nav').hidden=false;$('camera-view').hidden=true;$('login-panel').hidden=true;ensureLivePlayer=()=>{}")
         page.locator('#brand-live').click()

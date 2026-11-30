@@ -168,7 +168,7 @@ def index_once(config,db, *, full: bool=True, now: float | None=None, camera=Non
         streams=info.get('streams')
         if isinstance(streams,list) and all(isinstance(item,dict) for item in streams):
             probed[file]=any(item.get('codec_type')=='audio' for item in streams)
-        return float(info['format']['duration'])
+        return info
     def verified(file,info):
         verified_streams[str(file.relative_to(config.archive))]=probed.pop(file,None)
     def persist_streams(connection):

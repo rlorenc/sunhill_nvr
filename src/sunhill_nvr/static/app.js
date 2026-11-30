@@ -1186,7 +1186,7 @@ function bindArchiveMedia(video){
   video.addEventListener('seeked',()=>{if(active()&&archiveFrameReady(video))updateArchiveControls();});
   video.addEventListener('timeupdate',()=>{if(!active()||archiveScrubbing||!archiveFrameReady(video))return;
     const record=records[recordPosition];if(!record||!video.currentSrc||!record.utc_first||record.utc_second)return;
-    if(record.indexed_duration>record.duration&&video.currentTime>=record.duration){video.pause();hideArchiveBoxes();advance();return;}
+    if((record.indexed_duration>record.duration||video.duration>record.duration+2)&&video.currentTime>=record.duration){video.pause();hideArchiveBoxes();advance();return;}
     const instant=Date.parse(record.utc_first)+video.currentTime*1000;if(!Number.isFinite(instant)||cameraDay(instant)!==$('archive-date').value)return;drawDetectionOverlay(video,instant/1000);void drawArchiveObjects(video,instant);const position=eventSeconds(instant/1000);$('timeline-position').value=String(position);$('timeline-time').textContent=clock(position);warmArchiveNeighbours();});
 }
 bindArchiveMedia($('archive-player'));
