@@ -107,6 +107,12 @@ with tempfile.TemporaryDirectory() as directory:
         page.wait_for_function("document.querySelectorAll('.sync-card-status[data-state=playing]').length===11")
         page.locator('[data-sync-seek="10"]').click()
         page.wait_for_function("Array.from(document.querySelectorAll('#sync-grid video')).every(v=>!v.paused&&v.currentTime>=10)")
+        # Rewind the same MP4 while playing: one explicit seek, no replacement.
+        page.evaluate("""() => {window.rewindProbe=window.syncProbe().map(item=>{const video=item.video,descriptor=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,'currentTime'),probe={video,request:item.request,source:video.currentSrc,writes:[]};Object.defineProperty(video,'currentTime',{configurable:true,get(){return descriptor.get.call(this)},set(value){probe.writes.push(value);descriptor.set.call(this,value)}});return probe;});}""")
+        page.locator('[data-sync-seek="-10"]').click()
+        page.wait_for_function("window.syncProbe().every((item,i)=>item.video===rewindProbe[i].video&&!item.video.paused&&!item.video.seeking&&item.video.readyState>=2&&item.video.currentTime<5)")
+        page.wait_for_timeout(1000)
+        assert page.evaluate("window.syncProbe().every((item,i)=>item.request===rewindProbe[i].request&&item.video.currentSrc===rewindProbe[i].source&&rewindProbe[i].writes.length===1)")
         page.locator('#sync-pause').click()
         # Cross a local midnight while paused, and return to previous day's files.
         page.evaluate("""() => {window.setSyncApi(async url=>url==='/api/time/resolve'?{utc:'2026-11-27T22:59:55Z'}:{recordings:url.includes('/11/recordings')?[]:[{id:Number(url.match(/cameras\\/(\\d+)/)[1])+(url.includes('2026-11-28')?100:0),utc_first:url.includes('2026-11-28')?'2026-11-27T23:00:00Z':'2026-11-27T22:59:45Z',utc_second:null,duration:15}]});document.getElementById('sync-start').value='2026-11-27T23:59:55';}""")

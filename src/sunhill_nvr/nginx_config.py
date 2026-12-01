@@ -21,6 +21,9 @@ def _locations(app_port: int,stream_port: int, *, client_ip: str, hostname: str,
     if (-f /opt/sunhill-nvr/config/maintenance.flag) {{ return 503; }}
     location = /internal/health {{ return 404; }}
     location ~ "^/api/(recordings|export-jobs)/[1-9][0-9]{{0,12}}/file$" {{
+        # Preserve the standard Ubuntu access log as well as range diagnostics.
+        access_log /var/log/nginx/access.log combined;
+        access_log /var/log/nginx/nvr-range.log sunhill_nvr_range if=$sunhill_nvr_recording_log;
         proxy_pass http://127.0.0.1:8089;
         proxy_set_header Host $host;
         proxy_set_header Origin $http_origin;
@@ -117,7 +120,21 @@ def render(hostname: str, *, app_port: int = 8088, stream_port: int = 1984,
     if not 1 <= app_port <= 65535 or not 1 <= stream_port <= 65535:raise ValueError('invalid port')
     if (tls_certificate is None)!=(tls_key is None):raise ValueError('certificate and key required together')
     locations=_locations(app_port,stream_port,client_ip='$http_cf_connecting_ip',hostname=hostname)
-    output=f'server {{\n    listen 127.0.0.1:8080;\n    server_name {hostname};\n{locations}}}\n'
+    # conf.d is included in the http context. The extra log is scoped to
+    # recording files only; no query strings, cookies, credentials or IPs.
+    # Ubuntu's /var/log/nginx/*.log rotation includes the diagnostic log.
+    output = r'''log_format sunhill_nvr_range escape=json
+    '$time_iso8601 $uri status=$status range="$http_range" '
+    'content_range="$sent_http_content_range" length=$sent_http_content_length '
+    'sent=$body_bytes_sent time=$request_time upstream=$upstream_response_time '
+    'upstream_bytes=$upstream_bytes_received upstream_body=$upstream_response_length '
+    'completion="$request_completion" request_id=$request_id';
+map $uri $sunhill_nvr_recording_log {
+    default 0;
+    "~^/api/recordings/[1-9][0-9]{0,12}/file$" 1;
+}
+'''
+    output+=f'server {{\n    listen 127.0.0.1:8080;\n    server_name {hostname};\n{locations}}}\n'
     if tls_certificate is not None:
         for path in (tls_certificate,tls_key):
             if not path.is_absolute() or not re.fullmatch(r'/[A-Za-z0-9_./-]+',str(path)) or '..' in path.parts:

@@ -43,6 +43,7 @@ class NginxHttpIntegrationTests(unittest.TestCase):
                     sock=sockets.enter_context(socket.socket());sock.bind(('127.0.0.1',0));ports.append(sock.getsockname()[1])
             origin_port,http_port=ports
             config=nginx_config.render('nvr.example',app_port=server.server_port)
+            config=config.replace('/var/log/nginx/',str(root)+'/')
             config=config.replace('listen 127.0.0.1:8080;',f'listen 127.0.0.1:{origin_port};').replace('listen 80;',f'listen 127.0.0.1:{http_port};')
             # Emulate Ubuntu's enabled default site, leaving it intact.
             config+=f'\nserver {{ listen 127.0.0.1:{http_port} default_server; server_name _; return 200 "distribution default"; }}\n'
@@ -121,6 +122,7 @@ class NginxHttpIntegrationTests(unittest.TestCase):
             origin_port,tls_port,redirect_port=ports
             cert,key,ca=tls.generate_local('nvr.example',root)
             config=nginx_config.render('nvr.example',app_port=server.server_port,tls_certificate=cert,tls_key=key).replace('127.0.0.1:1985',f'127.0.0.1:{gateway.server_port}').replace('127.0.0.1:8089',f'127.0.0.1:{media_server.server_port}')
+            config=config.replace('/var/log/nginx/',str(root)+'/')
             config=config.replace('listen 127.0.0.1:8080;',f'listen 127.0.0.1:{origin_port};').replace('listen 443 ssl;',f'listen 127.0.0.1:{tls_port} ssl;').replace('listen 80;',f'listen 127.0.0.1:{redirect_port};').replace('/opt/sunhill-nvr/config/maintenance.flag',str(root/'maintenance.flag'))
             conf=root/'nginx.conf';conf.write_text(f'pid {root}/nginx.pid;\nerror_log stderr;\nmaster_process off;\ndaemon off;\nevents {{}}\nhttp {{ access_log off; client_body_temp_path {root}/body; proxy_temp_path {root}/proxy; fastcgi_temp_path {root}/fastcgi; uwsgi_temp_path {root}/uwsgi; scgi_temp_path {root}/scgi;\n{config}\n}}\n')
             cmd=[shutil.which('nginx'),'-p',str(root)+'/', '-c',str(conf)]
@@ -197,6 +199,29 @@ class NginxHttpIntegrationTests(unittest.TestCase):
             self.assertEqual(request('/api/recordings/1/file')[0],401)
             self.assertEqual(request('/api/recordings/1/file',cookie=user)[0],404)
             self.assertEqual(media_seen,['/api/recordings/1/file','/api/recordings/1/file'])
+            # Authenticated range through Nginx, using an isolated indexed
+            # byte fixture. No decoding or production data.
+            media=storage/'cam/2026/11/21/190900.mp4';media.parent.mkdir(parents=True)
+            media.write_bytes(b'0123456789abcdef')
+            with contextlib.closing(database.open_db(dbfile)) as db:
+                archive.refresh(db,storage,'Europe/Warsaw',inspect_duration=lambda p:1.0,is_open=lambda p:False,mount_check=lambda:True,min_age_seconds=0)
+            status,_,body=request('/api/cameras/1/recordings?date=2026-11-21',cookie=user)
+            self.assertEqual(status,200,body);rid=json.loads(body)['recordings'][0]['id']
+            self.assertEqual(request(f'/api/recordings/{rid}/file?diagnostic=private-value',cookie=user)[0],400)
+            status,headers,body=request(f'/api/recordings/{rid}/file',cookie=user,extra={'Range':'bytes=2-5'})
+            self.assertEqual((status,headers['Content-Range'],body),(206,'bytes 2-5/16',b'2345'))
+            request('/api/export-jobs/1/file',cookie=user)
+            for _ in range(100):
+                lines=(root/'nvr-range.log').read_text().splitlines()
+                if any('status=206' in line for line in lines):break
+                time.sleep(.02)
+            self.assertEqual(len(lines),4,lines)
+            entry=next(line for line in lines if 'status=206' in line)
+            for field in ('range="bytes=2-5"','content_range="bytes 2-5/16"','length=4','sent=4','completion="OK"','upstream_body=4','request_id='):
+                self.assertIn(field,entry)
+            self.assertNotIn('private-value','\n'.join(lines));self.assertNotIn(user,'\n'.join(lines))
+            self.assertNotIn('/api/export-jobs/', '\n'.join(lines))
+
             status,_,body=request('/api/integrations/events/token','POST',{},cookie=admin,csrf=csrf)
             self.assertEqual(status,201,body);token=json.loads(body)['token']
             now=dt.datetime.now(dt.timezone.utc).replace(microsecond=0)

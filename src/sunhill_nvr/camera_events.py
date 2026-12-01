@@ -37,7 +37,28 @@ VISIBLE_EVENT_SQL = """(e.source NOT IN ('camera-object','reolink','onvif-events
  OR (CASE alarm.source WHEN 'reolink' THEN 0 WHEN 'onvif-events' THEN 1 ELSE 2 END)<(CASE e.source WHEN 'reolink' THEN 0 WHEN 'onvif-events' THEN 1 ELSE 2 END))))"""
 
 
-DAY_VISIBLE_EVENT_SQL = VISIBLE_EVENT_SQL.replace("FROM event_markers alarm", "FROM day_events alarm")
+# Compute coverage by a prefix maximum per source instead of probing the
+# materialized day for every candidate (quadratic on dense camera days).
+DAY_VISIBLE_EVENT_SQL = "e.native_hidden=0"
+_NATIVE_SOURCES = ('reolink', 'onvif-events', 'camera-object')
+
+
+def _day_visibility_sql():
+    maxima=[]; hidden=[]
+    for i,source in enumerate(_NATIVE_SOURCES):
+        for suffix,condition in (('all',''),('open',' AND ended_at IS NULL')):
+            for scope,window in (('through','through_start'),('before','before_start')):
+                maxima.append(f"MAX(COALESCE(ended_at,last_seen,started_at)) FILTER (WHERE source='{source}'{condition}) OVER {window} AS m{i}_{suffix}_{scope}")
+        # Open candidates may only be covered by open alarms. For closed
+        # candidates an open alarm wins even when both bounds are equal.
+        end='COALESCE(ended_at,last_seen,started_at)'
+        higher=f"source IN ({','.join(repr(x) for x in _NATIVE_SOURCES[i+1:])})" if i+1<len(_NATIVE_SOURCES) else '0'
+        def covered(suffix):
+            through=f'm{i}_{suffix}_through';before=f'm{i}_{suffix}_before'
+            return f'({before}>={end} OR {through}>{end} OR ({through}>={end} AND {higher}))'
+        hidden.append(f"(source<>'{source}' AND (CASE WHEN ended_at IS NULL THEN {covered('open')} ELSE ({covered('all')} OR m{i}_open_through>={end}) END))")
+    return ','.join(maxima), ' OR '.join(hidden)
+
 
 
 def day_candidates(camera=False):
@@ -49,10 +70,19 @@ def day_candidates(camera=False):
 
 
 def day_events_sql(camera=False):
-    # Any interval covering a candidate must itself overlap this same day.
-    # Materialize once rather than repeatedly scanning the full event history.
-    return ('WITH day_events AS MATERIALIZED (SELECT e.* FROM ('
-            + day_candidates(camera) + ') candidate JOIN event_markers e ON e.id=candidate.id) ')
+    # Preserve the exact day scope, including intervals crossing midnight.
+    # GROUPS distinguishes strictly earlier starts from equal starts. All
+    # sources are considered before the caller applies filters or a cursor.
+    maxima,hidden=_day_visibility_sql()
+    return ('WITH day_candidates AS MATERIALIZED (SELECT e.* FROM ('
+            + day_candidates(camera) + ') candidate JOIN event_markers e ON e.id=candidate.id), '
+            'native_coverage AS (SELECT id,source,started_at,ended_at,last_seen,' + maxima +
+            " FROM day_candidates WHERE source IN ('reolink','onvif-events','camera-object') "
+            'WINDOW through_start AS (PARTITION BY camera_id,event_type ORDER BY started_at GROUPS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), '
+            'before_start AS (PARTITION BY camera_id,event_type ORDER BY started_at GROUPS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)), '
+            'native_visibility AS MATERIALIZED (SELECT id,CASE WHEN '+hidden+' THEN 1 ELSE 0 END AS native_hidden FROM native_coverage), '
+            'day_events AS MATERIALIZED (SELECT d.*,COALESCE(v.native_hidden,0) AS native_hidden '
+            'FROM day_candidates d LEFT JOIN native_visibility v ON v.id=d.id) ')
 
 
 def normalize_box(value):

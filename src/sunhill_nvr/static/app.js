@@ -1970,13 +1970,13 @@ $('upgrade-form').addEventListener('submit',async(event)=>{
   catch(error){notify(error.message,'error');button.disabled=false;}
 });
 $('rollback-form')?.addEventListener('submit',async event=>{event.preventDefault();const form=event.target,button=form.querySelector('button');if(!form.elements.confirm.checked||!form.elements.point.value)return;button.disabled=true;try{await api('/api/updates','POST',{restore_point:form.elements.point.value,expected:form.dataset.version,confirm:true});form.elements.confirm.checked=false;watchUpgrade();await refreshUpgradeStatus();notify('Przywrócenie wersji oczekuje na wykonanie.');}catch(error){notify(error.message,'error');button.disabled=false;}});
-let syncItems=[],syncTimer=null,syncSeconds=0,syncStarted=0,syncBase=0,syncPlaying=false,syncDay='',syncGeneration=0,syncLoading=null;
+let syncItems=[],syncTimer=null,syncSeconds=0,syncStarted=0,syncBase=0,syncPlaying=false,syncDay='',syncGeneration=0,syncLoading=null,syncHold=null;
 function setSyncSeekEnabled(enabled){for(const button of document.querySelectorAll('[data-sync-seek]'))button.disabled=!enabled;}
 function resetSyncMedia(item){
   item.overlay.hidden=true;item.metadataCache=null;
-  item.request=(item.request||0)+1;item.active=null;item.playPending=null;item.video.pause();item.video.removeAttribute('src');item.video.load?.();item.video.playbackRate=1;
+  item.request=(item.request||0)+1;item.active=null;item.playPending=null;item.syncTarget=null;item.metadataReady=false;item.correctedAt=null;item.video.pause();item.video.removeAttribute('src');item.video.load?.();item.video.playbackRate=1;
 }
-function stopSync(){setSyncSeekEnabled(false);syncGeneration++;syncLoading=null;if(syncTimer)clearInterval(syncTimer);syncTimer=null;syncPlaying=false;for(const item of syncItems)resetSyncMedia(item);syncItems=[];$('sync-grid').replaceChildren();}
+function stopSync(){setSyncSeekEnabled(false);syncGeneration++;syncLoading=null;syncHold=null;if(syncTimer)clearInterval(syncTimer);syncTimer=null;syncPlaying=false;for(const item of syncItems)resetSyncMedia(item);syncItems=[];$('sync-grid').replaceChildren();}
 function openSync(){
   view('sync');$('sync-zone').textContent='Strefa kamer: '+me.timezone;$('sync-start').value=cameraDay()+'T12:00:00';
   const box=$('sync-cameras');box.replaceChildren();
@@ -2012,18 +2012,18 @@ async function loadSyncDay(day){
     const lists=await Promise.all(items.map(item=>archivePages(`/api/cameras/${item.id}/recordings?date=${encodeURIComponent(day)}`,'recordings',()=>generation===syncGeneration)));
     if(generation!==syncGeneration)return;
     for(let i=0;i<items.length;i++)items[i].records=lists[i].recordings;
-    syncDay=day;
+    syncDay=day;if(syncHold)syncHold.started=performance.now();
   }catch(error){if(generation===syncGeneration){pauseSync();notify(error.message,'error');}}
   finally{if(generation===syncGeneration)syncLoading=null;}
 }
 function bindSyncObjects(item,video){
   for(const event of ['seeking','waiting','emptied','error'])video.addEventListener(event,()=>{if(item.video===video)item.overlay.hidden=true;});
-  for(const event of ['timeupdate','seeked','loadeddata','playing','pause','resize'])video.addEventListener(event,()=>{if(item.video===video)void drawSyncObjects(item);});
+  for(const event of ['timeupdate','seeked','loadeddata','canplay','playing','pause','resize','error'])video.addEventListener(event,()=>{if(item.video!==video||!syncItems.includes(item))return;if(['seeked','loadeddata','canplay','playing','error'].includes(event))refreshSyncItem(item);void drawSyncObjects(item);});
 }
 async function drawSyncObjects(item){
   const video=item.video,record=item.records.find(r=>r.id===item.active),generation=syncGeneration,request=item.request;
   const instant=record&&!record.utc_second&&record.utc_first?Date.parse(record.utc_first)+video.currentTime*1000:NaN;
-  const current=()=>!$('sync-view').hidden&&syncItems.includes(item)&&item.video===video&&item.request===request&&generation===syncGeneration&&!syncLoading&&video.readyState>=2&&!video.seeking&&!video.error;
+  const current=()=>!$('sync-view').hidden&&syncItems.includes(item)&&item.video===video&&item.request===request&&generation===syncGeneration&&!syncLoading&&!item.syncTarget&&video.readyState>=2&&!video.seeking&&!video.error;
   if(!current()||!Number.isFinite(instant)||!detectionBoxesVisible){item.overlay.hidden=true;return;}
   if(!item.metadataCache||Math.abs(item.metadataCache.at-instant)>4000){
     item.overlay.hidden=true;if(item.metadataPending||performance.now()<(item.metadataRetryAt||0))return;item.metadataPending=true;
@@ -2035,60 +2035,118 @@ async function drawSyncObjects(item){
   const frame=item.metadataCache.frames.filter(f=>Math.abs(f.stamp_ms-now)<=600).sort((a,b)=>Math.abs(a.stamp_ms-now)-Math.abs(b.stamp_ms-now))[0];
   paintNativeObjects(item.overlay,video,frame);
 }
-function syncCurrentSeconds(){return syncPlaying?syncBase+(performance.now()-syncStarted)/1000:syncSeconds;}
+// A user transport operation owns one fixed UTC position. Do not advance it
+// while its initial frames are being fetched. A slow camera cannot block the
+// group indefinitely; the deadline is a maximum, never a minimum wait.
+const syncHoldLimit=5000,syncCorrectionInterval=5000;
+function syncCurrentSeconds(){return syncPlaying&&!syncHold?syncBase+(performance.now()-syncStarted)/1000:syncSeconds;}
+function beginSyncHold(){
+  if(!syncPlaying)return;
+  syncHold={started:performance.now()};
+  for(const item of syncItems){item.video.pause();item.video.playbackRate=1;}
+}
+function syncFrameReady(item){
+  const video=item.video;return item.metadataReady&&!item.syncTarget&&video.readyState>=2&&!video.seeking&&!video.error;
+}
+function syncOffsetBuffered(video,offset){
+  for(let i=0;i<(video.buffered?.length||0);i++)if(video.buffered.start(i)<=offset&&offset<video.buffered.end(i)-0.05)return true;
+  return false;
+}
+function advanceSyncItem(item,record){
+  const video=item.video;
+  if(!item.metadataReady||video.readyState<1||video.error)return;
+  const target=item.syncTarget;
+  if(target){
+    // Coalesce rapid clicks: do not cancel a seek that is already in flight.
+    // Its seeked event will apply the newest requested position, if any.
+    if(video.seeking)return;
+    if(!target.issued){
+      const instant=target.instant??syncCurrentSeconds();
+      if(!containsInstant(record,instant))return;
+      const offset=Math.max(0,instant-Date.parse(record.utc_first)/1000);
+      target.issued=true;
+      if(Math.abs(video.currentTime-offset)>0.05){video.currentTime=offset;video.playbackRate=1;}
+    }
+    if(video.seeking||video.readyState<2)return;
+    item.syncTarget=null;item.correctedAt=performance.now();
+  }
+  if(syncHold||!syncPlaying)return;
+  const now=syncCurrentSeconds();if(!containsInstant(record,now))return;
+  const offset=Math.max(0,now-Date.parse(record.utc_first)/1000);
+  // Automatic drift correction is not a new network seek. Only correct into
+  // already buffered media, never during startup, buffering or a pending seek.
+  if(!video.seeking&&video.readyState>=3&&!item.playPending&&Math.abs(offset-video.currentTime)>1.5&&
+      performance.now()-(item.correctedAt??-Infinity)>=syncCorrectionInterval&&syncOffsetBuffered(video,offset)){
+    item.correctedAt=performance.now();video.currentTime=offset;video.playbackRate=1;
+  }
+  if(video.paused&&!video.seeking&&video.readyState>=2&&!item.playPending){
+    const attempt=video.play();item.playPending=attempt;
+    attempt.catch(()=>{}).finally(()=>{if(item.playPending===attempt)item.playPending=null;});
+  }
+}
+function updateSyncItemStatus(item){
+  if(item.active===null)return;
+  const video=item.video;
+  if(video.error)setSyncStatus(item,'Błąd nagrania','error');
+  else if(!syncFrameReady(item)||syncHold||(syncPlaying&&video.paused))setSyncStatus(item,'Wczytywanie','loading');
+  else if(!syncPlaying)setSyncStatus(item,'Pauza','ready');
+  else setSyncStatus(item,'Odtwarzanie','playing');
+}
+function finishSyncHold(){
+  if(!syncHold||!syncPlaying||syncLoading||cameraDay(syncSeconds*1000)!==syncDay)return;
+  const pending=syncItems.some(item=>item.active!==null&&!item.video.error&&!syncFrameReady(item));
+  if(pending&&performance.now()-syncHold.started<syncHoldLimit)return;
+  syncHold=null;syncBase=syncSeconds;syncStarted=performance.now();
+  for(const item of syncItems){const record=item.records.find(r=>r.id===item.active);if(record){advanceSyncItem(item,record);updateSyncItemStatus(item);}}
+}
+function refreshSyncItem(item){
+  if(!syncItems.includes(item)||syncLoading||cameraDay(syncSeconds*1000)!==syncDay)return;
+  const record=item.records.find(r=>r.id===item.active);if(!record)return;
+  advanceSyncItem(item,record);updateSyncItemStatus(item);finishSyncHold();
+}
 function renderSync(force=false){
   if(syncLoading||cameraDay(syncSeconds*1000)!==syncDay)return;
   for(const item of syncItems){
     const record=item.records[recordIndexAt(item.records,syncSeconds)];
     if(!record||record.utc_second){if(item.active!==null)resetSyncMedia(item);setSyncStatus(item,record?'Niejednoznaczny czas':'Brak nagrania','gap');continue;}
-    const align=(initial=false)=>{
-      if(item.active!==record.id||!syncItems.includes(item)||syncLoading||cameraDay(syncSeconds*1000)!==syncDay)return;
-      const now=syncCurrentSeconds();if(!containsInstant(record,now))return;
-      const offset=Math.max(0,now-Date.parse(record.utc_first)/1000);
-      const video=item.video;
-      // One player per camera. Do not repeatedly seek while the browser is
-      // fetching/decoding a new position: this cancels range requests and
-      // competes with the other cameras. Explicit user seeks still win.
-      if(initial||force||(!video.seeking&&video.readyState>=3&&Math.abs(offset-video.currentTime)>1.5)){
-        video.currentTime=offset;video.playbackRate=1;
-      }
-      if(syncPlaying){
-        if(video.paused&&!video.seeking&&video.readyState>=2&&!item.playPending){
-          const attempt=video.play();item.playPending=attempt;
-          attempt.catch(()=>{}).finally(()=>{if(item.playPending===attempt)item.playPending=null;});
-        }
-      }else{video.pause();video.playbackRate=1;}
-    };
     if(item.active!==record.id){
-      item.overlay.hidden=true;item.metadataCache=null;item.active=record.id;item.playPending=null;const request=(item.request||0)+1;item.request=request;
+      item.overlay.hidden=true;item.metadataCache=null;item.active=record.id;item.playPending=null;item.metadataReady=false;item.correctedAt=null;
+      item.syncTarget={instant:force||syncHold||!syncPlaying?syncSeconds:null,issued:false};
+      const request=(item.request||0)+1;item.request=request;
       item.video.pause();item.video.playbackRate=1;
-      item.video.addEventListener('loadedmetadata',()=>{if(item.request===request){align(true);if(!syncPlaying&&item.active===record.id&&!syncLoading)setSyncStatus(item,'Pauza','ready');}},{once:true});
+      item.video.addEventListener('loadedmetadata',()=>{if(item.request===request&&syncItems.includes(item)){item.metadataReady=true;refreshSyncItem(item);}},{once:true});
       item.video.src=`/api/recordings/${record.id}/file`;
-    }else if(item.video.readyState>=1)align();
-    void drawSyncObjects(item);
-    if(item.video.error)setSyncStatus(item,'Błąd nagrania','error');else if(item.video.readyState<2||item.video.seeking)setSyncStatus(item,'Wczytywanie','loading');else if(!syncPlaying)setSyncStatus(item,'Pauza','ready');else if(item.video.paused)setSyncStatus(item,'Wczytywanie','loading');else setSyncStatus(item,'Odtwarzanie','playing');
+    }else{
+      if(force){item.overlay.hidden=true;item.syncTarget={instant:syncSeconds,issued:false};item.video.pause();item.video.playbackRate=1;}
+      advanceSyncItem(item,record);
+    }
+    void drawSyncObjects(item);updateSyncItemStatus(item);
   }
+  finishSyncHold();
 }
 function tickSync(){
   if(!syncPlaying)return;
   syncSeconds=syncCurrentSeconds();const day=cameraDay(syncSeconds*1000);$('sync-clock').textContent=syncClock(syncSeconds);
-  if(day!==syncDay){loadSyncDay(day);return;}renderSync();
+  if(day!==syncDay){
+    if(!syncLoading){beginSyncHold();const generation=syncGeneration;void loadSyncDay(day).then(()=>{if(generation===syncGeneration&&syncDay===day)renderSync(true);});}return;
+  }
+  renderSync();
 }
 async function seekSync(delta){
   if(!syncItems.length||!Number.isFinite(delta))return;
-  syncSeconds=syncCurrentSeconds()+delta;syncBase=syncSeconds;syncStarted=performance.now();
+  syncSeconds=syncCurrentSeconds()+delta;syncBase=syncSeconds;syncStarted=performance.now();beginSyncHold();
   $('sync-clock').textContent=syncClock(syncSeconds);
   const day=cameraDay(syncSeconds*1000);
   // Invalidate any in-flight date request, including a seek back to the loaded day.
   const generation=++syncGeneration;syncLoading=null;
   if(day!==syncDay)await loadSyncDay(day);
   if(generation!==syncGeneration)return;
-  syncSeconds=syncCurrentSeconds();renderSync(true);
+  renderSync(true);
 }
-function pauseSync(){if(syncPlaying)syncSeconds=syncCurrentSeconds();syncPlaying=false;if(syncTimer)clearInterval(syncTimer);syncTimer=null;for(const item of syncItems){item.video.pause();item.video.playbackRate=1;if(item.active!==null&&!item.video.error)setSyncStatus(item,'Pauza','ready');}}
+function pauseSync(){if(syncPlaying)syncSeconds=syncCurrentSeconds();syncPlaying=false;syncHold=null;if(syncTimer)clearInterval(syncTimer);syncTimer=null;for(const item of syncItems){item.video.pause();item.video.playbackRate=1;updateSyncItemStatus(item);}}
 for(const button of document.querySelectorAll('[data-sync-seek]'))button.addEventListener('click',()=>{seekSync(Number(button.dataset.syncSeek)).catch(error=>notify(error.message,'error'));});
 $('sync-load').addEventListener('click',async()=>{try{await prepareSync();notify('Widok przygotowany.');}catch(error){notify(error.message,'error');}});
-$('sync-play').addEventListener('click',()=>{if(syncPlaying)return;if(!syncItems.length){notify('Najpierw przygotuj widok.');return;}syncBase=syncSeconds;syncStarted=performance.now();syncPlaying=true;tickSync();syncTimer=setInterval(tickSync,500);});
+$('sync-play').addEventListener('click',()=>{if(syncPlaying)return;if(!syncItems.length){notify('Najpierw przygotuj widok.');return;}syncBase=syncSeconds;syncStarted=performance.now();syncPlaying=true;beginSyncHold();renderSync(true);syncTimer=setInterval(tickSync,500);});
 $('sync-pause').addEventListener('click',pauseSync);
 $('ha-form').addEventListener('submit',async(event)=>{event.preventDefault();try{
  const form=event.target;await api('/api/settings/home-assistant','PATCH',{url:form.elements.url.value,token:form.elements.token.value,enabled:form.elements.enabled.checked});form.elements.token.value='';notify('Ustawienia Home Assistant zapisane.');
