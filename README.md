@@ -1,6 +1,6 @@
 # Sunhill NVR
 
-1.4.1 Stability: jeden odtwarzacz na kamerę w archiwum wielokamerowym, bez dodatkowego bufora wideo; priorytet ciągłego zapisu i zachowane zabezpieczenia czasu MP4 z 1.4.0. Kandydat instalacyjny, bez odbioru produkcyjnego. Szczegóły i ograniczenia: [CHANGELOG](CHANGELOG.md), [HANDOVER](HANDOVER.md).
+1.4.2 Stability: timeout pojedynczego archiwum zależny od braku postępu ładowania, nie całkowitego czasu; bez zmian backendu, zapisu i archiwum wielokamerowego. Kandydat instalacyjny, bez odbioru produkcyjnego. Szczegóły: [CHANGELOG](CHANGELOG.md), [HANDOVER](HANDOVER.md).
 
 **Niezależny rejestrator sieciowy IP do monitoringu wizyjnego.**
 
@@ -8,7 +8,7 @@ Sunhill NVR to samodzielnie hostowany system monitoringu dla Ubuntu Server, łą
 
 System jest używany w rzeczywistej instalacji monitoringu z 11 kamerami IP i wieloterabajtowym archiwum.
 
-**1.4.1: kandydat do odbioru.** Analiza wyłącznie z natywnych danych kamer. Nie uzyskano jeszcze wyników CI Ubuntu 26.04 i odbioru fizycznych kamer. Nie wdrażać na produkcyjne archiwum przed weryfikacją na kopii instalacji.
+**1.4.2: kandydat do odbioru.** Analiza wyłącznie z natywnych danych kamer. Nie uzyskano jeszcze wyników CI Ubuntu 26.04 i odbioru fizycznych kamer. Nie wdrażać na produkcyjne archiwum przed weryfikacją na kopii instalacji.
 
 ## Najważniejsze funkcje
 
@@ -138,6 +138,8 @@ Bufor musi znajdować się na tym samym systemie plików co nagrania. Eksporty m
 Aby zaimportować istniejące pliki, umieść je w katalogach odpowiadających identyfikatorom kamer i dacie (`kamera/YYYY/MM/DD/HHMMSS.mp4`). W **Administracja / Nagrywanie / Indeksowanie archiwum** wybierz kamerę i opcjonalny zakres dat, a następnie uruchom indeksowanie. Nagrania pojawiają się w archiwum partiami, bez konieczności konwersji plików i bez zatrzymywania bieżącego zapisu RTSP.
 
 Podczas indeksowania aplikacja automatycznie usuwa wyłącznie rozpoznane pliki MP4 o rozmiarze 0 B, starsze niż 24 godziny i niezmienione od co najmniej 5 minut, po ponownym sprawdzeniu aktywności, blokad, ochrony i tożsamości pliku. Nie usuwa niepustych uszkodzonych nagrań.
+
+Od 1.4.3 podniesienie minimalnej rezerwy nie zatrzymuje zapisu RTSP. Rotacja rozpoczyna się przy wolnym miejscu poniżej minimum + połowa dodatkowego zapasu i dąży do minimum + pełny zapas. Awaryjne wstrzymanie zapisu następuje przy braku miejsca lub poniżej mniejszej z wartości: ustawione minimum i 10 GB. Podgląd rotacji nie utrzymuje wyłącznej blokady archiwum, a rzeczywiste usuwanie nadal chroni otwarte i oznaczone nagrania. Długotrwały eksport może odroczyć usuwanie; kontroluj faktyczne wolne miejsce.
 
 ## Aktualizacje
 

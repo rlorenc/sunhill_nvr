@@ -328,24 +328,29 @@ function closeLivePlayer(player){
   if(player.video&&typeof player.ondisconnect==='function')player.ondisconnect();
   else if(typeof player.ondisconnect==='function'&&typeof player.oninit!=='function')player.ondisconnect();
 }
-// No progress for 20 seconds, not a short normal buffering interval. Keep
-// the reconnect cooldown across replacement players in the same tile.
-// Startup is separate from the steady-state watchdog. Do not reconnect a
-// stream which is already receiving data / priming its jitter buffer.
-function liveStartupDecision(state,native,now,visible){
-  if(!visible){state.opened=now;return false;}
-  if(state.started)return false;
-  const time=native?.currentTime;
-  if(native?.readyState>=2&&native.videoWidth>0||Number.isFinite(time)&&time>0.05){state.started=true;return false;}
-  const ranges=native?.buffered;
-  const end=ranges?.length?ranges.end(ranges.length-1):0;
-  if(end>state.bufferEnd){state.bufferEnd=end;state.opened=now;return false;}
-  if(now-state.opened<8000||now-state.lastRetry<30000)return false;
-  state.lastRetry=now;state.opened=now;return true;
+// A single progress clock per tile. Keep the startup retry and the original
+// 20-second steady-state threshold, but do not replace a buffering player
+// whose media timeline is still advancing. Preserve the retry cooldown.
+function resetLiveRecovery(state,now){
+  Object.assign(state,{native:null,source:null,time:null,bufferEnd:null,since:now,started:false});
 }
-function liveRecoveryDecision(state,time,now,visible){
-  if(!visible||!Number.isFinite(time)||state.time===null||Math.abs(time-state.time)>0.05){state.time=Number.isFinite(time)?time:null;state.since=now;return false;}
-  if(now-state.since<20000||now-state.lastRetry<30000)return false;
+function liveRecoveryDecision(state,native,now,visible){
+  if(!visible){resetLiveRecovery(state,now);return false;}
+  const source=native?.srcObject||native?.currentSrc||native?.src||null;
+  if(state.native!==native||state.source!==source){
+    resetLiveRecovery(state,now);state.native=native;state.source=source;
+  }
+  const time=Number.isFinite(native?.currentTime)?native.currentTime:null;
+  const ranges=native?.buffered;
+  const end=ranges?.length?ranges.end(ranges.length-1):null;
+  const started=Boolean(native?.readyState>=2&&native.videoWidth>0||time!==null&&time>0.05);
+  const progress=(!state.started&&started)||
+    (time!==null&&(state.time===null||Math.abs(time-state.time)>0.05))||
+    (end!==null&&(state.bufferEnd===null||end>state.bufferEnd+0.001));
+  state.started=state.started||started;
+  if(progress)state.since=now;
+  state.time=time;state.bufferEnd=end;
+  if(progress||now-state.since<(state.started?20000:8000)||now-state.lastRetry<30000)return false;
   state.lastRetry=now;state.since=now;return true;
 }
 let liveRecoveryCursor=0,liveRecoveryTimer=null;
@@ -801,10 +806,10 @@ const card=element('article',null,'camera');card.dataset.cameraId=String(camera.
         if(generation===audioGeneration&&video===owner&&owner.video===native&&card.isConnected!==false)showAudioPrompt('Nie udało się wznowić obrazu bez dźwięku. Użyj Połącz ponownie.');
       }}
     });
-    function replacePlayer(alias,automatic=false){if(!video)return;const old=video,native=old.video;const initialAudio=automatic&&native?{audible:audioRequested&&!native.muted,volume:native.volume}:null;const replacement=player(alias,initialAudio);audioGeneration++;audioPending=false;audioRequested=Boolean(initialAudio?.audible);diagnosticText.textContent=automatic?'Brak postępu obrazu - ponowne połączenie.':'Oczekiwanie na dane odtwarzacza.';closeLivePlayer(old);video=replacement;currentAlias=alias;audioLabel(audioRequested);hideAudioPrompt();observeAudio(replacement);old.replaceWith(replacement);recovery.time=null;recovery.since=Date.now();recovery.opened=recovery.since;recovery.started=false;recovery.bufferEnd=0;}
-    const recovery={time:null,since:Date.now(),lastRetry:-Infinity,opened:Date.now(),started:false,bufferEnd:0};
-    card.sunhillResetRecovery=()=>{recovery.time=null;recovery.since=Date.now();recovery.opened=recovery.since;};
-    card.sunhillRecover=()=>{if(!video)return;const native=video.video;const visible=!document.hidden&&!$('camera-view').hidden&&card.isConnected!==false;const time=Number.isFinite(native?.currentTime)?native.currentTime:0;const now=Date.now();if(!liveStartupDecision(recovery,native,now,visible)&&!liveRecoveryDecision(recovery,time,now,visible))return;replacePlayer(currentAlias,true);return true;};
+    function replacePlayer(alias,automatic=false){if(!video)return;const old=video,native=old.video;const initialAudio=automatic&&native?{audible:audioRequested&&!native.muted,volume:native.volume}:null;const replacement=player(alias,initialAudio);audioGeneration++;audioPending=false;audioRequested=Boolean(initialAudio?.audible);diagnosticText.textContent=automatic?'Brak postępu obrazu - ponowne połączenie.':'Oczekiwanie na dane odtwarzacza.';closeLivePlayer(old);video=replacement;currentAlias=alias;audioLabel(audioRequested);hideAudioPrompt();observeAudio(replacement);old.replaceWith(replacement);resetLiveRecovery(recovery,Date.now());}
+    const recovery={lastRetry:-Infinity};resetLiveRecovery(recovery,Date.now());
+    card.sunhillResetRecovery=()=>resetLiveRecovery(recovery,Date.now());
+    card.sunhillRecover=()=>{if(!video)return;const native=video.video;const visible=!document.hidden&&!$('camera-view').hidden&&card.isConnected!==false;if(!liveRecoveryDecision(recovery,native,Date.now(),visible))return;replacePlayer(currentAlias,true);return true;};
     function changeQuality(){selected=quality.value;remember();saveLiveQuality(camera,selected);compatibility=false;compat.textContent='Tryb zgodności H.264';if(!video)return;const alias=selectedLiveAlias(camera,selected,enlarged);if(alias!==currentAlias)replacePlayer(alias);}
     quality.addEventListener('change',changeQuality);actions.append(quality,sound);
     const retry=element('button','Połącz ponownie');retry.type='button';retry.hidden=!camera.enabled;retry.addEventListener('click',()=>{if(video)replacePlayer(currentAlias);else{ensureLivePlayer();if(livePlayerReady())renderCameras();}});actions.append(retry);
@@ -1076,16 +1081,36 @@ function cancelArchiveFrameWatch(){if(archiveFrameWatch){archiveFrameWatch();arc
 function archiveFrameReady(video){
   return video===$('archive-player')&&!archiveSwitch&&!video.seeking&&video.readyState>=2&&video.videoWidth>0&&video.videoHeight>0&&!(archivePlaybackIntent?.generation===playbackGeneration&&archivePlaybackIntent.pending);
 }
+// A slow response is not a failed response. Restart only after inactivity,
+// not after a fixed total load time. Ignore unrelated/stale media events.
+function archiveLoadWatchdog(video,source,onIdle){
+  const idle=source.includes('?compat=hvc1')?90000:60000;
+  const events=['progress','loadedmetadata','loadeddata','canplay','seeked'];
+  let timer=null,stopped=false,bestReady=-1,buffered='';
+  const arm=()=>{clearTimeout(timer);timer=setTimeout(expire,idle);};
+  const expire=()=>{if(stopped)return;if(document.hidden){arm();return;}onIdle();};
+  const progress=event=>{
+    if(stopped||!video.currentSrc?.endsWith(source)||video.error)return;
+    const ranges=video.buffered;let signature='';
+    if(ranges)for(let i=0;i<ranges.length;i++)signature+=`${ranges.start(i)}:${ranges.end(i)};`;
+    const advanced=video.readyState>bestReady||signature!==buffered;
+    bestReady=Math.max(bestReady,video.readyState);buffered=signature;
+    if(advanced||event.type==='progress'&&video.networkState===2)arm();
+  };
+  for(const event of events)video.addEventListener(event,progress);
+  arm();
+  return ()=>{stopped=true;clearTimeout(timer);for(const event of events)video.removeEventListener(event,progress);};
+}
 // A seek is not complete just because currentTime changed. Wait for current
 // media data at the target, and use the compositor callback where available.
 // Never retry a different recording or leave stale metadata over a black tile.
 function watchArchiveFrame(video,record,offset,generation,automatic,keepPaused,retry,commit,needsFrame=true){
   cancelArchiveFrameWatch();
-  let done=false,timer=null,frame=null,shown=false;
+  let done=false,stopWatch=null,frame=null,shown=false;
   const current=()=>generation===playbackGeneration&&video===$('archive-player')&&!$('archive-view').hidden;
   const supported=needsFrame&&typeof video.requestVideoFrameCallback==='function';
   const events=['loadeddata','canplay','seeked','timeupdate'];
-  const cleanup=()=>{if(done)return;done=true;clearTimeout(timer);for(const ev of events)video.removeEventListener?.(ev,check);if(frame!==null)video.cancelVideoFrameCallback?.(frame);if(archiveFrameWatch===cleanup)archiveFrameWatch=null;};
+  const cleanup=()=>{if(done)return;done=true;stopWatch?.();for(const ev of events)video.removeEventListener?.(ev,check);if(frame!==null)video.cancelVideoFrameCallback?.(frame);if(archiveFrameWatch===cleanup)archiveFrameWatch=null;};
   const check=()=>{
     if(done)return;if(!current()){cleanup();return;}
     if(video.error){cleanup();return;}
@@ -1099,13 +1124,12 @@ function watchArchiveFrame(video,record,offset,generation,automatic,keepPaused,r
   archiveFrameWatch=cleanup;for(const ev of events)video.addEventListener(ev,check);
   if(supported)requestFrame();
   const onTimeout=()=>{
-    if(done)return;if(!current()){cleanup();return;}if(document.hidden){timer=setTimeout(onTimeout,8000);return;}cleanup();hideArchiveBoxes();
-    if(video.error){void diagnoseArchiveFailure(record,video.error,generation);return;}
+    if(done)return;if(!current()){cleanup();return;}if(video.error){cleanup();hideArchiveBoxes();void diagnoseArchiveFailure(record,video.error,generation);return;}check();if(done)return;cleanup();hideArchiveBoxes();
     const index=records.findIndex(r=>r.id===record.id);
     if(!retry&&index>=0){playRecord(index,offset,automatic,keepPaused,true);return;}
     $('archive-status').textContent='Nie uzyskano klatki obrazu. Kliknij Odtwórz, aby ponowić ten sam fragment.';updateArchiveControls();
   };
-  timer=setTimeout(onTimeout,archiveSource(record.id).includes('?compat=hvc1')?50000:8000);
+  stopWatch=archiveLoadWatchdog(video,archiveSource(record.id),onTimeout);
   return check;
 }
 function playRecord(index,offset=0,automatic=false,keepPaused=false,forceReload=false) {
@@ -1145,8 +1169,8 @@ function playRecord(index,offset=0,automatic=false,keepPaused=false,forceReload=
   for(const id of archiveBuffers.keys())if(id!==record.id)disposeArchiveBuffer(id);
   const item=prepareArchiveBuffer(record,offset),target=item.video;
   $('archive-status').textContent='Przygotowywanie fragmentu…';
-  let timer,finished=false;
-  const cleanup=()=>{clearTimeout(timer);for(const event of ['loadeddata','canplay','seeked'])target.removeEventListener(event,ready);target.removeEventListener('error',fail);};
+  let stopWatch,finished=false;
+  const cleanup=()=>{stopWatch?.();for(const event of ['loadeddata','canplay','seeked'])target.removeEventListener(event,ready);target.removeEventListener('error',fail);};
   const cancel=()=>{if(finished)return;finished=true;cleanup();};
   const fail=()=>{if(finished)return;const error=target.error;cancel();archiveSwitch=null;disposeArchiveBuffer(record.id);$('archive-status').textContent='Nie udało się przygotować fragmentu. Poprzedni obraz pozostaje dostępny.';updateArchiveControls();if(error)void diagnoseArchiveFailure(record,error,generation);else{const index=records.findIndex(item=>item.id===record.id);if(index>=0)playRecord(index,offset,automatic,keepPaused,true);}};
   const ready=()=>{
@@ -1162,7 +1186,7 @@ function playRecord(index,offset=0,automatic=false,keepPaused=false,forceReload=
   };
   archiveSwitch={cancel,target:Date.parse(record.utc_first)/1000+offset,paused:keepPaused};updateArchiveControls();
   for(const event of ['loadeddata','canplay','seeked'])target.addEventListener(event,ready);target.addEventListener('error',fail);
-  timer=setTimeout(fail,source.includes('?compat=hvc1')?50000:15000);if(target.error)fail();else ready();
+  stopWatch=archiveLoadWatchdog(target,source,()=>{if(!target.error)ready();if(!finished)fail();});if(target.error)fail();else ready();
 }
 $('archive-calendar-panel').addEventListener('toggle',()=>{if($('archive-calendar-panel').open&&activeCamera){$('archive-month').value=$('archive-date').value.slice(0,7);loadCalendar();}});
 $('archive-play').addEventListener('click',()=>{const player=$('archive-player'),record=records.find(item=>item.id===archiveRecordId);if(!record)return;archiveAutoRecovery=null;if(player.error||player.readyState===0||archivePlaybackIntent?.pending&&archivePlaybackIntent.generation===playbackGeneration){const intent=archivePlaybackIntent;playRecord(records.indexOf(record),intent?.generation===playbackGeneration?intent.offset:Number.isFinite(player.currentTime)?player.currentTime:0,false,false,true);return;}if(player.paused!==false){const generation=playbackGeneration;player.play().catch(error=>{if(generation!==playbackGeneration)return;if(error.name==='NotAllowedError')$('archive-status').textContent=archiveMediaMessage(error);else if(error.name!=='AbortError')void diagnoseArchiveFailure(record,player.error||error,generation);});}else player.pause();});
@@ -1898,7 +1922,7 @@ async function refreshServices(){
     }
   }
 }
-setInterval(recoverLivePlayers,1000);
+setInterval(recoverLivePlayers,5000);
 setInterval(async()=>{
   if(!me||document.hidden||statusRefreshPending)return;
   statusRefreshPending=true;

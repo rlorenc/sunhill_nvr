@@ -21,6 +21,8 @@ jobs:
           bash -n install.sh
           node --check src/sunhill_nvr/static/app.js
           node tests/browser_smoke.js
+          node tests/archive_watchdog.js
+          node tests/live_recovery.js
       - name: Test browser layout, digital zoom and actual MP4 decoding
         run: |
           sudo apt-get install -y python3-venv

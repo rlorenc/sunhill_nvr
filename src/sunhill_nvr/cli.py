@@ -134,6 +134,9 @@ def periodic(config, action, interval: float, *, once: bool=False, cancellable: 
             with contextlib.closing(database.open_db(config.database)) as db:
                 if cancellable:action(config,db,should_stop=lambda:stopping[0])
                 else:action(config,db)
+        except workers.retention.RetentionBusy:
+            # A competing archive operation is normal; retry on the next tick.
+            if once:raise
         except Exception as error:
             logging.error('Sunhill worker error: %s',type(error).__name__)
             if once:raise

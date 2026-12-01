@@ -85,9 +85,19 @@ def storage_limits(db,config) -> tuple[int,int]:
     if minimum<0 or buffer<0 or minimum+buffer>2**63-1:raise WorkerError('invalid storage limits')
     return minimum,buffer
 
-def recording_space_available(db,config, *, inspect=space_for) -> bool:
-    """Pause new recording writes at the configured reserve until space returns."""
+def recording_minimum_free(db,config) -> int:
+    """One emergency threshold for both recording and its health report."""
     minimum,_=storage_limits(db,config)
+    return max(1,min(minimum,10_000_000_000))
+
+
+def recording_space_available(db,config, *, inspect=space_for) -> bool:
+    """A raised rotation reserve must not stop recording before space is reclaimed.
+
+    Retain the former default 10 GB as an upper bound on the emergency cutoff.
+    Smaller configured minima remain effective; never write on zero free bytes.
+    """
+    minimum=recording_minimum_free(db,config)
     free=inspect(config.archive).free_for_service
     if type(free) is not int or free<0:raise WorkerError('invalid free space')
     return free>=minimum
@@ -213,8 +223,8 @@ def retention_once(config,db,*,preview: bool=True) -> retention.RetentionResult:
         marker=identify(config.archive)
         def is_protected(relative):return protection.is_protected(db,relative)
         minimum,buffer=storage_limits(db,config)
-        # Start reclaiming halfway through the buffer to avoid repeatedly
-        # interrupting continuous recording at the hard reserve.
+        # Start reclaiming halfway through the buffer. The configured reserve
+        # triggers rotation; it is not the emergency recorder cutoff.
         trigger=minimum+buffer//2
         def note_remove(relative):
             removed.append(relative)
@@ -335,7 +345,7 @@ def health_once(config,db) -> None:
     try:
         guard=storage_guard(db,config.archive)
         if not guard():raise WorkerError('archive mount mismatch')
-        minimum,_=storage_limits(db,config)
+        minimum=recording_minimum_free(db,config)
         health_service.update_storage(db,space_for(config.archive).free_for_service,minimum)
     except (OSError,ValueError,RuntimeError):
         health_service.storage_unavailable(db)

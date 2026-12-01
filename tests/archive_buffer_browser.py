@@ -7,9 +7,9 @@ from playwright.sync_api import sync_playwright
 ROOT=Path(__file__).resolve().parents[1]/'src/sunhill_nvr/static'
 with tempfile.TemporaryDirectory() as directory:
     samples=[]
-    for color in ('red','blue'):
+    for color,duration in (('red',24),('blue',24),('green',300)):
         path=Path(directory)/(color+'.mp4')
-        subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i',f'color={color}:s=160x90:r=10','-t','24','-c:v','libx264','-pix_fmt','yuv420p','-movflags','+faststart',str(path)],check=True)
+        subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i',f'color={color}:s=160x90:r=10','-t',str(duration),'-c:v','libx264','-pix_fmt','yuv420p','-movflags','+faststart',str(path)],check=True)
         samples.append(base64.b64encode(path.read_bytes()).decode())
     with sync_playwright() as p:
         browser=p.chromium.launch(executable_path=os.environ.get('SUNHILL_BROWSER_EXECUTABLE','/usr/bin/chromium'),headless=True,args=['--no-sandbox','--disable-dev-shm-usage'])
@@ -52,7 +52,7 @@ with tempfile.TemporaryDirectory() as directory:
         page.evaluate("code=>runArchiveTest(code)","""(()=>{
           const video=$('archive-player'),request=video.requestVideoFrameCallback.bind(video),timer=window.setTimeout;
           video.requestVideoFrameCallback=()=>{video.requestVideoFrameCallback=request;return -1;};
-          window.setTimeout=(fn,ms,...args)=>timer(fn,ms===8000?700:ms,...args);
+          window.setTimeout=(fn,ms,...args)=>timer(fn,ms===60000?700:ms,...args);
           window.seekGeneration=playbackGeneration;window.restoreTimer=()=>{window.setTimeout=timer;};
           $('archive-detection-overlay').hidden=false;$('archive-object-overlay').hidden=false;
           eventMarkers=[{id:9,timestamp:Date.parse(records[0].utc_first)/1000+2,type:'motion',source:'reolink',box:[.1,.1,.2,.2]}];
@@ -132,6 +132,12 @@ with tempfile.TemporaryDirectory() as directory:
         page.evaluate("code=>runArchiveTest(code)","""clearArchiveBuffers();records=[{id:1,utc_first:'2026-11-25T12:00:00Z',utc_second:null,duration:12},{id:2,utc_first:'2026-11-25T12:00:12Z',utc_second:null,duration:24}];playRecord(0,11,false,false,true);""")
         page.wait_for_function("archiveTest.id()===1 && document.querySelector('#archive-player').readyState>=2",timeout=10000)
         page.wait_for_function("archiveTest.id()===2 && !document.querySelector('#archive-player').paused",timeout=15000)
+        # Actual five-minute H.264 file, seek in the middle and near the end.
+        page.evaluate("code=>runArchiveTest(code)","""clearArchiveBuffers();records=[{id:3,utc_first:'2026-11-25T12:00:00Z',utc_second:null,duration:300}];playRecord(0,150,false,true,true);""")
+        page.wait_for_function("runArchiveTest('archivePlaybackIntent.pending===false && archiveRecordId===3') && Math.abs(document.querySelector('#archive-player').currentTime-150)<.15",timeout=15000)
+        page.evaluate("code=>runArchiveTest(code)","playRecord(0,290,false,true)")
+        page.wait_for_function("runArchiveTest('archivePlaybackIntent.pending===false') && Math.abs(document.querySelector('#archive-player').currentTime-290)<.15",timeout=15000)
+        assert page.evaluate("document.querySelector('#archive-player').paused && document.querySelector('#archive-player').duration>=299")
         # The logo follows the same navigation path as Na żywo, including playback cleanup.
         page.evaluate("code=>runArchiveTest(code)","$('brand-live').disabled=false;$('app-nav').hidden=false;$('camera-view').hidden=true;$('login-panel').hidden=true;ensureLivePlayer=()=>{}")
         page.locator('#brand-live').click()

@@ -123,4 +123,55 @@ class RetentionTests(unittest.TestCase):
         run(self.root,self.identity,minimum=10,target=20,lock_file=self.lock,protected=lambda p:False,
             active=lambda p:False,preview=False,free=lambda p:8,mount_guard=mount_guard)
     self.assertFalse(oldest.exists());self.assertTrue(newer.exists())
+ def test_rotation_scan_does_not_hold_archive_lock(self):
+    from unittest.mock import patch
+    from sunhill_nvr.retention import shared_archive_lock,RetentionBusy
+    from sunhill_nvr.rotation import list_recordings
+    a=self.make('a/2026/11/20/100000.mp4')
+    def scan(*args,**kwargs):
+        with shared_archive_lock(self.lock):return list_recordings(*args,**kwargs)
+    def active(p):
+        with self.assertRaises(RetentionBusy):
+            with shared_archive_lock(self.lock):pass
+        return False
+    with patch('sunhill_nvr.retention.list_recordings',side_effect=scan):
+        result=run(self.root,self.identity,minimum=10,target=11,lock_file=self.lock,protected=lambda p:False,
+                   active=active,preview=False,free=lambda p:8 if a.exists() else 11)
+    self.assertTrue(result.reached_target);self.assertFalse(a.exists())
+    with shared_archive_lock(self.lock):pass
+ def test_preview_does_not_block_publication_or_rotation(self):
+    from sunhill_nvr.retention import shared_archive_lock,exclusive_worker_lock
+    a=self.make('a/2026/11/20/100000.mp4')
+    def active(p):
+        with shared_archive_lock(self.lock):
+            with exclusive_worker_lock(self.lock.with_name(self.lock.name+'.rotation-worker')):pass
+        return False
+    with shared_archive_lock(self.lock):
+        result=run(self.root,self.identity,minimum=10,target=11,lock_file=self.lock,protected=lambda p:False,
+                   active=active,preview=True,free=lambda p:8)
+    self.assertTrue(result.reached_target);self.assertTrue(a.exists())
+ def test_busy_archive_leaves_oldest_intact_and_retries(self):
+    from sunhill_nvr.retention import shared_archive_lock
+    a=self.make('a/2026/11/20/100000.mp4');b=self.make('a/2026/11/21/100000.mp4')
+    args=dict(minimum=10,target=11,lock_file=self.lock,protected=lambda p:False,active=lambda p:False,
+              preview=False,free=lambda p:8 if a.exists() else 11)
+    with shared_archive_lock(self.lock):
+        result=run(self.root,self.identity,**args)
+    self.assertFalse(result.reached_target);self.assertTrue(a.exists() and b.exists())
+    result=run(self.root,self.identity,**args)
+    self.assertTrue(result.reached_target);self.assertFalse(a.exists());self.assertTrue(b.exists())
+ def test_reclaimed_space_is_measured_after_last_own_fd_closes(self):
+    a=self.make('a/2026/11/20/100000.mp4');b=self.make('a/2026/11/21/100000.mp4');old=a.stat()
+    def free(_):
+        if a.exists():return 8
+        # Model real filesystem semantics: an unlinked file is still allocated
+        # while a descriptor references it. Inspect the real process FDs.
+        for entry in Path('/proc/self/fd').iterdir():
+            try:info=entry.stat()
+            except FileNotFoundError:continue
+            self.assertNotEqual((info.st_dev,info.st_ino),(old.st_dev,old.st_ino))
+        return 11
+    result=run(self.root,self.identity,minimum=10,target=11,lock_file=self.lock,
+               protected=lambda p:False,active=lambda p:False,preview=False,free=free)
+    self.assertEqual(len(result.selected),1);self.assertTrue(result.reached_target);self.assertTrue(b.exists())
 if __name__=='__main__':unittest.main()

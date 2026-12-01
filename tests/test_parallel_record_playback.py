@@ -20,7 +20,8 @@ from sys import path
 from wsgiref.simple_server import make_server, WSGIServer, WSGIRequestHandler
 
 path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
-from sunhill_nvr import archive, database, recorder, security
+from sunhill_nvr import archive, database, recorder, security, retention
+from sunhill_nvr.storage import identify_directory
 from sunhill_nvr.media import probe
 from sunhill_nvr.web import Application
 
@@ -59,6 +60,17 @@ class ParallelRecordPlaybackTests(unittest.TestCase):
                         pos=cmd.index(option);del cmd[pos:pos+2]
                     pos=cmd.index('-i');cmd[pos:pos+2]=['-re','-i',str(source)]
                     processes.append(subprocess.Popen(cmd,env={**os.environ,'TZ':'UTC'},stdout=subprocess.DEVNULL,stderr=subprocess.PIPE))
+                # Real deletion in an isolated archive while all 11 FFmpeg
+                # processes record. Keep the 11 HTTP test recordings intact.
+                expired=storage/'cam-1/2026/11/20/190900.mp4'
+                expired.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(source,expired)
+                os.utime(expired,(1,1))
+                rotated=retention.run(storage,identify_directory(storage),minimum=10,target=11,
+                    lock_file=root/'archive.lock',protected=lambda name:False,active=lambda p:False,
+                    preview=False,free=lambda p:8 if expired.exists() else 11)
+                self.assertTrue(rotated.reached_target);self.assertEqual(len(rotated.selected),1)
+                self.assertFalse(expired.exists())
+                self.assertTrue(all(p.poll() is None for p in processes),'rotation must not stop recording')
                 def read(i):
                     barrier.wait(timeout=10)
                     req=urllib.request.Request(f'{base}/api/recordings/{i}/file',headers={'Cookie':f'sunhill_session={session.token}','Range':'bytes=0-4095'})

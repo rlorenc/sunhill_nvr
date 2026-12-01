@@ -26,6 +26,30 @@ class WorkerTests(unittest.TestCase):
     self.assertTrue(recording_space_available(self.db,config,inspect=lambda p:SimpleNamespace(free_for_service=10)))
     with self.assertRaises(WorkerError):recording_space_available(self.db,config,inspect=lambda p:SimpleNamespace(free_for_service=-1))
     with self.assertRaises(OSError):recording_space_available(self.db,config,inspect=lambda p:(_ for _ in ()).throw(OSError('unavailable')))
+ def test_large_rotation_reserve_does_not_stop_recorders(self):
+    from types import SimpleNamespace
+    from sunhill_nvr.workers import recording_space_available,storage_limits
+    config=SimpleNamespace(minimum_free=10_000_000_000,free_buffer=5_000_000_000,archive=Path('/archive'))
+    with self.db:
+        self.db.executemany('INSERT INTO system_settings(key,value) VALUES(?,?)', [('minimum_free','1100000000000'),('free_buffer','550000000000')])
+    self.assertEqual(storage_limits(self.db,config),(1_100_000_000_000,550_000_000_000))
+    for free,expected in [(18_000_000_000,True),(10_000_000_000,True),(9_999_999_999,False),(0,False)]:
+        self.assertEqual(recording_space_available(self.db,config,inspect=lambda p:SimpleNamespace(free_for_service=free)),expected)
+    with self.db:self.db.execute("UPDATE system_settings SET value='0' WHERE key='minimum_free'")
+    self.assertFalse(recording_space_available(self.db,config,inspect=lambda p:SimpleNamespace(free_for_service=0)))
+ def test_health_storage_matches_actual_recording_cutoff_during_rotation(self):
+    from types import SimpleNamespace
+    from sunhill_nvr import workers
+    config=SimpleNamespace(minimum_free=1_100_000_000_000,free_buffer=550_000_000_000,archive=Path('/archive'),database=Path('/nonexistent/sunhill.sqlite'))
+    with patch('sunhill_nvr.archive_compat.cleanup'),patch('sunhill_nvr.workers.health_service.update'),patch('sunhill_nvr.workers.service_monitor.check'),patch('sunhill_nvr.workers.storage_guard',return_value=lambda:True),patch('sunhill_nvr.workers.health_service.deliver'):
+        for minimum,free,expected in [(1_100_000_000_000,18_000_000_000,'disk_ok'),(1_100_000_000_000,10_000_000_000,'disk_ok'),(1_100_000_000_000,9_999_999_999,'disk_low'),(1_100_000_000_000,18_000_000_000,'disk_ok'),(0,0,'disk_low'),(0,1,'disk_ok'),(5,4,'disk_low'),(5,5,'disk_ok')]:
+            with self.db:self.db.execute("INSERT INTO system_settings(key,value) VALUES('minimum_free',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(str(minimum),))
+            inspect=lambda p:SimpleNamespace(free_for_service=free)
+            with patch('sunhill_nvr.workers.space_for',side_effect=inspect):workers.health_once(config,self.db)
+            self.assertEqual(self.db.execute("SELECT state FROM system_health WHERE name='storage'").fetchone()[0],expected)
+            self.assertEqual(workers.recording_space_available(self.db,config,inspect=inspect),expected=='disk_ok')
+        with patch('sunhill_nvr.workers.space_for',side_effect=OSError('unavailable')):workers.health_once(config,self.db)
+        self.assertEqual(self.db.execute("SELECT state FROM system_health WHERE name='storage'").fetchone()[0],'disk_unavailable')
  def test_recording_health_threshold_controls_worker_and_invalid_value_falls_back(self):
     from types import SimpleNamespace
     from sunhill_nvr import workers

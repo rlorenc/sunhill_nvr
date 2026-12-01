@@ -62,7 +62,10 @@ def run(root: Path, identity: MountIdentity | DirectoryIdentity, *, minimum: int
         raise RuntimeError('archive identity mismatch')
     free=free or (lambda p:space_for(p).free_for_service)
     zone=ZoneInfo(timezone_name)
-    with exclusive_worker_lock(lock_file):
+    # Serialize destructive runs independently of the archive coordination lock.
+    # The expensive traversal must not prevent recorder publication or indexing.
+    worker_lock=lock_file.with_name(lock_file.name+('.preview-scan' if preview else '.rotation-worker'))
+    with exclusive_worker_lock(worker_lock):
         if not matches(root,identity) or not mount_guard():raise RuntimeError('archive identity changed')
         before=free(root);remaining=before;selected=[];protected_count=0;protected_bytes=0;unknown_time_count=0;unknown_time_bytes=0
         needs_rotation=before<minimum
@@ -83,33 +86,42 @@ def run(root: Path, identity: MountIdentity | DirectoryIdentity, *, minimum: int
             # The preview reports all protected and unresolvable recordings,
             # even after the target is reached or rotation is not necessary.
             if not needs_rotation or remaining>=target:continue
-            fd=None
-            try:
-                fd,info=open_confined(root,relative)
-                # Never delete a replacement, or a recording modified after
-                # the initial sorted scan, even if its name still looks old.
-                snapshot=(recording.device,recording.inode,recording.size,recording.mtime_ns,recording.ctime_ns)
-                def current(info):return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
-                if current(info)!=snapshot:continue
-                if not try_exclusive(fd) or active(recording.path) or protected(relative):continue
-                if not matches(root,identity) or not mount_guard():raise RuntimeError('archive identity changed')
-                if current(os.fstat(fd))!=snapshot:continue
+            with contextlib.ExitStack() as locks:
                 if not preview:
-                    unlink_confined(root,recording.path,expected_device=info.st_dev,expected_inode=info.st_ino,
-                                    expected_metadata=(info.st_size,info.st_mtime_ns,info.st_ctime_ns))
-                    if on_remove:on_remove(relative)
-                    remaining=free(root)
-                else:
-                    # A sparse recording may have a large logical length but
-                    # occupy few blocks. Never promise its full apparent size.
-                    blocks=getattr(info,'st_blocks',None)
-                    estimate=min(info.st_size,blocks*512) if type(blocks) is int and blocks>=0 else info.st_size
-                    remaining+=estimate
-                selected.append(relative)
-                if remaining>=target and not preview:break
-            except FileNotFoundError:
-                continue
-            finally:
-                if fd is not None:os.close(fd)
+                    try:locks.enter_context(exclusive_worker_lock(lock_file))
+                    except RetentionBusy:
+                        # Give publication, indexing and protection requests priority.
+                        # Resume on the next periodic pass, without skipping ahead.
+                        break
+                fd=None
+                try:
+                    # The authenticated activity RPC excludes this caller's PID.
+                    # Keep the exclusive per-file flock during the activity check
+                    # and unlink; other processes must remain visible.
+                    fd,info=open_confined(root,relative)
+                    snapshot=(recording.device,recording.inode,recording.size,recording.mtime_ns,recording.ctime_ns)
+                    def current(info):return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+                    if current(info)!=snapshot:continue
+                    if not try_exclusive(fd) or active(recording.path) or protected(relative):continue
+                    if not matches(root,identity) or not mount_guard():raise RuntimeError('archive identity changed')
+                    if current(os.fstat(fd))!=snapshot:continue
+                    if not preview:
+                        unlink_confined(root,recording.path,expected_device=info.st_dev,expected_inode=info.st_ino,
+                                        expected_metadata=(info.st_size,info.st_mtime_ns,info.st_ctime_ns))
+                        # An unlinked inode releases its blocks only after its last
+                        # handle closes. Measure capacity after closing ours.
+                        os.close(fd);fd=None
+                        if on_remove:on_remove(relative)
+                        remaining=free(root)
+                    else:
+                        blocks=getattr(info,'st_blocks',None)
+                        estimate=min(info.st_size,blocks*512) if type(blocks) is int and blocks>=0 else info.st_size
+                        remaining+=estimate
+                    selected.append(relative)
+                    if remaining>=target and not preview:break
+                except FileNotFoundError:
+                    continue
+                finally:
+                    if fd is not None:os.close(fd)
         if not matches(root,identity) or not mount_guard():raise RuntimeError('archive identity changed')
         return RetentionResult(before,remaining,tuple(selected),preview,not needs_rotation or remaining>=target,protected_count,protected_bytes,unknown_time_count,unknown_time_bytes)

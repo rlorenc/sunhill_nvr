@@ -105,7 +105,7 @@ start();
     page.wait_for_function('connections===22',timeout=3000)
     assert page.evaluate('disconnects===11 && badAutoplay===0')
     assert not errors,errors
-    page.close();page,errors=fresh_page();page.wait_for_function('connections===11')
+    page.close();page,errors=fresh_page();page.wait_for_function('window.connections===11')
     # Any random tile can fail startup; do not wait for the steady-state 20 s watchdog.
     page.evaluate("""()=>{let now=Date.now();Date.now=()=>now;testRecover();now+=9000;for(const card of document.querySelectorAll('.camera'))if(card.dataset.cameraId!=='7')card.querySelector('video').currentTime=9;testRecover();}""")
     assert page.evaluate('connections===12 && disconnects===1')
