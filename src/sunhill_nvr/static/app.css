@@ -233,3 +233,51 @@ button,input,select,summary{scroll-margin:12px}button:focus-visible,input:focus-
 @media(prefers-reduced-motion:reduce){button{transition:none}.account-options{scroll-behavior:auto}}
 
 .sync-video-stage{position:relative;min-width:0;width:100%;aspect-ratio:16/9}
+
+/* 1.4.7: desktop flex layout stays intact; touch archive uses compact transport. */
+.archive-playback-layout,.archive-transport,.archive-tools{display:contents}
+@media(max-width:760px){
+ #archive-view .archive-playback-layout{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;min-width:0}
+ #archive-view .archive-controls{display:contents}
+ #archive-view .archive-transport{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:4px;order:1}
+ #archive-view .archive-transport button{min-width:0;min-height:44px;padding:5px 2px;font-size:13px;white-space:nowrap;touch-action:manipulation}
+ #archive-view .archive-transport #archive-play{min-width:0}
+ #archive-view .timeline{order:2;margin:0;padding:8px;min-width:0;max-width:100%}
+ #archive-view .timeline>p:first-child{margin:0 0 4px}
+ #archive-view .archive-tools{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:center;gap:6px;order:3;min-width:0}
+ #archive-view .archive-tools>label{display:flex;align-items:center;gap:6px;min-width:0;margin:0;font-size:13px}
+ #archive-view .archive-tools button,#archive-view .archive-tools select{min-height:44px;font-size:16px;padding:6px;touch-action:manipulation}
+ #archive-view .archive-tools #archive-file-actions{grid-column:1/-1;margin:0}
+ #archive-view .archive-volume input{min-width:0;flex:1;max-width:100%}
+ #archive-view .archive-timeline-scrubber{height:44px;min-width:0;contain:paint;touch-action:none}
+ #archive-view #timeline-position{height:44px;padding:0;touch-action:none;user-select:none;-webkit-user-select:none}
+ #archive-view #timeline-position::-webkit-slider-thumb{width:12px;height:28px}
+ #archive-view #timeline-position::-moz-range-thumb{width:12px;height:28px}
+ #archive-view #timeline-preview{max-width:100%;height:auto}
+ #archive-view .archive-timeline-legend{font-size:11px;gap:3px 8px}
+}
+@media(pointer:coarse){#archive-view #timeline-position,#archive-view .archive-timeline-scrubber{touch-action:none}#archive-view button,#archive-view summary{touch-action:manipulation}}
+
+#archive-touch-target{display:none}
+@media(pointer:coarse){#archive-touch-target{display:block;position:absolute;inset:0;z-index:2;touch-action:none;user-select:none;-webkit-user-select:none;background:transparent}}
+
+/* Basic touch view: no optional analytics, export or editing controls. */
+.archive-window-label{display:none}
+.mobile-basic #archive-view .archive-window-label{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:4px 0;font-size:13px}
+.mobile-basic #archive-window{width:auto;font-size:16px;min-height:44px}
+.mobile-basic #live-detection-boxes,.mobile-basic #sync-detection-boxes,.mobile-basic #archive-detection-boxes,.mobile-basic #edit-live-layout,.mobile-basic #reset-live-layout,.mobile-basic #motion-search-panel,.mobile-basic #archive-view .archive-advanced,.mobile-basic #archive-view #archive-selection,.mobile-basic #archive-view #timeline-selection,.mobile-basic #archive-view #timeline-preview,.mobile-basic #archive-view #archive-file-actions,.mobile-basic #archive-view #save-frame,.mobile-basic #archive-view .archive-volume,.mobile-basic #archive-view .archive-secondary details,.mobile-basic #archive-view .archive-timeline-legend .legend-item:not([data-kind="recording"]):not([data-kind="gap"]){display:none!important}
+.mobile-basic .native-object-overlay,.mobile-basic #archive-detection-overlay{display:none!important}
+@media(max-width:760px){.mobile-basic #archive-view .archive-tools{grid-template-columns:repeat(3,minmax(0,1fr))}.mobile-basic #archive-view .archive-tools>label{flex-direction:column;align-items:start}.mobile-basic #archive-view .archive-tools button{font-size:13px}.mobile-basic #archive-view .timeline .compact-details:not([open]){font-size:12px}}
+
+/* Desktop montage; no additional controls on touch devices. */
+.mobile-basic #montage-panel,.mobile-basic .montage-camera{display:none!important}
+#sync-grid .sync-card.montage-inactive{display:none}
+#sync-grid:has(.montage-inactive){grid-template-columns:minmax(0,1fr)}
+.montage-panel{margin:12px 0;padding:12px}
+.montage-panel .timeline-actions{flex-wrap:wrap}
+#montage-track{display:flex;gap:2px;overflow:hidden;border-radius:6px;margin:8px 0}
+#montage-track button{flex-basis:0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:white;padding:8px 4px;font-size:12px}
+.montage-cut{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0}
+.montage-cut input{max-width:100px}
+.montage-camera{margin:6px;font-size:12px}
+@media(pointer:coarse){#montage-panel,.montage-camera{display:none!important}}

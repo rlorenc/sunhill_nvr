@@ -48,7 +48,7 @@ def probe(path: Path | int, *, ffprobe: str = 'ffprobe', timeout: float = 60) ->
 
 def export(cuts: Sequence[Cut], output: Path, *, ffmpeg: str = 'ffmpeg',
            ffprobe: str = 'ffprobe', timeout: int | None = None, max_cuts: int = 128,
-           keep_running: Callable[[float], bool] | None = None) -> None:
+           keep_running: Callable[[float], bool] | None = None, montage: bool = False) -> None:
     """Create exactly one MP4 with sound. Do not replace an existing file.
 
     All cuts are transcoded for compatibility and frame-accurate boundaries.
@@ -97,6 +97,7 @@ def export(cuts: Sequence[Cut], output: Path, *, ffmpeg: str = 'ffmpeg',
             raise ValueError('invalid frame rate')
     except (ValueError, ZeroDivisionError):
         rate = Fraction(25, 1)
+    if montage:width,height,rate=1920,1080,Fraction(25,1)
     fps = f'{rate.numerator}/{rate.denominator}'
     if output.exists() or output.is_symlink():
         raise FileExistsError(output)
@@ -104,11 +105,13 @@ def export(cuts: Sequence[Cut], output: Path, *, ffmpeg: str = 'ffmpeg',
         raise ValueError('invalid export directory')
     # Files opened by FFmpeg are explicitly provided by the caller, never a concat list.
     args = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-n', '-progress', 'pipe:1', '-stats_period', '1']
+    if montage:args+=['-filter_complex_threads','2']
     inputs = []
     for cut in cuts:
         if cut.source is None:
             inputs.append(None)
         else:
+            if montage:args += ['-threads','2']
             args += ['-ss', f'{cut.start:.6f}', '-t', f'{cut.duration:.6f}', '-protocol_whitelist', 'file,pipe', '-i', _source_argument(cut.source)]
             inputs.append(len([x for x in inputs if x is not None]))
     graph = []
@@ -134,10 +137,12 @@ def export(cuts: Sequence[Cut], output: Path, *, ffmpeg: str = 'ffmpeg',
     args += ['-filter_complex', ';'.join(graph), '-map', '[outv]', '-map', '[outa]',
              '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-c:a', 'aac',
              '-t', f'{total_seconds:.6f}', '-movflags', '+faststart']
+    if montage:args += ['-threads','2']
     fd, temporary = tempfile.mkstemp(prefix='.sunhill-export-', suffix='.mp4', dir=output.parent)
     os.close(fd)
     # mkstemp reserves the pathname. FFmpeg must be allowed to overwrite this private file.
     args[args.index('-n')] = '-y'
+    if montage:args=['nice','-n','10','--']+args
     try:
         pass_fds=tuple(sorted({c.source for c in real if isinstance(c.source,int)}))
         with tempfile.TemporaryFile() as error_log:
@@ -187,7 +192,7 @@ def export(cuts: Sequence[Cut], output: Path, *, ffmpeg: str = 'ffmpeg',
 
 
 def export_many(cuts: Sequence[Cut], output: Path, *, max_inputs: int = 16,
-                keep_running: Callable[[float], bool] | None = None) -> None:
+                keep_running: Callable[[float], bool] | None = None, montage: bool = False) -> None:
     """Join many cuts by rendering bounded batches in private storage.
 
     Adjacent missing sections are merged. The caller holds all source descriptors
@@ -201,7 +206,7 @@ def export_many(cuts: Sequence[Cut], output: Path, *, max_inputs: int = 16,
             merged[-1]=Cut(None,0,merged[-1].duration+cut.duration)
         else:merged.append(cut)
     if len(merged)<=max_inputs:
-        return export(merged,output,keep_running=keep_running)
+        return export(merged,output,keep_running=keep_running,**({'montage':True} if montage else {}))
     import math
     count=len(merged);operations=1
     while count>max_inputs:
@@ -221,14 +226,14 @@ def export_many(cuts: Sequence[Cut], output: Path, *, max_inputs: int = 16,
             next_pass=[]
             for index,group in enumerate(groups):
                 part=Path(directory)/f'pass-{iteration}-{index}.mp4'
-                export(group,part,keep_running=report)
+                export(group,part,keep_running=report,**({'montage':True} if montage else {}))
                 completed[0]+=1
                 if not report(0):raise MediaError('FFmpeg export stopped')
                 # Retain the logical timeline, not the container duration
                 # (which can include encoder padding and frame rounding).
                 next_pass.append(Cut(part,0,math.fsum(c.duration for c in group)))
             work=next_pass;iteration+=1
-        export(work,output,keep_running=report)
+        export(work,output,keep_running=report,**({'montage':True} if montage else {}))
 
 
 def frame(source: Path | int, offset: float, *, thumbnail: bool = True,

@@ -218,6 +218,29 @@ def plan(db: sqlite3.Connection, camera_id: int, start: datetime, end: datetime)
     if not result.segments:raise NoRecordingsError('no recordings in selected range')
     return result,meta
 
+
+def montage_ranges(request):
+    """Validate ordered, contiguous UTC cuts, bounded to one day."""
+    jobs.camera_ids(0,request)
+    ranges=[]
+    for cut in request['montage']:
+        start=parse_instant(cut['start']);end=parse_instant(cut['end'])
+        if end<=start or (ranges and start!=ranges[-1][2]):raise ValueError('non-contiguous montage')
+        ranges.append((cut['camera_id'],start,end))
+    if (ranges[-1][2]-ranges[0][1]).total_seconds()>86400:raise ValueError('montage too long')
+    return ranges
+
+
+def montage_plan(db,request):
+    from .export_plan import ExportPlan
+    segments=[];gaps=[];metadata={}
+    for cid,start,end in montage_ranges(request):
+        try:result,meta=plan(db,cid,start,end)
+        except NoRecordingsError:
+            gaps.append(Gap(start,end));continue
+        segments.extend(result.segments);gaps.extend(result.gaps);metadata.update(meta)
+    return ExportPlan(tuple(segments),tuple(gaps)),metadata
+
 def run_one(db: sqlite3.Connection, archive_root: Path, export_root: Path, *,
             archive_lock: Path, minimum_free: int=10_000_000_000, free=None, mount_guard=None) -> int | None:
     """Process one export while retaining a shared archive lock and bounded FDs.
@@ -233,14 +256,17 @@ def run_one(db: sqlite3.Connection, archive_root: Path, export_root: Path, *,
     try:
         def authorized():
             row=db.execute('SELECT id,username,role,enabled FROM users WHERE id=?',(job.user_id,)).fetchone()
-            return bool(row and row[3] and security.may_access(db,(row[0],row[1],row[2],''),job.camera_id,download=True))
+            return bool(row and row[3] and jobs.may_download(db,(row[0],row[1],row[2],''),job.camera_id,job.request))
         if not authorized():
             failure_reason[0]='permission';raise ExportError('user no longer has access')
         if jobs.cancel_requested(db,job.id):
             failure_reason[0]='cancelled';raise ExportError('export cancelled')
-        start=parse_instant(job.request.get('start'));end=parse_instant(job.request.get('end'))
-        policy=job.request.get('gaps')
-        if policy not in ('skip','black'):raise ValueError('invalid gap policy')
+        montage=job.camera_id==0
+        if montage:montage_ranges(job.request)
+        else:
+            start=parse_instant(job.request.get('start'));end=parse_instant(job.request.get('end'))
+        policy='reject' if montage else job.request.get('gaps')
+        if not montage and policy not in ('skip','black'):raise ValueError('invalid gap policy')
         if export_root.is_symlink() or not export_root.is_dir():raise ExportError('export directory unavailable')
         free=free or (lambda path:space_for(path).free_for_service)
         if free(export_root)<=minimum_free:
@@ -249,10 +275,13 @@ def run_one(db: sqlite3.Connection, archive_root: Path, export_root: Path, *,
         fcntl.flock(lockfd,fcntl.LOCK_SH)
         if not mount_guard():
             failure_reason[0]='storage';raise ExportError('archive mount unavailable')
-        result,metadata=plan(db,job.camera_id,start,end)
-        events=list(result.segments)+([] if policy=='skip' else list(result.gaps))
+        result,metadata=montage_plan(db,job.request) if montage else plan(db,job.camera_id,start,end)
+        if montage and (result.gaps or not result.segments):
+            failure_reason[0]='montage_gap';raise ExportError('incomplete montage')
+        events=list(result.segments)+([] if policy in ('skip','reject') else list(result.gaps))
         events.sort(key=lambda e:e.start)
-        groups=[events[i:i+16] for i in range(0,len(events),16)]
+        batch_size=4 if montage else 16
+        groups=[events[i:i+batch_size] for i in range(0,len(events),batch_size)]
         # A trailing gap needs a real clip in the same encoder batch.
         if len(groups)>1 and all(isinstance(event,Gap) for event in groups[-1]):
             if len(groups[-2])<=1 or not isinstance(groups[-2][-1],Slice):
@@ -289,7 +318,7 @@ def run_one(db: sqlite3.Connection, archive_root: Path, export_root: Path, *,
                             fds.append(fd);sources[relative]=fd;before[fd]=(info.st_size,info.st_mtime_ns,info.st_ino,info.st_dev,info.st_ctime_ns)
                         cuts.append(Cut(sources[relative],event.offset,event.duration))
                     destination=output if len(groups)==1 else Path(temp)/f'part-{index}.mp4'
-                    export(cuts,destination,keep_running=keep_running)
+                    export(cuts,destination,keep_running=keep_running,**({'montage':True} if montage else {}))
                     if len(groups)==1:published=True
                     for fd in fds:
                         after=os.fstat(fd)
@@ -303,7 +332,7 @@ def run_one(db: sqlite3.Connection, archive_root: Path, export_root: Path, *,
                 finally:
                     for fd in fds:os.close(fd)
             if len(groups)>1:
-                export_many(intermediate,output,keep_running=keep_running)
+                export_many(intermediate,output,keep_running=keep_running,**({'montage':True,'max_inputs':4} if montage else {}))
                 published=True
         # The final encoder can return after its last periodic check. Do not
         # mark output ready if the disk or archive changed in that window.

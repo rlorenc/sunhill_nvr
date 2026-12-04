@@ -25,9 +25,34 @@ def initialize(db: sqlite3.Connection):
     db.executescript(SCHEMA)
     db.commit()
 
+def camera_ids(camera_id: int, request: dict) -> tuple[int, ...]:
+    # Zero is reserved for montage jobs: older releases cannot authorize them
+    # as a single-camera export, including after a downgrade.
+    if camera_id != 0:
+        if camera_id < 1 or 'montage' in request:raise ValueError('invalid camera')
+        return (camera_id,)
+    cuts=request.get('montage')
+    if not isinstance(cuts,list) or not 1<=len(cuts)<=100:raise ValueError('invalid montage')
+    ids=[]
+    for cut in cuts:
+        if not isinstance(cut,dict) or set(cut)!={'camera_id','start','end'}:raise ValueError('invalid cut')
+        cid=cut['camera_id']
+        if type(cid) is not int or not 1<=cid<=9999999999:raise ValueError('invalid camera')
+        ids.append(cid)
+    return tuple(dict.fromkeys(ids))
+
+
+def may_download(db, user, camera_id, request):
+    from . import security
+    try:ids=camera_ids(camera_id,request)
+    except (ValueError,TypeError,AttributeError):return False
+    return all(security.may_access(db,user,cid,download=True) for cid in ids)
+
+
 def enqueue(db: sqlite3.Connection, user_id: int, camera_id: int, request: dict, *, now: int | None = None) -> int:
-    if user_id <= 0 or camera_id <= 0 or not isinstance(request, dict):
+    if user_id <= 0 or camera_id < 0 or not isinstance(request, dict):
         raise ValueError('invalid job')
+    camera_ids(camera_id,request)
     encoded = json.dumps(request, allow_nan=False, ensure_ascii=False, separators=(',', ':'))
     if len(encoded.encode('utf-8')) > 16000:
         raise ValueError('request too large')
@@ -95,12 +120,19 @@ def complete(db: sqlite3.Connection, job: Job, result_name: str, *, now: int | N
         access=""" AND EXISTS (SELECT 1 FROM users u JOIN cameras c ON c.id=export_jobs.camera_id
             WHERE u.id=export_jobs.user_id AND u.enabled=1 AND (u.role='admin' OR EXISTS
             (SELECT 1 FROM camera_permissions p WHERE p.user_id=u.id AND p.camera_id=c.id AND p.may_download=1)))""" if require_access else ''
+        if require_access and job.camera_id==0:
+            # Check every source atomically with publication, not just the first.
+            ids=camera_ids(job.camera_id,job.request)
+            access=''.join(''' AND EXISTS (SELECT 1 FROM users u JOIN cameras c ON c.id=%d
+              WHERE u.id=export_jobs.user_id AND u.enabled=1 AND (u.role='admin' OR EXISTS
+              (SELECT 1 FROM camera_permissions p WHERE p.user_id=u.id AND p.camera_id=c.id AND p.may_download=1)))''' % cid for cid in ids)
         reserved=' AND result_name=?' if require_reserved else ''
         parameters=(result_name,now,job.id,job.lease_token,now)+((result_name,) if require_reserved else ())
         c=db.execute("UPDATE export_jobs SET status='done',progress=1,result_name=?,worker=NULL,lease_until=NULL,updated=? WHERE id=? AND status='running' AND worker=? AND lease_until>? AND NOT EXISTS (SELECT 1 FROM export_cancel_requests c WHERE c.job_id=export_jobs.id)"+access+reserved,parameters)
         return c.rowcount == 1
 
 FAILURE_MESSAGES={
+    'montage_gap':'Brak ciągłości nagrań w montażu',
     'generic':'Nie udało się przygotować pliku',
     'permission':'Użytkownik nie ma już uprawnienia do pobierania z tej kamery',
     'disk_space':'Za mało wolnego miejsca na przygotowanie eksportu',

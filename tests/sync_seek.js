@@ -16,7 +16,7 @@ class Video extends EventTarget{
   metadata(){this.readyState=1;this.dispatchEvent(new Event('loadedmetadata'));}
   settle(){this.readyState=4;this.seeking=false;this.dispatchEvent(new Event('seeked'));}
 }
-const ctx=vm.createContext({$,document:{querySelectorAll:()=>[]},performance:{now:()=>now},me:{timezone:'UTC'},cameraDay:ms=>new Date(ms).toISOString().slice(0,10),setInterval:()=>1,clearInterval:()=>{},detectionBoxesVisible:false,notify:()=>{}});
+const ctx=vm.createContext({mobileArchive:()=>false,$,document:{querySelectorAll:()=>[]},performance:{now:()=>now},me:{timezone:'UTC'},cameraDay:ms=>new Date(ms).toISOString().slice(0,10),setInterval:()=>1,clearInterval:()=>{},detectionBoxesVisible:false,notify:()=>{}});
 vm.runInContext(js.slice(js.indexOf('function containsInstant('),js.indexOf("for(const button of document.querySelectorAll('[data-recent]'))")),ctx);
 vm.runInContext(js.slice(js.indexOf('let syncItems=[]'),js.indexOf("$('sync-pause').addEventListener('click',pauseSync);"))+"$('sync-pause').addEventListener('click',pauseSync);",ctx);
 const run=code=>vm.runInContext(code,ctx);

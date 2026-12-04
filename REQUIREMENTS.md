@@ -1,5 +1,7 @@
 # Wymagania Sunhill NVR
 
+Decyzja użytkownika (1.4.8, poz. 48, 52–55, 57): montaż wielokamerowy tylko w desktopowym archiwum wielu kamer, z ciągłą osią czasu i jednym eksportem MP4. Mobile pozostaje ograniczone do szybkiego przeglądania kamer i archiwum.
+
 Decyzja użytkownika (1.3.0): cztery wydania zgodnie z [roadmapą 1.3](docs/roadmap-1.3.md). Rozszerzyć ochronę nagrań i diagnostykę strumieni; wykonać wszystkie prace jakościowe wskazane w kolejce. Pozostałe propozycje funkcjonalne poza zakresem. Zasada RTSP-only i camera-native pozostaje.
 
 Decyzja użytkownika (27.11.2026, 1.1.9, poz. 18/19/48): automatyczny start podglądu po wejściu i odświeżeniu, płynność niskiej jakości, krótki status REC oraz wspólne skoki -60/-10/+10/+60 s w archiwum wielu kamer.

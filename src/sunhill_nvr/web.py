@@ -789,17 +789,37 @@ class Application:
             except export_service.AmbiguousRecordingError:raise APIError('400 Bad Request','Nagranie ma niejednoznaczny czas po zmianie czasu i nie można wybrać go bezpiecznie')
             except export_service.NoRecordingsError:raise APIError('400 Bad Request','Brak nagrań w wybranym zakresie')
             except (ValueError,OSError,export_service.ExportError,MountBoundary,MountUnavailable):raise APIError('400 Bad Request','Nieprawidłowy zakres lub niedostępne nagranie')
+        if url in ('/api/montage/preview','/api/montage/jobs') and method=='POST':
+            data=self.json_body(environ)
+            try:
+                if set(data)!={'montage'}:raise ValueError('invalid montage')
+                ranges=export_service.montage_ranges(data)
+                for cid in jobs.camera_ids(0,data):self.require_download(db,user,cid)
+                planned,_=export_service.montage_plan(db,data)
+                duration=(ranges[-1][2]-ranges[0][1]).total_seconds()
+                missing=sum((gap.end-gap.start).total_seconds() for gap in planned.gaps)
+                if url.endswith('/preview'):
+                    return '200 OK',{'segments':len(planned.segments),'output_seconds':duration,
+                        'missing_seconds':missing,'gaps':[{'start':g.start.isoformat(),'end':g.end.isoformat()} for g in planned.gaps]},[]
+                if planned.gaps or not planned.segments:raise APIError('400 Bad Request','Brak ciągłości nagrań w montażu')
+                with db:
+                    db.execute('BEGIN IMMEDIATE');user=self.current_user(db,token)
+                    for cid in jobs.camera_ids(0,data):self.require_download(db,user,cid)
+                    jid=jobs.enqueue(db,user[0],0,data)
+                return '201 Created',{'id':jid},[]
+            except (ValueError,TypeError,OverflowError,export_service.ExportError):raise APIError('400 Bad Request','Nieprawidłowy montaż lub niejednoznaczny czas nagrań')
         if url=='/api/export-jobs' and method=='GET':
             # A user can remove their own exports even after access is revoked.
             rows=db.execute('''SELECT export_jobs.id,export_jobs.camera_id,cameras.name,export_jobs.status,
                                export_jobs.progress,export_jobs.created,export_jobs.error,export_jobs.result_name,
                                EXISTS(SELECT 1 FROM export_cancel_requests cr WHERE cr.job_id=export_jobs.id)
+                                ,export_jobs.request_json
                                FROM export_jobs LEFT JOIN cameras ON cameras.id=export_jobs.camera_id
                                WHERE export_jobs.user_id=? ORDER BY export_jobs.id DESC LIMIT 100''',(user[0],)).fetchall()
-            return '200 OK',{'jobs':[{'id':r[0],'camera_id':r[1],'camera':r[2] if security.may_access(db,user,r[1],download=True) else 'Kamera niedostępna','status':r[3],
+            return '200 OK',{'jobs':[{'id':r[0],'camera_id':r[1],'camera':('Montaż wielokamerowy' if r[1]==0 else r[2]) if jobs.may_download(db,user,r[1],json.loads(r[9])) else 'Kamera niedostępna','status':r[3],
                     'progress':r[4],'created':r[5],'error':r[6],'cancel_requested':bool(r[8] and r[3]=='running'),
                     'cancelled':bool(r[3]=='failed' and r[6]==jobs.FAILURE_MESSAGES['cancelled']),
-                    'download_ready':bool(r[3]=='done' and r[7] and security.may_access(db,user,r[1],download=True))}
+                    'download_ready':bool(r[3]=='done' and r[7] and jobs.may_download(db,user,r[1],json.loads(r[9])))}
                     for r in rows]},[]
         cancel=re.fullmatch(r'/api/export-jobs/([1-9][0-9]{0,12})/cancel',url)
         if cancel and method=='POST':
@@ -832,10 +852,11 @@ class Application:
             jid=int(match.group(1))
             row=db.execute('''SELECT user_id,camera_id,status,progress,result_name,error,
                 EXISTS(SELECT 1 FROM export_cancel_requests cr WHERE cr.job_id=export_jobs.id)
-                FROM export_jobs WHERE id=?''',(jid,)).fetchone()
+                 ,request_json FROM export_jobs WHERE id=?''',(jid,)).fetchone()
             if not row:raise APIError('404 Not Found','Nie znaleziono zadania')
             if row[0]!=user[0] and user[2]!='admin':raise APIError('403 Forbidden','Odmowa dostępu')
-            self.require_download(db,user,row[1])
+            request=json.loads(row[7])
+            if not jobs.may_download(db,user,row[1],request):raise APIError('403 Forbidden','Brak uprawnień do pobierania nagrań')
             if not match.group(2):
                 if method=='HEAD':raise APIError('405 Method Not Allowed','Metoda niedozwolona')
                 return '200 OK',{'id':jid,'status':row[2],'progress':row[3],'error':row[5],
@@ -851,7 +872,7 @@ class Application:
             status='206 Partial Content' if environ.get('HTTP_RANGE') else '200 OK'
             headers=[('Content-Type','video/mp4'),('Content-Length',str(part.length)),('Accept-Ranges','bytes'),('Content-Disposition',f'attachment; filename="sunhill-{jid}.mp4"')]
             if status.startswith('206'):headers.append(('Content-Range',f'bytes {part.start}-{part.end}/{part.total}'))
-            return status,FileBody(fd,part,authorize=self.stream_authorizer(token,row[1],download=True,owner_id=row[0]),head=method=='HEAD'),headers
+            return status,FileBody(fd,part,authorize=self.stream_authorizer(token,row[1],download=True,owner_id=row[0],camera_ids=jobs.camera_ids(row[1],request)),head=method=='HEAD'),headers
         match=re.fullmatch(r'/api/cameras/([1-9][0-9]{0,9})/onvif-capabilities',url)
         if match and method=='GET':
             self.admin(user);cid=int(match.group(1))
@@ -1128,6 +1149,39 @@ class Application:
                             day+=timedelta(days=1)
                 except (ValueError,TypeError,OverflowError):continue
             return '200 OK',{'days':sorted(days)},[]
+        # Read-only automation manifest. Reuse the export planner and the existing
+        # permission-checked original-file endpoint, never expose filesystem paths.
+        match=re.fullmatch(r'/api/cameras/([1-9][0-9]{0,9})/recordings-range',url)
+        if match and method=='GET':
+            from datetime import timedelta
+            cid=int(match.group(1));self.require_download(db,user,cid)
+            params=parse_qs(environ.get('QUERY_STRING',''),keep_blank_values=True)
+            try:
+                if set(params)!={'start','end'} or any(len(v)!=1 for v in params.values()):raise ValueError()
+                start=export_service.parse_instant(params['start'][0]);end=export_service.parse_instant(params['end'][0])
+                if not 1970<=start.year<=2099 or not 1970<=end.year<=2099 or not timedelta(0)<end-start<=timedelta(days=1):raise ValueError()
+            except (ValueError,TypeError,OverflowError):raise APIError('400 Bad Request','Wymagany przedział czasu ze strefą, maksymalnie 24 h')
+            try:
+                # A consistent read snapshot, not an archive-wide lock. Each
+                # subsequent file GET rechecks ACL and file identity and locks it.
+                db.execute('BEGIN')
+                self.require_download(db,security.get_user(db,token),cid)
+                try:planned,metadata=export_service.plan(db,cid,start,end)
+                except export_service.NoRecordingsError:
+                    return '200 OK',{'camera_id':cid,'start':start.isoformat(),'end':end.isoformat(),'segments':[],
+                        'gaps':[{'start':start.isoformat(),'end':end.isoformat()}]},[]
+                segments=[]
+                for segment in planned.segments:
+                    row=db.execute('SELECT r.id,r.utc_first FROM recordings r JOIN cameras c ON r.camera=c.slug WHERE c.id=? AND r.relative_path=?',(cid,str(segment.path))).fetchone()
+                    if not row:raise export_service.ExportError('recording disappeared')
+                    rid,original_start=row
+                    segments.append({'id':rid,'start':segment.start.isoformat(),'duration':segment.duration,
+                        'offset':segment.offset,'file_start':original_start,'bytes':metadata[segment.path][0],
+                        'url':f'/api/recordings/{rid}/file?download=1'})
+                return '200 OK',{'camera_id':cid,'start':start.isoformat(),'end':end.isoformat(),'segments':segments,
+                    'gaps':[{'start':g.start.isoformat(),'end':g.end.isoformat()} for g in planned.gaps]},[]
+            except export_service.AmbiguousRecordingError:raise APIError('409 Conflict','Niejednoznaczny czas nagrania')
+            except (ValueError,OverflowError,export_service.ExportError):raise APIError('409 Conflict','Nie można bezpiecznie przygotować listy nagrań')
         match=re.fullmatch(r'/api/cameras/([1-9][0-9]{0,9})/recordings',url)
         if match and method=='GET':
             from datetime import date
@@ -1494,7 +1548,7 @@ class Application:
             except (ValueError,TypeError):pass
         return client
 
-    def stream_authorizer(self,token: str,camera_id: int, *, download: bool, owner_id: int | None=None):
+    def stream_authorizer(self,token: str,camera_id: int, *, download: bool, owner_id: int | None=None, camera_ids=None):
         """Recheck the session and permissions while a long response is sent."""
         def authorized():
             if not workers.writes_permitted():return False
@@ -1502,7 +1556,7 @@ class Application:
                 connection.execute('BEGIN')
                 user=security.get_user(connection,token)
                 if not user or (owner_id is not None and user[0]!=owner_id and user[2]!='admin'):return False
-                return security.may_access(connection,user,camera_id,download=download)
+                return all(security.may_access(connection,user,cid,download=download) for cid in (camera_ids if camera_ids is not None else (camera_id,)))
         return authorized
 
     @contextlib.contextmanager
