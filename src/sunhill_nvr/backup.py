@@ -36,6 +36,7 @@ TOKEN_KEY='backup_token_hash'
 class Conflict(ValueError):pass
 class Interrupted(RuntimeError):pass
 class StoragePressure(RuntimeError):pass
+class SegmentBusy(RuntimeError):pass
 
 
 def dumps(data):return json.dumps(data,sort_keys=True,separators=(',',':'),ensure_ascii=False)
@@ -97,14 +98,17 @@ def destination(value):
 
 
 def validate(data,now):
-    if not isinstance(data,dict) or set(data)!={'event_id','cameras','start','end','destination'}:raise ValueError('invalid request')
+    required={'event_id','cameras','start','end','destination'}
+    if not isinstance(data,dict) or not required<=set(data) or set(data)-required-{'incident_id'}:raise ValueError('invalid request')
     eid=data['event_id']
     if not isinstance(eid,str) or not EVENT.fullmatch(eid):raise ValueError('invalid event id')
+    incident=data.get('incident_id',eid)
+    if not isinstance(incident,str) or not EVENT.fullmatch(incident):raise ValueError('invalid incident id')
     start,end=map(export_service.parse_instant,(data['start'],data['end']))
     if not 1970<=start.year<=2099 or not 1970<=end.year<=2099 or not timedelta(0)<end-start<=timedelta(days=1) or end.timestamp()>now+86400:raise ValueError('invalid range')
     cameras=data['cameras']
     if cameras!='all' and (not isinstance(cameras,list) or not 1<=len(cameras)<=256 or any(type(c) is not int or not 1<=c<=2147483647 for c in cameras) or len(set(cameras))!=len(cameras)):raise ValueError('invalid cameras')
-    return eid,start.isoformat(),end.isoformat(),sorted(cameras) if cameras!='all' else 'all',destination(data['destination'])
+    return eid,incident,start.isoformat(),end.isoformat(),sorted(cameras) if cameras!='all' else 'all',destination(data['destination'])
 
 
 def notification(db,jid,state,now):
@@ -114,13 +118,14 @@ def notification(db,jid,state,now):
 
 
 def status(db,jid, *, include_manifest=True):
-    row=db.execute('SELECT id,event_id,start,end,created,updated,status,protocol,attempts,error,manifest_json FROM backup_jobs WHERE id=?',(jid,)).fetchone()
+    row=db.execute('SELECT id,event_id,start,end,created,updated,status,protocol,attempts,error,manifest_json,incident_id FROM backup_jobs WHERE id=?',(jid,)).fetchone()
     if not row:return None
-    keys=('job_id','event_id','start','end','created','updated','status','protocol','attempts','error','manifest_json')
+    keys=('job_id','event_id','start','end','created','updated','status','protocol','attempts','error','manifest_json','incident_id')
     result=dict(zip(keys,row));raw=result.pop('manifest_json')
     if include_manifest:result['manifest']=json.loads(raw or 'null')
     result['cameras']=[r[0] for r in db.execute('SELECT camera_id FROM backup_cameras WHERE job_id=? ORDER BY camera_id',(jid,))]
     result['files'],result['bytes']=db.execute('SELECT count(*),coalesce(sum(size),0) FROM backup_files WHERE job_id=?',(jid,)).fetchone()
+    result['reused_files'],result['reused_bytes']=db.execute('SELECT count(*),coalesce(sum(size),0) FROM backup_files WHERE job_id=? AND reused=1',(jid,)).fetchone()
     result['in_flight_bytes'],result['read_bps'],result['active_transfers']=db.execute('SELECT coalesce(sum(bytes_read),0),coalesce(sum(read_bps),0),count(*) FROM backup_progress WHERE job_id=? AND updated>=?',(jid,int(time.time())-10)).fetchone() if result['status'] in ACTIVE else (0,0,0)
     return result
 
@@ -130,12 +135,15 @@ def listing(db):return [status(db,jid,include_manifest=False) for jid, in db.exe
 
 def enqueue(db,db_path,authorization,data, *, now=None):
     now=int(time.time()) if now is None else int(now)
-    eid,start,end,cameras,d=validate(data,now)
+    eid,incident,start,end,cameras,d=validate(data,now)
     with db:
         db.execute('BEGIN IMMEDIATE')
         if not token_valid(db,authorization):raise PermissionError('revoked token')
         cipher,key=key_file(db_path,create=not db.execute('SELECT 1 FROM backup_jobs LIMIT 1').fetchone())
-        digest=hmac.new(key,dumps([eid,start,end,cameras,d]).encode(),hashlib.sha256).hexdigest()
+        # Preserve the old request hash for omitted/default incident IDs.
+        fields=[eid,start,end,cameras,d] if incident==eid else [eid,incident,start,end,cameras,d]
+        digest=hmac.new(key,dumps(fields).encode(),hashlib.sha256).hexdigest()
+        scope=destination_key(d)
         old=db.execute('SELECT id,request_hash FROM backup_jobs WHERE event_id=?',(eid,)).fetchone()
         if old:
             if not hmac.compare_digest(old[1],digest):raise Conflict('event id already used')
@@ -148,8 +156,8 @@ def enqueue(db,db_path,authorization,data, *, now=None):
             if len(selected)!=len(cameras):raise ValueError('unknown cameras')
         if not selected or len(selected)>256:raise ValueError('no cameras')
         jid=secrets.token_hex(16);expires=int(max(now,export_service.parse_instant(end).timestamp())+RETRY_SECONDS)
-        db.execute('INSERT INTO backup_jobs(id,event_id,request_hash,start,end,created,updated,expires,next_attempt,status,credentials,protocol) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
-                   (jid,eid,digest,start,end,now,now,expires,now,'queued',cipher.encrypt(dumps(d).encode()),d['protocol']))
+        db.execute('INSERT INTO backup_jobs(id,event_id,request_hash,start,end,created,updated,expires,next_attempt,status,credentials,protocol,incident_id,destination_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                   (jid,eid,digest,start,end,now,now,expires,now,'queued',cipher.encrypt(dumps(d).encode()),d['protocol'],incident,scope))
         db.executemany('INSERT INTO backup_cameras VALUES(?,?,?)',[(jid,cid,slug) for cid,slug in selected])
         return status(db,jid)
 
@@ -195,10 +203,10 @@ def discover(db,jid,start,end):
     lower=(start-timedelta(days=1,seconds=1)).isoformat();upper=(end+timedelta(seconds=1)).isoformat();as_of=archive_time.now()
     for cid,slug in db.execute('SELECT camera_id,slug FROM backup_cameras WHERE job_id=? ORDER BY camera_id',(jid,)):
         if db.execute('SELECT slug FROM cameras WHERE id=?',(cid,)).fetchone()!=(slug,):continue
-        rows=db.execute('''SELECT r.relative_path,r.utc_first,r.utc_second,r.duration,r.file_size,r.mtime_ns,i.device,i.inode,i.ctime_ns
+        rows=db.execute('''SELECT r.relative_path,r.utc_first,r.utc_second,r.duration,r.file_size,r.mtime_ns,i.device,i.inode,i.ctime_ns,r.id
             FROM recordings r LEFT JOIN recording_identity i ON i.relative_path=r.relative_path
             WHERE r.camera=? AND r.utc_first>=? AND r.utc_first<=? AND r.utc_second IS NULL''',(slug,lower,upper))
-        for path,first,second,duration,size,mtime,device,inode,ctime_ns in rows:
+        for path,first,second,duration,size,mtime,device,inode,ctime_ns,rid in rows:
             if path in seen:continue
             try:
                 instant=export_service.parse_instant(first)
@@ -209,7 +217,7 @@ def discover(db,jid,start,end):
                 identity=recorded_identity(device,inode,ctime_ns)
                 # Validate the remote path before creating a transfer.
                 backup_transport.components(path)
-                files.append((cid,path,a.isoformat(),b.isoformat(),size,mtime,identity));seen.add(path)
+                files.append((cid,path,a.isoformat(),b.isoformat(),size,mtime,identity,rid,slug,instant.isoformat(),(instant+timedelta(seconds=seconds)).isoformat()));seen.add(path)
             except (TypeError,ValueError,OverflowError):continue
     # Most recent footage first, increasing chances of saving the incident itself.
     return sorted(files,key=lambda r:(r[2],r[0]),reverse=True)
@@ -227,51 +235,167 @@ def remote_path(d,jid,eid,relative):
     return d['directory'].rstrip('/')+'/'+eid+'-'+jid+'/'+relative
 
 
+def destination_key(d):
+    # Account/root and verified endpoint identify the namespace, not a password.
+    fields={k:v for k,v in d.items() if k!='password'}
+    fields['host']=fields['host'].lower()
+    return hashlib.sha256(dumps(fields).encode()).hexdigest()
+
+
+def segment_key(item):
+    cid,path,_,_,size,mtime,identity,rid,slug,_,_=item
+    # Recording IDs are never reassigned by the production index. Include
+    # path/version so a replacement at the same path is not a cache hit.
+    return hashlib.sha256(dumps([cid,slug,rid,path,size,mtime,identity]).encode()).hexdigest()
+
+
+def job_scope(db,jid):
+    return db.execute('SELECT incident_id,destination_key FROM backup_jobs WHERE id=?',(jid,)).fetchone()
+
+
+def shared_path(d,incident,scope,sid,path):
+    return d['directory'].rstrip('/')+'/'+incident+'/segments/'+scope+'/'+sid+'/'+path
+
+
+def manifest_path(d,jid,eid,incident,scope):
+    if scope is None:return remote_path(d,jid,eid,'manifest.json')
+    return d['directory'].rstrip('/')+'/'+incident+'/events/'+eid+'-'+jid+'/manifest.json'
+
+
+def link_segment(db,jid,segment,reused):
+    # Called inside a write transaction. Store the *event's* clipped coverage,
+    # not another event's range. The remote object remains the whole MP4.
+    sid,cid,slug,path,first,last,size,sha,remote=segment
+    row=db.execute("SELECT j.start,j.end FROM backup_jobs j JOIN backup_cameras c ON c.job_id=j.id WHERE j.id=? AND c.camera_id=? AND c.slug=? AND j.status IN ('queued','running','retrying','waiting')",(jid,cid,slug)).fetchone()
+    if not row:return
+    start,end=map(export_service.parse_instant,row)
+    a=max(start,export_service.parse_instant(first));b=min(end,export_service.parse_instant(last))
+    if b<=a:return
+    db.execute('INSERT OR IGNORE INTO backup_files(job_id,camera_id,relative_path,start,end,size,sha256,remote_path,segment_id,reused) VALUES(?,?,?,?,?,?,?,?,?,?)',(jid,cid,path,a.isoformat(),b.isoformat(),size,sha,remote,sid,int(reused)))
+
+
+def attach_completed(db,jid,start,end):
+    # Durable remote objects can satisfy later events even after local rotation.
+    incident,scope=job_scope(db,jid)
+    if scope is None:return
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        rows=db.execute("""SELECT s.segment_id,s.camera_id,s.slug,s.relative_path,s.start,s.end,s.size,s.sha256,s.remote_path
+          FROM backup_segments s JOIN backup_cameras c ON c.job_id=? AND c.camera_id=s.camera_id AND c.slug=s.slug
+          LEFT JOIN recordings r ON r.relative_path=s.relative_path
+          LEFT JOIN recording_identity i ON i.relative_path=r.relative_path
+          WHERE s.incident_id=? AND s.destination_key=? AND s.state='completed'
+          AND s.start<? AND s.end>?
+          AND NOT EXISTS(SELECT 1 FROM backup_files f WHERE f.job_id=c.job_id AND f.relative_path=s.relative_path)
+          AND (r.id IS NULL OR (r.id=s.recording_id AND r.camera=s.slug AND r.file_size=s.size AND r.mtime_ns=s.mtime_ns
+             AND (s.identity IS NULL OR (i.device=json_extract(s.identity,'$[0]') AND i.inode=json_extract(s.identity,'$[1]') AND i.ctime_ns=json_extract(s.identity,'$[2]')))))
+          ORDER BY s.start,s.segment_id""",(jid,incident,scope,end.isoformat(),start.isoformat())).fetchall()
+        for row in rows:link_segment(db,jid,row,True)
+
+
+def reserve(db,jid,d,item):
+    """One atomic claim across all jobs and worker threads. No lease stealing.
+
+    The singleton worker lock permits orphan recovery only after process exit.
+    """
+    incident,scope=job_scope(db,jid)
+    if scope is None:return None,None,False
+    cid,path,_,_,size,mtime,identity,rid,slug,first,last=item
+    sid=segment_key(item);remote=shared_path(d,incident,scope,sid,path);owner=secrets.token_hex(16)
+    key=(incident,scope,sid)
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        active=db.execute('SELECT status,expires FROM backup_jobs WHERE id=?',(jid,)).fetchone()
+        if not active or active[0] not in ACTIVE or active[1]<=time.time():raise Interrupted()
+        db.execute("""INSERT OR IGNORE INTO backup_segments(incident_id,destination_key,segment_id,camera_id,slug,recording_id,relative_path,start,end,size,mtime_ns,identity,remote_path,state)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')""",(*key,cid,slug,rid,path,first,last,size,mtime,dumps(identity) if identity else None,remote))
+        state,attempts,sha,remote,first,last=db.execute('SELECT state,attempts,sha256,remote_path,start,end FROM backup_segments WHERE incident_id=? AND destination_key=? AND segment_id=?',key).fetchone()
+        if state=='completed':
+            link_segment(db,jid,(sid,cid,slug,path,first,last,size,sha,remote),True)
+            return key,None,False
+        if state=='uploading':raise SegmentBusy()
+        db.execute("UPDATE backup_segments SET state='uploading',owner=?,attempts=attempts+1 WHERE incident_id=? AND destination_key=? AND segment_id=? AND state='pending'",(owner,*key))
+    return key,owner,bool(attempts)
+
+
+def interested(db,key,item):
+    cid,path,_,_,_,_,_,_,slug,first,last=item
+    return db.execute("""SELECT 1 FROM backup_jobs j JOIN backup_cameras c ON c.job_id=j.id
+      WHERE j.incident_id=? AND j.destination_key=? AND j.status IN ('queued','running','retrying','waiting')
+      AND j.expires>? AND c.camera_id=? AND c.slug=? AND j.start<? AND j.end>?
+      AND NOT EXISTS(SELECT 1 FROM backup_files f WHERE f.job_id=j.id AND f.relative_path=?) LIMIT 1""",
+      (key[0],key[1],int(time.time()),cid,slug,last,first,path)).fetchone() is not None
+
+
+def release_claim(db,key,owner):
+    if key is not None and owner is not None:
+        with db:db.execute("UPDATE backup_segments SET state='pending',owner=NULL WHERE incident_id=? AND destination_key=? AND segment_id=? AND owner=? AND state='uploading'",(*key,owner))
+
+
+def recover_claims(db):
+    # Only call while holding the exclusive backup-worker process lock.
+    with db:
+        db.execute('DELETE FROM backup_progress')
+        db.execute("UPDATE backup_segments SET state='pending',owner=NULL WHERE state='uploading'")
+
+
 def upload_file(config,jid,eid,d,item, *, connect=backup_transport.connect,guard_factory=workers.storage_guard):
-    cid,path,start,end,size,mtime,identity=item
+    cid,path,start,end,size,mtime,identity,rid,slug,first,last=item
     with contextlib.closing(database.open_db(config.database)) as db:
-        guard=guard_factory(db,config.archive);last=[0.0]
-        def check(force=False):
-            if not force and time.monotonic()-last[0]<0.5:return
-            last[0]=time.monotonic()
-            row=db.execute('SELECT status,expires FROM backup_jobs WHERE id=?',(jid,)).fetchone()
-            if _STOP.is_set() or not workers.writes_permitted() or not row or row[0] not in ACTIVE or row[1]<=time.time():raise Interrupted()
-            if not guard():raise StoragePressure()
-            # Release active file locks promptly at the emergency recording threshold.
-            if space_for(config.archive).free_for_service<=workers.recording_minimum_free(db,config)+1_000_000_000:raise StoragePressure()
-        check(True)
-        with shared_archive_lock(config.archive_lock):
-            fd,info=open_confined(config.archive,path,expected_size=size,expected_mtime_ns=mtime,expected_identity=identity)
-            try:acquire_shared(fd)
-            except BaseException:os.close(fd);raise
-        with os.fdopen(fd,'rb') as stream:
-            rate=[time.monotonic(),0]
-            def progress(count,force=False):
-                now=time.monotonic();elapsed=now-rate[0]
-                if not force and elapsed<1:return
-                with db:db.execute('INSERT INTO backup_progress VALUES(?,?,?,?,?,?) ON CONFLICT(job_id,relative_path) DO UPDATE SET bytes_read=excluded.bytes_read,read_bps=excluded.read_bps,updated=excluded.updated',(jid,path,count,size,int((count-rate[1])/max(.001,elapsed)),int(time.time())))
-                rate[:]=[now,count]
-            try:
-                progress(0,True);reader=Reader(stream,check,progress);remote=remote_path(d,jid,eid,path)
-                with connect(d) as client:client.upload(remote,reader,size,lambda:check(True))
-                check(True)
-                if reader.size!=size or os.fstat(stream.fileno()).st_mtime_ns!=info.st_mtime_ns or os.fstat(stream.fileno()).st_ctime_ns!=info.st_ctime_ns:raise backup_transport.TransferError('source changed')
-                with db:
-                    db.execute('BEGIN IMMEDIATE')
-                    if db.execute('SELECT status FROM backup_jobs WHERE id=?',(jid,)).fetchone()[0] not in ACTIVE:raise Interrupted()
-                    db.execute('INSERT OR IGNORE INTO backup_files VALUES(?,?,?,?,?,?,?,?)',(jid,cid,path,start,end,size,reader.digest.hexdigest(),remote))
-            finally:
-                with db:db.execute('DELETE FROM backup_progress WHERE job_id=? AND relative_path=?',(jid,path))
+        key,owner,recovery=reserve(db,jid,d,item)
+        if key is not None and owner is None:return
+        try:
+            guard=guard_factory(db,config.archive);last_check=[0.0]
+            def check(force=False):
+                if not force and time.monotonic()-last_check[0]<0.5:return
+                last_check[0]=time.monotonic()
+                row=db.execute('SELECT status,expires FROM backup_jobs WHERE id=?',(jid,)).fetchone()
+                active=interested(db,key,item) if key is not None else bool(row and row[0] in ACTIVE and row[1]>time.time())
+                if _STOP.is_set() or not workers.writes_permitted() or not active:raise Interrupted()
+                if not guard():raise StoragePressure()
+                if space_for(config.archive).free_for_service<=workers.recording_minimum_free(db,config)+1_000_000_000:raise StoragePressure()
+            check(True)
+            with shared_archive_lock(config.archive_lock):
+                fd,info=open_confined(config.archive,path,expected_size=size,expected_mtime_ns=mtime,expected_identity=identity)
+                try:acquire_shared(fd)
+                except BaseException:os.close(fd);raise
+            with os.fdopen(fd,'rb') as stream:
+                rate=[time.monotonic(),0]
+                def progress(count,force=False):
+                    now=time.monotonic();elapsed=now-rate[0]
+                    if not force and elapsed<1:return
+                    with db:db.execute('INSERT INTO backup_progress VALUES(?,?,?,?,?,?) ON CONFLICT(job_id,relative_path) DO UPDATE SET bytes_read=excluded.bytes_read,read_bps=excluded.read_bps,updated=excluded.updated',(jid,path,count,size,int((count-rate[1])/max(.001,elapsed)),int(time.time())))
+                    rate[:]=[now,count]
+                try:
+                    progress(0,True);reader=Reader(stream,check,progress)
+                    reader.recover_existing=recovery
+                    remote=shared_path(d,*key,path) if key is not None else remote_path(d,jid,eid,path)
+                    with connect(d) as client:client.upload(remote,reader,size,lambda:check(True))
+                    if reader.size!=size or os.fstat(stream.fileno()).st_mtime_ns!=info.st_mtime_ns or os.fstat(stream.fileno()).st_ctime_ns!=info.st_ctime_ns:raise backup_transport.TransferError('source changed')
+                    sha=reader.digest.hexdigest()
+                    with db:
+                        db.execute('BEGIN IMMEDIATE')
+                        if key is not None:
+                            changed=db.execute("UPDATE backup_segments SET state='completed',owner=NULL,sha256=? WHERE incident_id=? AND destination_key=? AND segment_id=? AND state='uploading' AND owner=?",(sha,*key,owner)).rowcount
+                            if changed!=1:raise Interrupted()
+                            link_segment(db,jid,(key[2],cid,slug,path,first,last,size,sha,remote),False)
+                        else:
+                            if db.execute('SELECT status FROM backup_jobs WHERE id=?',(jid,)).fetchone()[0] not in ACTIVE:raise Interrupted()
+                            db.execute('INSERT OR IGNORE INTO backup_files(job_id,camera_id,relative_path,start,end,size,sha256,remote_path) VALUES(?,?,?,?,?,?,?,?)',(jid,cid,path,start,end,size,sha,remote))
+                finally:
+                    with db:db.execute('DELETE FROM backup_progress WHERE job_id=? AND relative_path=?',(jid,path))
+        finally:release_claim(db,key,owner)
 
 
 def manifest(db,jid):
     job=status(db,jid);start,end=map(export_service.parse_instant,(job['start'],job['end']))
-    files=[dict(zip(('camera_id','path','start','end','bytes','sha256','remote_path'),row)) for row in db.execute('SELECT camera_id,relative_path,start,end,size,sha256,remote_path FROM backup_files WHERE job_id=? ORDER BY start,camera_id',(jid,))]
+    files=[dict(zip(('camera_id','path','start','end','bytes','sha256','remote_path','segment_id','reused'),row)) for row in db.execute('SELECT camera_id,relative_path,start,end,size,sha256,remote_path,segment_id,reused FROM backup_files WHERE job_id=? ORDER BY start,camera_id',(jid,))]
+    for f in files:f['reused']=bool(f['reused'])
     gaps=[]
     for cid in job['cameras']:
         intervals=[(export_service.parse_instant(f['start']),export_service.parse_instant(f['end'])) for f in files if f['camera_id']==cid]
         gaps.extend({'camera_id':cid,**g} for g in gaps_for(start,end,intervals))
-    return {'job_id':jid,'event_id':job['event_id'],'start':job['start'],'end':job['end'],'cameras':job['cameras'],'files':files,'gaps':gaps,'integrity':'local_sha256_and_remote_size'}
+    return {'job_id':jid,'event_id':job['event_id'],'incident_id':job['incident_id'],'start':job['start'],'end':job['end'],'cameras':job['cameras'],'files':files,'gaps':gaps,'integrity':'local_sha256_and_remote_size'}
 
 
 def set_state(db,jid,state, *, error=None,next_attempt=None,report=None,now=None):
@@ -305,8 +429,10 @@ def process(config,db,jid, *, connect=backup_transport.connect,send_file=upload_
         set_state(db,jid,'failed',error='credentials unavailable',now=now);return
     if row[6]=='queued':set_state(db,jid,'running',now=now)
     try:
+        attach_completed(db,jid,start,end)
         candidates=discover(db,jid,start,end)
-        delayed=dict(db.execute('SELECT relative_path,next_attempt FROM backup_attempts WHERE job_id=?',(jid,)))
+        retry_rows={p:(t,n) for p,t,n in db.execute('SELECT relative_path,next_attempt,attempts FROM backup_attempts WHERE job_id=?',(jid,))}
+        delayed={p:t for p,(t,_) in retry_rows.items()}
         ready=[item for item in candidates if delayed.get(item[1],0)<=now]
         errors=[]
         if ready:
@@ -316,6 +442,9 @@ def process(config,db,jid, *, connect=backup_transport.connect,send_file=upload_
                     try:
                         task.result()
                         with db:db.execute('DELETE FROM backup_attempts WHERE job_id=? AND relative_path=?',(jid,item[1]))
+                    except SegmentBusy:
+                        # Another job owns the transfer; do not treat it as a failure.
+                        with db:db.execute('INSERT INTO backup_attempts VALUES(?,?,?,0) ON CONFLICT(job_id,relative_path) DO UPDATE SET next_attempt=excluded.next_attempt,attempts=0',(jid,item[1],int(time.time())+2))
                     except Exception as exc:
                         errors.append(type(exc).__name__)
                         with db:
@@ -329,7 +458,8 @@ def process(config,db,jid, *, connect=backup_transport.connect,send_file=upload_
                 set_state(db,jid,'retrying',error='one or more source files unavailable',next_attempt=int(time.time()));return
             set_state(db,jid,'running',next_attempt=int(time.time()));return
         if candidates:
-            set_state(db,jid,'retrying',error='waiting for source retry',next_attempt=min(delayed[item[1]] for item in candidates));return
+            waiting_only=all(retry_rows[item[1]][1]==0 for item in candidates)
+            set_state(db,jid,'waiting' if waiting_only else 'retrying',error=None if waiting_only else 'waiting for source retry',next_attempt=min(delayed[item[1]] for item in candidates));return
         report=manifest(db,jid)
         if report['gaps'] and now<end.timestamp()+max(120,2*recording_settings.segment_seconds(db)+60):
             set_state(db,jid,'waiting',next_attempt=now+2);return
@@ -339,7 +469,8 @@ def process(config,db,jid, *, connect=backup_transport.connect,send_file=upload_
             current=db.execute('SELECT status,expires FROM backup_jobs WHERE id=?',(jid,)).fetchone()
             if _STOP.is_set() or not workers.writes_permitted() or not current or current[0] not in ACTIVE or current[1]<=time.time():raise Interrupted()
         check()
-        with connect(d) as client:client.upload(remote_path(d,jid,eid,'manifest.json'),Reader(io.BytesIO(raw),check),len(raw),check)
+        incident,scope=job_scope(db,jid)
+        with connect(d) as client:client.upload(manifest_path(d,jid,eid,incident,scope),Reader(io.BytesIO(raw),check),len(raw),check)
         check();set_state(db,jid,'incomplete' if report['gaps'] else 'completed',report=report)
     except Exception as exc:
         # Never log or return library exception strings, which may contain secrets.
@@ -355,7 +486,7 @@ def loop(config, *, once=False):
     # A singleton independent of the archive lock prevents duplicate workers.
     with exclusive_worker_lock(config.database.parent/'backup-worker.lock'):
         with contextlib.closing(database.open_db(config.database)) as db:
-            with db:db.execute('DELETE FROM backup_progress')
+            recover_claims(db)
         while not stop.is_set():
             try:
                 if workers.writes_permitted():

@@ -30,10 +30,12 @@
   </div>
   <details id="montage-panel" class="panel montage-panel" hidden>
     <summary>Montaż wielokamerowy</summary>
-    <p class="muted">Ustaw początek, przełączaj kamery podczas odtwarzania i ustaw koniec. Montaż zachowuje ciągły czas bez powtórzeń.</p>
-    <div class="timeline-actions"><label>Kamera początkowa<select id="montage-first-camera"></select></label><button id="montage-start" type="button">Ustaw początek</button><button id="montage-end" type="button" class="secondary">Ustaw koniec</button><button id="montage-reset" type="button" class="secondary">Wyczyść montaż</button></div>
-    <p id="montage-range" class="muted"></p><div id="montage-track" aria-label="Oś montażu"></div><div id="montage-cuts"></div>
-    <div class="timeline-actions"><button id="montage-preview" type="button" class="secondary" disabled>Podgląd montażu</button><button id="montage-preview-stop" type="button" class="secondary" hidden>Zakończ podgląd</button><button id="montage-export" type="button" disabled>Eksportuj MP4</button></div>
+    <div class="montage-workspace">
+      <div class="montage-top"><p id="montage-range" class="muted"></p><div class="montage-main-actions"><button id="montage-end" type="button" class="secondary">Ustaw koniec</button><button id="montage-preview" type="button" class="secondary" disabled>Podgląd</button><button id="montage-preview-stop" type="button" class="secondary" hidden>Zakończ podgląd</button><button id="montage-export" type="button" disabled>Eksportuj MP4</button></div></div>
+      <div class="montage-timeline"><div id="montage-track" aria-label="Oś montażu"></div><span id="montage-cursor" hidden></span></div>
+      <p class="montage-hint muted">Kliknij „Rozpocznij tutaj” lub „Przełącz tutaj” na kamerze. Możesz przewijać czas i wracać do dowolnej kamery.</p>
+      <details class="montage-edit"><summary>Edytuj cięcia</summary><div id="montage-cuts"></div><div class="montage-advanced"><label>Kamera początkowa<select id="montage-first-camera"></select></label><button id="montage-start" type="button" class="secondary">Ustaw początek</button><button id="montage-reset" type="button" class="secondary">Wyczyść montaż</button></div></details>
+    </div>
     <p id="montage-status" role="status" aria-live="polite"></p><div id="montage-result"></div>
   </details>
   <div id="sync-grid" class="grid"></div>

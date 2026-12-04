@@ -118,7 +118,24 @@ class FTP:
                 try:ftp.mkd(part)
                 except ftplib.error_perm:pass
                 ftp.cwd(part)
-        check();ftp.storbinary('STOR '+name+'.part',reader,blocksize=256*1024)
+        check()
+        if getattr(reader,'recover_existing',False):
+            # A prior attempt may have committed the final name just before
+            # losing its SQLite transaction. Verify it before another STOR.
+            ftp.voidcmd('TYPE I')
+            try:existing=ftp.size(name)
+            except ftplib.error_perm as exc:
+                if not str(exc).startswith('550'):raise
+                existing=None
+            if existing is not None:
+                if existing!=size:raise TransferError('existing remote file differs')
+                while reader.read(256*1024):pass
+                digest=hashlib.sha256()
+                def consume(chunk):check();digest.update(chunk)
+                ftp.retrbinary('RETR '+name,consume,blocksize=256*1024)
+                if reader.size!=size or not hmac.compare_digest(digest.digest(),reader.digest.digest()):raise TransferError('existing remote file differs')
+                check();return
+        ftp.storbinary('STOR '+name+'.part',reader,blocksize=256*1024)
         ftp.voidcmd('TYPE I')
         if ftp.size(name+'.part')!=size:raise TransferError('remote size mismatch')
         check()
@@ -147,7 +164,22 @@ class SFTP:
                 try:client.mkdir(root)
                 except OSError:client.stat(root)
         final=root.rstrip('/')+'/'+name;partial=final+'.part'
-        check();client.putfo(reader,partial,file_size=size,confirm=True)
+        check()
+        if getattr(reader,'recover_existing',False):
+            try:existing=client.stat(final).st_size
+            except FileNotFoundError:existing=None
+            if existing is not None:
+                if existing!=size:raise TransferError('existing remote file differs')
+                while reader.read(256*1024):pass
+                digest=hashlib.sha256()
+                with client.open(final,'rb') as previous:
+                    while True:
+                        check();chunk=previous.read(256*1024)
+                        if not chunk:break
+                        digest.update(chunk)
+                if reader.size!=size or not hmac.compare_digest(digest.digest(),reader.digest.digest()):raise TransferError('existing remote file differs')
+                check();return
+        client.putfo(reader,partial,file_size=size,confirm=True)
         if client.stat(partial).st_size!=size:raise TransferError('remote size mismatch')
         check()
         try:client.posix_rename(partial,final)

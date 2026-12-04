@@ -173,6 +173,26 @@ CREATE TABLE backup_attempts (job_id TEXT NOT NULL REFERENCES backup_jobs(id) ON
  relative_path TEXT NOT NULL, next_attempt INTEGER NOT NULL, attempts INTEGER NOT NULL,
  PRIMARY KEY(job_id,relative_path));
 ALTER TABLE pending_notifications ADD COLUMN details_json TEXT;
+''',
+18: '''
+ALTER TABLE backup_jobs ADD COLUMN incident_id TEXT;
+ALTER TABLE backup_jobs ADD COLUMN destination_key TEXT;
+UPDATE backup_jobs SET incident_id=event_id;
+CREATE INDEX idx_backup_incident ON backup_jobs(incident_id,destination_key,status);
+ALTER TABLE backup_files ADD COLUMN segment_id TEXT;
+ALTER TABLE backup_files ADD COLUMN reused INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE backup_segments (
+ incident_id TEXT NOT NULL, destination_key TEXT NOT NULL, segment_id TEXT NOT NULL,
+ camera_id INTEGER NOT NULL, slug TEXT NOT NULL, recording_id INTEGER NOT NULL,
+ relative_path TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL,
+ size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, identity TEXT,
+ remote_path TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','uploading','completed')),
+ owner TEXT, attempts INTEGER NOT NULL DEFAULT 0, sha256 TEXT,
+ PRIMARY KEY(incident_id,destination_key,segment_id),
+ CHECK((state='uploading')=(owner IS NOT NULL)),
+ CHECK((state='completed')=(sha256 IS NOT NULL))
+);
+CREATE INDEX idx_backup_segments_coverage ON backup_segments(incident_id,destination_key,state,camera_id,start);
 '''
 }
 

@@ -33,7 +33,7 @@ def build_request(base_url: str, token: str, *, camera_id: str, state: str, deta
     if details is not None:
         if not state.startswith('backup_') or not isinstance(details,dict):raise ValueError('invalid event details')
         # Only structured status fields, never request JSON or credentials.
-        payload.update({k:v for k,v in details.items() if k in ('job_id','event_id','start','end','status','protocol','attempts','error','cameras','files','bytes')})
+        payload.update({k:v for k,v in details.items() if k in ('job_id','event_id','incident_id','start','end','status','protocol','attempts','error','cameras','files','bytes','reused_files','reused_bytes')})
     data=json.dumps(payload,ensure_ascii=False).encode('utf-8')
     return urllib.request.Request(base_url.rstrip('/') + '/api/events/sunhill_nvr',
                                   data=data, method='POST',

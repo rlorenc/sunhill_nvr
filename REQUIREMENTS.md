@@ -1,5 +1,9 @@
 # Wymagania Sunhill NVR
 
+Decyzja użytkownika (2.0.2): wspólny `incident_id` dla wielu `event_id`, trwała deduplikacja fizycznych segmentów MP4 w obrębie tego samego incydentu i celu, z uwzględnieniem rezerwacji transferów w toku; osobny manifest każdego zlecenia. HA zarządza identyfikatorem incydentu.
+
+Decyzja użytkownika (2.0.1, poz. 19, 48, 52–55, 57): intuicyjny montaż desktop z powrotem do dowolnej kamery, automatyczny układ archiwum wielu kamer, doraźne powiększenie/zmniejszenie bez zapamiętywania rozmiarów. Mobile bez rozbudowy.
+
 ## 2.0.0 - kandydat instalacyjny (baza 1d8fd05)
 
 - Na decyzję użytkownika: HA definiuje kamery, bezwzględny przedział czasu i poświadczenia/cel FTP, FTPS lub SFTP per zadanie. NVR wysyła oryginalne opublikowane MP4, także przyszłe segmenty, przez niezależny worker z trwałą kolejką SQLite (migracja 17). Brak globalnego limitu Mb/s; do czterech równoległych transferów. Brak S3, transkodowania i lokalnych kopii MP4.

@@ -14,7 +14,7 @@ class MontageTests(unittest.TestCase):
         security.initialize(self.db);database.migrate(self.db);archive.initialize(self.db);jobs.initialize(self.db)
         self.uid=security.create_user(self.db,'viewer','viewer-password','viewer')
         with self.db:
-            for i in (1,2):
+            for i in (1,2,4):
                 self.db.execute('INSERT INTO cameras VALUES(?,?,?,1)',(i,f'cam{i}',f'Camera {i}'))
                 self.db.execute('INSERT INTO camera_permissions VALUES(?,?,1)',(self.uid,i))
         self.session=security.authenticate(self.db,'viewer','viewer-password','client')
@@ -28,7 +28,7 @@ class MontageTests(unittest.TestCase):
     def source(self,cid,*,real=False,duration=4):
         file=self.storage/f'cam{cid}/2026/11/21/190900.mp4';file.parent.mkdir(parents=True,exist_ok=True)
         if real:
-            color,dimensions,rate=('red','160x120','25') if cid==1 else ('blue','320x180','15')
+            color,dimensions,rate={1:('red','160x120','25'),2:('blue','320x180','15'),4:('lime','240x180','20')}[cid]
             args=['ffmpeg','-v','error','-f','lavfi','-i',f'color={color}:s={dimensions}:r={rate}:d={duration}']
             if cid==1:args+=['-f','lavfi','-i',f'sine=frequency=440:duration={duration}','-c:a','aac']
             args+=['-c:v','libx264','-threads','2','-pix_fmt','yuv420p','-t',str(duration),str(file)]
@@ -80,6 +80,19 @@ class MontageTests(unittest.TestCase):
         for i in range(6):
             rgb=subprocess.check_output(['ffmpeg','-v','error','-ss',str(i+.5),'-i',str(result),'-frames:v','1','-vf','crop=2:2:960:540,scale=1:1','-pix_fmt','rgb24','-f','rawvideo','-'])
             self.assertGreater(rgb[2*(i%2)],180);self.assertLess(rgb[2-2*(i%2)],60)
+    def test_switch_1_2_1_4(self):
+        files=[self.source(i,real=True,duration=4) for i in (1,2,4)]
+        before=[f.read_bytes() for f in files]
+        sequence=[1,2,1,4]
+        payload={'montage':[{'camera_id':cid,'start':f'2026-11-21T18:09:0{i}Z','end':f'2026-11-21T18:09:0{i+1}Z'} for i,cid in enumerate(sequence)]}
+        status,body=self.call('/api/montage/jobs','POST',payload);self.assertEqual(status,'201 Created');jid=json.loads(body)['id']
+        export_service.run_one(self.db,self.storage,self.exports,archive_lock=self.root/'archive.lock',free=lambda _:10**12)
+        state,name,error=self.db.execute('SELECT status,result_name,error FROM export_jobs WHERE id=?',(jid,)).fetchone();self.assertEqual(state,'done',error)
+        result=self.exports/name;self.assertAlmostEqual(float(media.probe(result)['format']['duration']),4,delta=.1)
+        for i,cid in enumerate(sequence):
+            rgb=subprocess.check_output(['ffmpeg','-v','error','-ss',str(i+.5),'-i',str(result),'-frames:v','1','-vf','crop=2:2:960:540,scale=1:1','-pix_fmt','rgb24','-f','rawvideo','-'])
+            channel={1:0,2:2,4:1}[cid];self.assertGreater(rgb[channel],180);self.assertTrue(all(v<60 for j,v in enumerate(rgb) if j!=channel))
+        self.assertEqual(before,[f.read_bytes() for f in files])
     def test_revocation_after_claim_and_missing_source_before_execution(self):
         self.source(1);self.source(2)
         jid=jobs.enqueue(self.db,self.uid,0,self.payload)

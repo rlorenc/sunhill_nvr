@@ -1,4 +1,4 @@
-# API kopii zewnętrznych - 2.0.0
+# API kopii zewnętrznych - 2.0.2
 
 Home Assistant wybiera kamery, bezwzględny zakres czasu i cel. NVR wysyła oryginalne zamknięte MP4 bez transkodowania i bez lokalnych kopii filmu. Nie ma globalnego limitu przepustowości; niezależna usługa `sunhill-backup.service` wykonuje maksymalnie cztery transfery równolegle. Priorytet procesora i I/O jest niższy niż zwykłych procesów, ale rzeczywistej izolacji wydajności na sprzęcie produkcyjnym jeszcze nie zmierzono.
 
@@ -12,6 +12,7 @@ Przed aktualizacją istniejącej instalacji: `sudo apt install python3-cryptogra
 
 ```json
 {
+  "incident_id": "incident-20261204-115500",
   "event_id": "alarm-20261204-120000",
   "cameras": [1, 3, 5],
   "start": "2026-12-04T11:55:00+01:00",
@@ -28,18 +29,27 @@ Przed aktualizacją istniejącej instalacji: `sudo apt install python3-cryptogra
 }
 ```
 
+- `incident_id`: wspólny identyfikator całego incydentu, takie same ograniczenia składni jak `event_id`. HA nadaje go raz na incydent i przekazuje ten sam we wszystkich związanych z nim żądaniach. Jeśli pominięty, używany jest `event_id` (kompatybilność ze starymi klientami). NVR nie rozpoznaje sam początku/końca incydentu.
 - `event_id`: 1-96 znaków ASCII, pierwszy znak litera, cyfra, `_` lub `-`, dalej również kropka. Ten sam identyfikator z identycznym znormalizowanym żądaniem zwraca dotychczasowe zadanie. Zmiana żądania przy tym samym identyfikatorze: 409.
 - `cameras`: lista unikatowych liczbowych ID (maksymalnie 256) albo `"all"` (migawka włączonych kamer RTSP przy przyjęciu zlecenia).
 - `start`, `end`: ISO8601 z offsetem lub Z; przedział [start,end), maksymalnie 24 h, koniec maksymalnie 24 h w przyszłości. Graniczne pliki wysyłane w całości. Nie są przycinane.
 - `destination`: `protocol` (`ftp`, `ftps`, `sftp`), `host`, `username`, `password`, `directory`; opcjonalny port. FTP 21, FTPS `tls_mode: "explicit"` (domyślny, 21) albo `"implicit"` (990). FTPS weryfikuje zaufanie i nazwę certyfikatu, szyfruje kanał danych. SFTP port 22, obowiązkowy `host_key_fingerprint` w formacie OpenSSH SHA256 (43 znaki base64 bez paddingu po prefiksie). Odcisk zweryfikować niezależnie u administratora serwera. FTP przesyła hasło i materiał bez szyfrowania; tylko zaufana sieć. Tryb pasywny. Ścieżki bez `..`, znaków sterujących i ucieczki poza katalog. Adresy loopback/link-local i inne specjalne są odrzucane, prywatne LAN są dozwolone.
 
-HTTP 202 zwraca `job_id`, `event_id`, `status`, `cameras`, `start`, `end` i metryki. `GET /api/v1/backup/{job_id}` zwraca stan i manifest po zakończeniu. `DELETE /api/v1/backup/{job_id}` anuluje aktywne zadanie; nie usuwa już wysłanych plików. 400 niepoprawne dane, 401 nieprawidłowy token, 403 brak HTTPS, 404 nieznane zadanie, 409 konflikt/pełna kolejka (64 aktywne), 503 chwilowa blokada rotacji (ponowić identyczne żądanie). Nie ma endpointu samodzielnego testu połączenia; test krótkim przedziałem nagrania. Wycofano tylko dedykowane `recordings-range` z 1.4.7; odtwarzanie i zwykły eksport pozostają.
+HTTP 202 zwraca `job_id`, `incident_id`, `event_id`, `status`, `cameras`, `start`, `end` i metryki. `files`/`bytes` oznaczają zabezpieczone pliki i ich łączny rozmiar (także współdzielone), `reused_files`/`reused_bytes` oznaczają tę część pokrycia, którą wykorzystano z rejestru innych zadań, bez nowej wysyłki. Nie są licznikami ruchu sieciowego. `GET /api/v1/backup/{job_id}` zwraca stan i manifest po zakończeniu. `DELETE /api/v1/backup/{job_id}` anuluje aktywne zadanie; nie usuwa już wysłanych plików. 400 niepoprawne dane, 401 nieprawidłowy token, 403 brak HTTPS, 404 nieznane zadanie, 409 konflikt/pełna kolejka (64 aktywne), 503 chwilowa blokada rotacji (ponowić identyczne żądanie). Nie ma endpointu samodzielnego testu połączenia; test krótkim przedziałem nagrania. Wycofano tylko dedykowane `recordings-range` z 1.4.7; odtwarzanie i zwykły eksport pozostają.
 
 ## Kolejka i wynik
 
 Stany: `queued`, `running`, `waiting`, `retrying`, `completed`, `incomplete`, `failed`, `cancelled`. Najnowsze dostępne segmenty są pierwsze w kolejce. Zlecenie obejmujące przyszłość dosyła kolejne opublikowane nagrania. Po końcu przedziału na brakujące publikacje czeka do max(120 s, 2 × długość segmentu + 60 s). Ponawianie do 24 h po późniejszym z momentów przyjęcia lub końca przedziału. Nieukończone pliki są chronione przed retencją do zakończenia, anulowania lub wygaśnięcia zlecenia, z wyjątkiem presji przestrzeni; przy progu awaryjnym zapisu + 1 GB transfer jest wstrzymywany i ochrona kolejki ustępuje nagrywaniu. Nie chroni przed fizyczną utratą NVR. W razie luki końcowy status `incomplete`, nie pozorny sukces. Jeśli cel jest nieosiągalny, manifest może istnieć tylko lokalnie.
 
-Ścieżka: `{directory}/{event_id}-{job_id}/{oryginalna ścieżka względna MP4}`. Wysyłka do `.part`, sprawdzenie rozmiaru, zmiana nazwy na docelową. `manifest.json` zawiera przedział, pliki, SHA256 liczone podczas odczytu lokalnego oraz luki. Zwykła weryfikacja zdalna sprawdza długość pliku, nie pełny hash; odczyt zwrotny SHA256 jest używany przy konflikcie nazwy po niepewnym zatwierdzeniu. Konto docelowe potrzebuje prawa tworzenia katalogów, zapisu, stat, rename, a dla odzyskania konfliktu także odczytu. Nie wymaga kasowania zakończonych nagrań. Zewnętrzną retencję i ochronę przed usunięciem ustala serwer docelowy.
+### Deduplikacja w obrębie incydentu (migracja 18)
+
+- Klucz unikatowy `backup_segments`: `(incident_id, destination_key, segment_id)`. `destination_key` uwzględnia protokół, host (bez rozróżnienia wielkości liter), port, konto, katalog oraz tryb TLS lub przypięty klucz SSH; nie uwzględnia hasła. Różne cele, aliasy/protokoły lub konta są traktowane konserwatywnie jako osobne przestrzenie; NVR nie zgaduje, czy wskazują ten sam fizyczny dysk. `segment_id` identyfikuje wersję oryginału na podstawie kamery, ID indeksu, ścieżki, rozmiaru, mtime i dostępnej tożsamości fizycznego pliku; podmiana pliku nie dziedziczy starego potwierdzenia.
+- `pending` / `uploading` / `completed`. Każdy worker przed transferem wykonuje atomowe `BEGIN IMMEDIATE`. Gdy segment jest już zatwierdzony, nie otwiera ponownie oryginału; dopisuje referencję do zadania. Gdy inny worker go wysyła, kolejny nie przejmuje rezerwacji i czeka. Rezerwację można odzyskać po zakończeniu/przerwaniu procesu wyłącznie pod dotychczasową blokadą jedynego procesu backup. Planista nadal realizuje jedną partię jednego zlecenia naraz, do czterech równoległych transferów w partii; rejestr jest bezpieczny również przy konkurujących wywołaniach z różnych zadań.
+- Rejestr zachowuje pełny zakres pokrycia segmentu, a manifest zdarzenia przycina tylko metadane czasu do swojego zakresu. Dzięki temu późniejsze zdarzenie może wykorzystać zatwierdzony plik nawet po lokalnej rotacji. Anulowanie jednego zlecenia nie usuwa wspólnego obiektu; jeżeli inne aktywne zlecenie potrzebuje go, bieżący transfer może się zakończyć. W razie błędu rezerwacja wraca do `pending`, a inne zlecenie może ją przejąć. Dotychczasowa ochrona przed retencją i jej awaryjne ustąpienie zapisowi pozostają.
+- Dla nowych zleceń plik: `{directory}/{incident_id}/segments/{destination_key}/{segment_id}/{oryginalna ścieżka względna MP4}`, manifest: `{directory}/{incident_id}/events/{event_id}-{job_id}/manifest.json`. Manifest zawiera `incident_id`, `event_id`, `job_id`, `camera_id`, `segment_id`, `remote_path` i `reused` dla pliku. Odwołanie jest ścieżką względem przestrzeni serwera (katalog logowania dla ścieżki względnej), nie względem katalogu manifestu. Zlecenia sprzed migracji zachowują poprzednie ścieżki i idempotencję; nie przenosimy ani nie deduplikujemy wstecz ich plików. W nowych zleceniach bez `incident_id` domyślnie incydent = zdarzenie, także z nowym układem katalogów.
+- Po utracie potwierdzenia zdalnej publikacji kolejne podejście sprawdza istniejący plik końcowy przez rozmiar i porównanie SHA256 z lokalnym oryginałem, bez drugiego uploadu gdy weryfikacja się powiedzie. Jeśli final nie istnieje, niedokończona wysyłka jest ponawiana. Nie ma gwarancji dokładnie jednokrotnego przesłania każdego bajtu w razie awarii sieci lub niejednoznacznych odpowiedzi serwera. Zatwierdzony rejestr nie sonduje ponownie zdalnego pliku przed każdym ponownym użyciem: zewnętrzna retencja/usunięcie lub zmiana hosta/konta pod tą samą nazwą nie są wykrywane; utrzymywać zdalne pliki przez cały okres incydentu. Utrata/rollback bazy może utracić wiedzę o transferze. Rejestr nie jest czyszczony wraz z lokalnymi nagraniami.
+
+ Wysyłka do `.part`, sprawdzenie rozmiaru, zmiana nazwy na docelową. `manifest.json` zawiera przedział, pliki, SHA256 liczone podczas odczytu lokalnego oraz luki. Zwykła weryfikacja zdalna sprawdza długość pliku, nie pełny hash; odczyt zwrotny SHA256 jest używany przy konflikcie nazwy lub odzyskiwaniu niepewnego zatwierdzenia. Konto docelowe potrzebuje prawa tworzenia katalogów, zapisu, stat, rename, a dla odzyskania konfliktu także odczytu. Nie wymaga kasowania zakończonych nagrań. Zewnętrzną retencję i ochronę przed usunięciem ustala serwer docelowy.
 
 Poświadczenia zlecenia są zaszyfrowane Fernet w SQLite; plik klucza `data/backup-credentials.key` obok bazy ma prawa 0600. Chronić oba elementy, nie usuwać klucza podczas aktywnych zleceń. Po zakończeniu pole poświadczeń jest czyszczone; wcześniejsze kopie bazy/WAL mogą zachować szyfrogram. To nie jest bezpieczne kasowanie forensic ani ochrona przed przejęciem konta systemowego NVR.
 
@@ -69,14 +79,14 @@ rest_command:
     timeout: 15
     verify_ssl: true
     payload: >-
-      {{ dict(event_id=event_id, cameras=cameras, start=start, end=end,
+      {{ dict(incident_id=incident_id | default(event_id), event_id=event_id, cameras=cameras, start=start, end=end,
               destination=dict(protocol='sftp', host=host, port=22,
                                username=username, password=password,
                                directory=directory,
                                host_key_fingerprint=fingerprint)) | to_json }}
 ```
 
-Przykład w `automations.yaml` (zamień encję centrali na faktyczną):
+Przykład w `automations.yaml` (zamień encję centrali na faktyczną). Poniższe jedno zdarzenie uruchamia własny incydent; aby grupować wiele zdarzeń, HA musi utworzyć trwały identyfikator przy początku incydentu (np. w helperze `input_text`) i ponownie używać go we wszystkich automatyzacjach tego incydentu. Nie generować nowego `incident_id` przy każdym kolejnym zdarzeniu.
 
 ```yaml
 - id: sunhill_alarm_backup
@@ -99,6 +109,7 @@ Przykład w `automations.yaml` (zamień encję centrali na faktyczną):
         sequence:
           - action: rest_command.sunhill_backup
             data:
+              incident_id: "{{ event_id }}"
               event_id: "{{ event_id }}"
               cameras: all
               start: "{{ start }}"
@@ -124,7 +135,7 @@ Przykład w `automations.yaml` (zamień encję centrali na faktyczną):
 
 Przykład HA jest szablonem integracji, nie został uruchomiony na instalacji użytkownika. Nie włączaj debugowania treści żądań; `stored_traces: 0` ogranicza ekspozycję danych w śladach automatyzacji. Nie wyłączać weryfikacji TLS. Zlecenie po 202 jest niezależne od HA.
 
-Powiadomienia korzystają z istniejącej konfiguracji wysyłania zdarzeń do HA (`sunhill_nvr`). Stany `backup_started`, `backup_retrying`, `backup_destination_unavailable`, `backup_completed`, `backup_incomplete`, `backup_failed`, `backup_cancelled`, dane `job_id`, `event_id`, `cameras`, `start`, `end`, `files`, `bytes`, `status`, `error`, `protocol`, `attempts`. Bez danych dostępowych. Ponowienia dostarczenia zdarzeń mogą tworzyć duplikaty. Przykład automatyzacji HA:
+Powiadomienia korzystają z istniejącej konfiguracji wysyłania zdarzeń do HA (`sunhill_nvr`). Stany `backup_started`, `backup_retrying`, `backup_destination_unavailable`, `backup_completed`, `backup_incomplete`, `backup_failed`, `backup_cancelled`, dane `job_id`, `incident_id`, `event_id`, `cameras`, `start`, `end`, `files`, `bytes`, `reused_files`, `reused_bytes`, `status`, `error`, `protocol`, `attempts`. Bez danych dostępowych. Ponowienia dostarczenia zdarzeń mogą tworzyć duplikaty. Przykład automatyzacji HA:
 
 ```yaml
 - id: sunhill_backup_notifications
@@ -144,7 +155,8 @@ Powiadomienia korzystają z istniejącej konfiguracji wysyłania zdarzeń do HA 
         title: Sunhill NVR - kopia zewnętrzna
         message: >-
           {{ trigger.event.data.state }}: {{ trigger.event.data.event_id }};
-          pliki {{ trigger.event.data.files }}, bajty {{ trigger.event.data.bytes }}.
+          incydent {{ trigger.event.data.incident_id | default(trigger.event.data.event_id) }};
+          pliki {{ trigger.event.data.files }}, współdzielone {{ trigger.event.data.reused_files | default(0) }}, bajty {{ trigger.event.data.bytes }}.
 ```
 
 ## Diagnostyka

@@ -42,8 +42,8 @@ class WireFTP(socketserver.BaseRequestHandler):
                 if cmd=='STOR':
                     chunks=[]
                     while chunk:=data.recv(65536):chunks.append(chunk)
-                    server.files[name]=b''.join(chunks)
-                else:data.sendall(server.files[name])
+                    server.files[name]=b''.join(chunks);server.stores.append(name)
+                else:server.retrieves.append(name);data.sendall(server.files[name])
                 if secure_data:data.unwrap().close()
                 else:data.close()
                 reply('226 complete')
@@ -66,7 +66,7 @@ class WireFTP(socketserver.BaseRequestHandler):
 
 @contextlib.contextmanager
 def ftp_server(mode,context=None):
-    server=socketserver.ThreadingTCPServer(('127.0.0.1',0),WireFTP);server.daemon_threads=True;server.mode=mode;server.context=context;server.auth=[];server.dirs={'/'};server.files={}
+    server=socketserver.ThreadingTCPServer(('127.0.0.1',0),WireFTP);server.daemon_threads=True;server.mode=mode;server.context=context;server.auth=[];server.dirs={'/'};server.files={};server.stores=[];server.retrieves=[]
     thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
     try:yield server
     finally:server.shutdown();server.server_close();thread.join(timeout=3)
@@ -82,7 +82,14 @@ class TransportTests(unittest.TestCase):
         with backup_transport.connect(d) as client:client.upload('/target/alarm/cam/recording.mp4',backup.Reader(io.BytesIO(raw),lambda:None),len(raw),lambda:None)
         self.assertEqual(server.files['/target/alarm/cam/recording.mp4'],raw)
         self.assertNotIn('/target/alarm/cam/recording.mp4.part',server.files)
-    self.assertEqual(server.auth,['secret','secret'])
+    reader=backup.Reader(io.BytesIO(raw),lambda:None);reader.recover_existing=True
+    with backup_transport.connect(d) as client:client.upload('/target/alarm/cam/recording.mp4',reader,len(raw),lambda:None)
+    self.assertEqual(len(server.stores),2);self.assertEqual(len(server.retrieves),2);self.assertEqual(reader.size,len(raw))
+    conflict=backup.Reader(io.BytesIO(b'x'*len(raw)),lambda:None);conflict.recover_existing=True
+    with backup_transport.connect(d) as client:
+        with self.assertRaises(backup_transport.TransferError):client.upload('/target/alarm/cam/recording.mp4',conflict,len(raw),lambda:None)
+    self.assertEqual(len(server.stores),2);self.assertEqual(server.files['/target/alarm/cam/recording.mp4'],raw)
+    self.assertEqual(server.auth,['secret','secret','secret','secret'])
  def test_ftp_actual_wire_and_rename_retry(self):
     with ftp_server('plain') as server:self.send(server,'ftp')
  def tls(self,mode):
