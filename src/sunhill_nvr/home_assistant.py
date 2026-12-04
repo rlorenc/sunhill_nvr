@@ -16,7 +16,7 @@ def validate_token(token: str) -> None:
     if not isinstance(token,str) or not token or len(token)>4096 or any(not 33<=ord(c)<=126 for c in token):
         raise ValueError('invalid token')
 
-def build_request(base_url: str, token: str, *, camera_id: str, state: str) -> urllib.request.Request:
+def build_request(base_url: str, token: str, *, camera_id: str, state: str, details: dict | None=None) -> urllib.request.Request:
     if not isinstance(base_url,str) or not 1<=len(base_url)<=2048 or any(ord(c)<=32 or ord(c)==127 for c in base_url):
         raise ValueError('invalid Home Assistant base URL')
     try:
@@ -27,15 +27,20 @@ def build_request(base_url: str, token: str, *, camera_id: str, state: str) -> u
             or (port is not None and not 1<=port<=65535)):
         raise ValueError('invalid Home Assistant base URL')
     validate_token(token)
-    if not camera_id or len(camera_id)>64 or state not in ('offline','online','stale','recording','clock_skew','clock_unavailable','disk_low','disk_ok','disk_unavailable','clock_ok','rotation_blocked','rotation_ok','rotation_error','stream_service_ok','stream_service_error','service_down','service_up','monitor_error','monitor_ok','recording_corrupt','recording_corrupt_cleared','recording_publish_error','recording_publish_cleared','recording_staging_error','recording_staging_cleared','recording_process_error','recording_process_cleared','recording_audio_missing','recording_audio_ok'):
+    if not camera_id or len(camera_id)>64 or state not in ('offline','online','stale','recording','clock_skew','clock_unavailable','disk_low','disk_ok','disk_unavailable','clock_ok','rotation_blocked','rotation_ok','rotation_error','stream_service_ok','stream_service_error','service_down','service_up','monitor_error','monitor_ok','recording_corrupt','recording_corrupt_cleared','recording_publish_error','recording_publish_cleared','recording_staging_error','recording_staging_cleared','recording_process_error','recording_process_cleared','recording_audio_missing','recording_audio_ok','backup_started','backup_retrying','backup_completed','backup_failed','backup_incomplete','backup_cancelled','backup_destination_unavailable'):
         raise ValueError('invalid event')
-    data=json.dumps({'camera':camera_id,'state':state},ensure_ascii=False).encode('utf-8')
+    payload={'camera':camera_id,'state':state}
+    if details is not None:
+        if not state.startswith('backup_') or not isinstance(details,dict):raise ValueError('invalid event details')
+        # Only structured status fields, never request JSON or credentials.
+        payload.update({k:v for k,v in details.items() if k in ('job_id','event_id','start','end','status','protocol','attempts','error','cameras','files','bytes')})
+    data=json.dumps(payload,ensure_ascii=False).encode('utf-8')
     return urllib.request.Request(base_url.rstrip('/') + '/api/events/sunhill_nvr',
                                   data=data, method='POST',
                                   headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'})
 
-def send(base_url: str, token: str, *, camera_id: str, state: str, timeout: int = 5) -> None:
-    request=build_request(base_url,token,camera_id=camera_id,state=state)
+def send(base_url: str, token: str, *, camera_id: str, state: str, timeout: int = 5, details: dict | None=None) -> None:
+    request=build_request(base_url,token,camera_id=camera_id,state=state,details=details)
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
         with opener.open(request,timeout=timeout) as response:

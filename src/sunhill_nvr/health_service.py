@@ -1,5 +1,6 @@
 """Persistent camera-recording health transitions and notification outbox."""
 from __future__ import annotations
+import json
 import sqlite3
 import secrets
 import time
@@ -153,20 +154,22 @@ def deliver(db: sqlite3.Connection, *, send=None, limit: int = 20, budget: float
     while attempted<limit and deadline-monotonic()>=5:
         # A camera slug can equal a system source such as 'storage'. Separate
         # their queues while preserving order within each camera or system source.
-        rows=db.execute("""SELECT id,source,state,camera_id FROM pending_notifications
+        rows=db.execute("""SELECT id,source,state,camera_id,details_json FROM pending_notifications
                            WHERE id IN (SELECT MIN(id) FROM pending_notifications GROUP BY source,camera_id)
                            ORDER BY id LIMIT ?""",(limit+len(failed_sources),)).fetchall()
         eligible=[row for row in rows if (row[1],row[3]) not in failed_sources]
         if not eligible:break
-        for nid,slug,state,camera_id in eligible:
+        for nid,slug,state,camera_id,details in eligible:
             if attempted>=limit:break
             remaining=deadline-monotonic()
             if remaining<5:break
             if _settings(db)!=settings:return delivered
             attempted+=1
             try:
-                if send is None:sender(settings.get('ha_url',''),settings.get('ha_token',''),camera_id=slug,state=state,timeout=5)
-                else:sender(settings.get('ha_url',''),settings.get('ha_token',''),camera_id=slug,state=state)
+                kwargs={'camera_id':slug,'state':state}
+                if send is None:kwargs['timeout']=5
+                if details is not None:kwargs['details']=json.loads(details)
+                sender(settings.get('ha_url',''),settings.get('ha_token',''),**kwargs)
             except ValueError:
                 if not _finish_delivery(db,settings,nid,failed=True):return delivered
                 failed_sources.add((slug,camera_id));continue

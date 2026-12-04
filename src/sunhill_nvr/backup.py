@@ -1,0 +1,370 @@
+"""Durable, asynchronous upload of original closed recording segments."""
+from __future__ import annotations
+import base64
+import contextlib
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import io
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import stat
+import tempfile
+import threading
+import time
+from . import archive_time,database,export_service,recording_settings,security,workers,backup_transport
+from .files import acquire_shared,open_confined,recorded_identity
+from .retention import shared_archive_lock,exclusive_worker_lock,RetentionBusy
+from .storage import space_for
+
+_STOP=threading.Event()
+
+ACTIVE=('queued','running','retrying','waiting')
+TERMINAL=('completed','incomplete','failed','cancelled')
+MAX_JOBS=64
+MAX_TRANSFERS=4  # concurrency, not a bandwidth limit
+RETRY_SECONDS=86400
+EVENT=re.compile(r'[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}\Z')
+TOKEN_KEY='backup_token_hash'
+
+class Conflict(ValueError):pass
+class Interrupted(RuntimeError):pass
+class StoragePressure(RuntimeError):pass
+
+
+def dumps(data):return json.dumps(data,sort_keys=True,separators=(',',':'),ensure_ascii=False)
+
+
+def key_file(db_path, *, create=False):
+    """Private key outside SQLite. Atomic creation; never silently replace a lost key."""
+    from cryptography.fernet import Fernet
+    path=db_path.parent/'backup-credentials.key'
+    try:fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    except FileNotFoundError:
+        if not create:raise
+        fd,name=tempfile.mkstemp(prefix='.backup-key-',dir=path.parent)
+        try:
+            with os.fdopen(fd,'wb') as f:f.write(Fernet.generate_key());f.flush();os.fsync(f.fileno())
+            from .atomic_publish import publish_new_file
+            try:publish_new_file(Path(name),path)
+            except FileExistsError:pass
+        finally:Path(name).unlink(missing_ok=True)
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'rb') as f:
+        info=os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_mode&0o077 or info.st_uid!=os.geteuid():raise ValueError('invalid key file')
+        key=f.read(45)
+        if len(key)!=44:raise ValueError('invalid key file')
+        return Fernet(key),base64.urlsafe_b64decode(key)
+
+
+def token_valid(db,authorization):
+    row=db.execute('SELECT value FROM system_settings WHERE key=?',(TOKEN_KEY,)).fetchone()
+    if not isinstance(authorization,str) or not re.fullmatch(r'Bearer [A-Za-z0-9_-]{43}',authorization):return False
+    return bool(row and hmac.compare_digest(security.token_hash(authorization[7:]),row[0]))
+
+
+def destination(value):
+    if not isinstance(value,dict):raise ValueError('invalid destination')
+    required={'protocol','host','username','password','directory'}
+    if not required<=set(value) or set(value)-required-{'port','tls_mode','host_key_fingerprint'}:raise ValueError('invalid destination')
+    d=dict(value);protocol=d['protocol']
+    if protocol not in ('ftp','ftps','sftp'):raise ValueError('invalid protocol')
+    for field,maximum in [('host',253),('username',256),('password',4096),('directory',1024)]:
+        v=d[field]
+        if not isinstance(v,str) or not 1<=len(v)<=maximum or any(ord(c)<32 or ord(c)==127 for c in v):raise ValueError('invalid destination')
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}|[0-9A-Fa-f:]{2,45}',d['host']):raise ValueError('invalid host')
+    d['directory']=d['directory'].rstrip('/') or '/'
+    backup_transport.components(d['directory'])
+    if protocol=='ftps':
+        d.setdefault('tls_mode','explicit')
+        if d['tls_mode'] not in ('explicit','implicit'):raise ValueError('invalid TLS mode')
+    elif 'tls_mode' in d:raise ValueError('unexpected TLS mode')
+    if protocol=='sftp':
+        pin=d.get('host_key_fingerprint')
+        if not isinstance(pin,str) or not re.fullmatch(r'SHA256:[A-Za-z0-9+/]{43}',pin):raise ValueError('SSH host key fingerprint required')
+        if len(base64.b64decode(pin[7:]+'=',validate=True))!=32:raise ValueError('invalid host key')
+    elif 'host_key_fingerprint' in d:raise ValueError('unexpected SSH host key')
+    d.setdefault('port',22 if protocol=='sftp' else 990 if d.get('tls_mode')=='implicit' else 21)
+    if type(d['port']) is not int or not 1<=d['port']<=65535:raise ValueError('invalid port')
+    return d
+
+
+def validate(data,now):
+    if not isinstance(data,dict) or set(data)!={'event_id','cameras','start','end','destination'}:raise ValueError('invalid request')
+    eid=data['event_id']
+    if not isinstance(eid,str) or not EVENT.fullmatch(eid):raise ValueError('invalid event id')
+    start,end=map(export_service.parse_instant,(data['start'],data['end']))
+    if not 1970<=start.year<=2099 or not 1970<=end.year<=2099 or not timedelta(0)<end-start<=timedelta(days=1) or end.timestamp()>now+86400:raise ValueError('invalid range')
+    cameras=data['cameras']
+    if cameras!='all' and (not isinstance(cameras,list) or not 1<=len(cameras)<=256 or any(type(c) is not int or not 1<=c<=2147483647 for c in cameras) or len(set(cameras))!=len(cameras)):raise ValueError('invalid cameras')
+    return eid,start.isoformat(),end.isoformat(),sorted(cameras) if cameras!='all' else 'all',destination(data['destination'])
+
+
+def notification(db,jid,state,now):
+    if db.execute("SELECT 1 FROM system_settings WHERE key='ha_enabled' AND value='1'").fetchone():
+        data=status(db,jid,include_manifest=False)
+        db.execute('INSERT INTO pending_notifications(camera_id,source,state,created_at,details_json) VALUES(NULL,?,?,?,?)',('backup:'+jid,state,now,dumps(data)))
+
+
+def status(db,jid, *, include_manifest=True):
+    row=db.execute('SELECT id,event_id,start,end,created,updated,status,protocol,attempts,error,manifest_json FROM backup_jobs WHERE id=?',(jid,)).fetchone()
+    if not row:return None
+    keys=('job_id','event_id','start','end','created','updated','status','protocol','attempts','error','manifest_json')
+    result=dict(zip(keys,row));raw=result.pop('manifest_json')
+    if include_manifest:result['manifest']=json.loads(raw or 'null')
+    result['cameras']=[r[0] for r in db.execute('SELECT camera_id FROM backup_cameras WHERE job_id=? ORDER BY camera_id',(jid,))]
+    result['files'],result['bytes']=db.execute('SELECT count(*),coalesce(sum(size),0) FROM backup_files WHERE job_id=?',(jid,)).fetchone()
+    result['in_flight_bytes'],result['read_bps'],result['active_transfers']=db.execute('SELECT coalesce(sum(bytes_read),0),coalesce(sum(read_bps),0),count(*) FROM backup_progress WHERE job_id=? AND updated>=?',(jid,int(time.time())-10)).fetchone() if result['status'] in ACTIVE else (0,0,0)
+    return result
+
+
+def listing(db):return [status(db,jid,include_manifest=False) for jid, in db.execute('SELECT id FROM backup_jobs ORDER BY created DESC,id DESC LIMIT 100')]
+
+
+def enqueue(db,db_path,authorization,data, *, now=None):
+    now=int(time.time()) if now is None else int(now)
+    eid,start,end,cameras,d=validate(data,now)
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        if not token_valid(db,authorization):raise PermissionError('revoked token')
+        cipher,key=key_file(db_path,create=not db.execute('SELECT 1 FROM backup_jobs LIMIT 1').fetchone())
+        digest=hmac.new(key,dumps([eid,start,end,cameras,d]).encode(),hashlib.sha256).hexdigest()
+        old=db.execute('SELECT id,request_hash FROM backup_jobs WHERE event_id=?',(eid,)).fetchone()
+        if old:
+            if not hmac.compare_digest(old[1],digest):raise Conflict('event id already used')
+            return status(db,old[0])
+        if db.execute("SELECT count(*) FROM backup_jobs WHERE status IN ('queued','running','retrying','waiting')").fetchone()[0]>=MAX_JOBS:raise Conflict('queue full')
+        if cameras=='all':
+            selected=db.execute("SELECT c.id,c.slug FROM cameras c JOIN camera_details d ON d.camera_id=c.id WHERE c.enabled=1 AND d.record_mode='rtsp' ORDER BY c.id").fetchall()
+        else:
+            selected=db.execute('SELECT id,slug FROM cameras WHERE id IN ('+','.join('?'*len(cameras))+') ORDER BY id',cameras).fetchall()
+            if len(selected)!=len(cameras):raise ValueError('unknown cameras')
+        if not selected or len(selected)>256:raise ValueError('no cameras')
+        jid=secrets.token_hex(16);expires=int(max(now,export_service.parse_instant(end).timestamp())+RETRY_SECONDS)
+        db.execute('INSERT INTO backup_jobs(id,event_id,request_hash,start,end,created,updated,expires,next_attempt,status,credentials,protocol) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                   (jid,eid,digest,start,end,now,now,expires,now,'queued',cipher.encrypt(dumps(d).encode()),d['protocol']))
+        db.executemany('INSERT INTO backup_cameras VALUES(?,?,?)',[(jid,cid,slug) for cid,slug in selected])
+        return status(db,jid)
+
+
+def cancel(db,jid, *, now=None,transaction=False):
+    now=int(time.time()) if now is None else int(now)
+    with contextlib.nullcontext() if transaction else db:
+        if not transaction:db.execute('BEGIN IMMEDIATE')
+        if db.execute("UPDATE backup_jobs SET status='cancelled',credentials=NULL,updated=?,error=NULL WHERE id=? AND status IN ('queued','running','retrying','waiting')",(now,jid)).rowcount:
+            notification(db,jid,'backup_cancelled',now)
+        return status(db,jid)
+
+
+def protected(db,relative, *, now=None):
+    """Protect indexed source ranges until uploaded, expired or cancelled."""
+    now=int(time.time()) if now is None else now
+    return db.execute('''SELECT 1 FROM backup_jobs j JOIN backup_cameras c ON c.job_id=j.id
+      JOIN recordings r ON r.camera=c.slug AND r.relative_path=?
+      WHERE j.status IN ('queued','running','retrying','waiting') AND j.expires>?
+      AND ((julianday(r.utc_first)<julianday(j.end) AND julianday(r.utc_first)+r.duration/86400.0>julianday(j.start))
+        OR (julianday(r.utc_second)<julianday(j.end) AND julianday(r.utc_second)+r.duration/86400.0>julianday(j.start)))
+      AND NOT EXISTS(SELECT 1 FROM backup_files f WHERE f.job_id=j.id AND f.relative_path=r.relative_path) LIMIT 1''',(relative,now)).fetchone() is not None
+
+
+def gaps_for(start,end,intervals):
+    cursor=start;gaps=[]
+    for a,b in sorted(intervals):
+        a=max(start,a);b=min(end,b)
+        if b<=cursor:continue
+        if a>cursor:gaps.append({'start':cursor.isoformat(),'end':a.isoformat()})
+        cursor=max(cursor,b)
+    if cursor<end:gaps.append({'start':cursor.isoformat(),'end':end.isoformat()})
+    return gaps
+
+
+def discover(db,jid,start,end):
+    """Select all identifiable, published originals that intersect the UTC range.
+
+    An ambiguous legacy timestamp must not suppress the rest of that camera.
+    Gaps are measured independently from the intervals actually uploaded.
+    """
+    files=[];seen=set(r[0] for r in db.execute('SELECT relative_path FROM backup_files WHERE job_id=?',(jid,)))
+    lower=(start-timedelta(days=1,seconds=1)).isoformat();upper=(end+timedelta(seconds=1)).isoformat();as_of=archive_time.now()
+    for cid,slug in db.execute('SELECT camera_id,slug FROM backup_cameras WHERE job_id=? ORDER BY camera_id',(jid,)):
+        if db.execute('SELECT slug FROM cameras WHERE id=?',(cid,)).fetchone()!=(slug,):continue
+        rows=db.execute('''SELECT r.relative_path,r.utc_first,r.utc_second,r.duration,r.file_size,r.mtime_ns,i.device,i.inode,i.ctime_ns
+            FROM recordings r LEFT JOIN recording_identity i ON i.relative_path=r.relative_path
+            WHERE r.camera=? AND r.utc_first>=? AND r.utc_first<=? AND r.utc_second IS NULL''',(slug,lower,upper))
+        for path,first,second,duration,size,mtime,device,inode,ctime_ns in rows:
+            if path in seen:continue
+            try:
+                instant=export_service.parse_instant(first)
+                seconds=archive_time.coverage_duration(path,first,second,duration,mtime,as_of)
+                if seconds<=0:continue
+                a=max(instant,start);b=min(instant+timedelta(seconds=seconds),end)
+                if b<=a:continue
+                identity=recorded_identity(device,inode,ctime_ns)
+                # Validate the remote path before creating a transfer.
+                backup_transport.components(path)
+                files.append((cid,path,a.isoformat(),b.isoformat(),size,mtime,identity));seen.add(path)
+            except (TypeError,ValueError,OverflowError):continue
+    # Most recent footage first, increasing chances of saving the incident itself.
+    return sorted(files,key=lambda r:(r[2],r[0]),reverse=True)
+
+
+class Reader:
+    def __init__(self,stream,check,progress=None):self.stream=stream;self.check=check;self.progress=progress;self.digest=hashlib.sha256();self.size=0
+    def read(self,n=-1):
+        self.check();data=self.stream.read(n);self.digest.update(data);self.size+=len(data)
+        if self.progress:self.progress(self.size)
+        return data
+
+
+def remote_path(d,jid,eid,relative):
+    return d['directory'].rstrip('/')+'/'+eid+'-'+jid+'/'+relative
+
+
+def upload_file(config,jid,eid,d,item, *, connect=backup_transport.connect,guard_factory=workers.storage_guard):
+    cid,path,start,end,size,mtime,identity=item
+    with contextlib.closing(database.open_db(config.database)) as db:
+        guard=guard_factory(db,config.archive);last=[0.0]
+        def check(force=False):
+            if not force and time.monotonic()-last[0]<0.5:return
+            last[0]=time.monotonic()
+            row=db.execute('SELECT status,expires FROM backup_jobs WHERE id=?',(jid,)).fetchone()
+            if _STOP.is_set() or not workers.writes_permitted() or not row or row[0] not in ACTIVE or row[1]<=time.time():raise Interrupted()
+            if not guard():raise StoragePressure()
+            # Release active file locks promptly at the emergency recording threshold.
+            if space_for(config.archive).free_for_service<=workers.recording_minimum_free(db,config)+1_000_000_000:raise StoragePressure()
+        check(True)
+        with shared_archive_lock(config.archive_lock):
+            fd,info=open_confined(config.archive,path,expected_size=size,expected_mtime_ns=mtime,expected_identity=identity)
+            try:acquire_shared(fd)
+            except BaseException:os.close(fd);raise
+        with os.fdopen(fd,'rb') as stream:
+            rate=[time.monotonic(),0]
+            def progress(count,force=False):
+                now=time.monotonic();elapsed=now-rate[0]
+                if not force and elapsed<1:return
+                with db:db.execute('INSERT INTO backup_progress VALUES(?,?,?,?,?,?) ON CONFLICT(job_id,relative_path) DO UPDATE SET bytes_read=excluded.bytes_read,read_bps=excluded.read_bps,updated=excluded.updated',(jid,path,count,size,int((count-rate[1])/max(.001,elapsed)),int(time.time())))
+                rate[:]=[now,count]
+            try:
+                progress(0,True);reader=Reader(stream,check,progress);remote=remote_path(d,jid,eid,path)
+                with connect(d) as client:client.upload(remote,reader,size,lambda:check(True))
+                check(True)
+                if reader.size!=size or os.fstat(stream.fileno()).st_mtime_ns!=info.st_mtime_ns or os.fstat(stream.fileno()).st_ctime_ns!=info.st_ctime_ns:raise backup_transport.TransferError('source changed')
+                with db:
+                    db.execute('BEGIN IMMEDIATE')
+                    if db.execute('SELECT status FROM backup_jobs WHERE id=?',(jid,)).fetchone()[0] not in ACTIVE:raise Interrupted()
+                    db.execute('INSERT OR IGNORE INTO backup_files VALUES(?,?,?,?,?,?,?,?)',(jid,cid,path,start,end,size,reader.digest.hexdigest(),remote))
+            finally:
+                with db:db.execute('DELETE FROM backup_progress WHERE job_id=? AND relative_path=?',(jid,path))
+
+
+def manifest(db,jid):
+    job=status(db,jid);start,end=map(export_service.parse_instant,(job['start'],job['end']))
+    files=[dict(zip(('camera_id','path','start','end','bytes','sha256','remote_path'),row)) for row in db.execute('SELECT camera_id,relative_path,start,end,size,sha256,remote_path FROM backup_files WHERE job_id=? ORDER BY start,camera_id',(jid,))]
+    gaps=[]
+    for cid in job['cameras']:
+        intervals=[(export_service.parse_instant(f['start']),export_service.parse_instant(f['end'])) for f in files if f['camera_id']==cid]
+        gaps.extend({'camera_id':cid,**g} for g in gaps_for(start,end,intervals))
+    return {'job_id':jid,'event_id':job['event_id'],'start':job['start'],'end':job['end'],'cameras':job['cameras'],'files':files,'gaps':gaps,'integrity':'local_sha256_and_remote_size'}
+
+
+def set_state(db,jid,state, *, error=None,next_attempt=None,report=None,now=None):
+    now=int(time.time()) if now is None else now
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        row=db.execute('SELECT status FROM backup_jobs WHERE id=?',(jid,)).fetchone()
+        if not row or row[0] in TERMINAL:return
+        terminal=state in TERMINAL
+        db.execute('''UPDATE backup_jobs SET status=?,updated=?,error=?,next_attempt=?,
+                   attempts=attempts+?,credentials=CASE WHEN ? THEN NULL ELSE credentials END,
+                   manifest_json=COALESCE(?,manifest_json) WHERE id=?''',
+                   (state,now,error,next_attempt if next_attempt is not None else now,int(state=='retrying'),terminal,dumps(report) if report is not None else None,jid))
+        notices={'running':'backup_started','retrying':'backup_retrying','completed':'backup_completed','failed':'backup_failed','incomplete':'backup_incomplete'}
+        if state in notices and (state!='running' or row[0]=='queued') and (state!='retrying' or row[0]!='retrying'):
+            notification(db,jid,notices[state],now)
+            if state=='retrying' and error=='destination unavailable':notification(db,jid,'backup_destination_unavailable',now)
+
+
+def process(config,db,jid, *, connect=backup_transport.connect,send_file=upload_file,now=None):
+    now=int(time.time()) if now is None else now
+    row=db.execute('SELECT event_id,start,end,expires,credentials,attempts,status FROM backup_jobs WHERE id=?',(jid,)).fetchone()
+    if not row or row[6] not in ACTIVE:return
+    eid,start,end,expires,encrypted,attempts,_=row
+    start,end=map(export_service.parse_instant,(start,end))
+    if now>=expires:
+        report=manifest(db,jid);set_state(db,jid,'failed',error='retry deadline exceeded',report=report,now=now);return
+    try:
+        cipher,_=key_file(config.database);d=destination(json.loads(cipher.decrypt(encrypted)))
+    except Exception:
+        set_state(db,jid,'failed',error='credentials unavailable',now=now);return
+    if row[6]=='queued':set_state(db,jid,'running',now=now)
+    try:
+        candidates=discover(db,jid,start,end)
+        delayed=dict(db.execute('SELECT relative_path,next_attempt FROM backup_attempts WHERE job_id=?',(jid,)))
+        ready=[item for item in candidates if delayed.get(item[1],0)<=now]
+        errors=[]
+        if ready:
+            with ThreadPoolExecutor(max_workers=MAX_TRANSFERS) as pool:
+                tasks=[(item,pool.submit(send_file,config,jid,eid,d,item,connect=connect)) for item in ready[:MAX_TRANSFERS]]
+                for item,task in tasks:
+                    try:
+                        task.result()
+                        with db:db.execute('DELETE FROM backup_attempts WHERE job_id=? AND relative_path=?',(jid,item[1]))
+                    except Exception as exc:
+                        errors.append(type(exc).__name__)
+                        with db:
+                            previous=db.execute('SELECT attempts FROM backup_attempts WHERE job_id=? AND relative_path=?',(jid,item[1])).fetchone()
+                            count=(previous[0] if previous else 0)+1
+                            db.execute('INSERT INTO backup_attempts VALUES(?,?,?,?) ON CONFLICT(job_id,relative_path) DO UPDATE SET next_attempt=excluded.next_attempt,attempts=excluded.attempts',(jid,item[1],int(time.time())+min(300,2**min(count,8)),count))
+            if errors:
+                if len(errors)==len(tasks) and all(e=='DestinationUnavailable' for e in errors):raise backup_transport.DestinationUnavailable('destination unavailable')
+                if len(errors)==len(tasks) and any(e not in ('FileNotFoundError','ValueError','RetentionBusy') for e in errors):
+                    raise backup_transport.TransferError('file upload failed')
+                set_state(db,jid,'retrying',error='one or more source files unavailable',next_attempt=int(time.time()));return
+            set_state(db,jid,'running',next_attempt=int(time.time()));return
+        if candidates:
+            set_state(db,jid,'retrying',error='waiting for source retry',next_attempt=min(delayed[item[1]] for item in candidates));return
+        report=manifest(db,jid)
+        if report['gaps'] and now<end.timestamp()+max(120,2*recording_settings.segment_seconds(db)+60):
+            set_state(db,jid,'waiting',next_attempt=now+2);return
+        if now<end.timestamp():set_state(db,jid,'waiting',next_attempt=now+2);return
+        raw=dumps(report).encode()
+        def check():
+            current=db.execute('SELECT status,expires FROM backup_jobs WHERE id=?',(jid,)).fetchone()
+            if _STOP.is_set() or not workers.writes_permitted() or not current or current[0] not in ACTIVE or current[1]<=time.time():raise Interrupted()
+        check()
+        with connect(d) as client:client.upload(remote_path(d,jid,eid,'manifest.json'),Reader(io.BytesIO(raw),check),len(raw),check)
+        check();set_state(db,jid,'incomplete' if report['gaps'] else 'completed',report=report)
+    except Exception as exc:
+        # Never log or return library exception strings, which may contain secrets.
+        error='destination unavailable' if isinstance(exc,backup_transport.DestinationUnavailable) else 'transfer or archive unavailable'
+        delay=min(300,2**min(attempts+1,8));set_state(db,jid,'retrying',error=error,next_attempt=int(time.time())+delay)
+
+
+def loop(config, *, once=False):
+    import signal
+    import cryptography,paramiko  # fail service startup if runtime dependencies are missing
+    stop=_STOP;stop.clear()
+    for sig in (signal.SIGINT,signal.SIGTERM):signal.signal(sig,lambda *_:stop.set())
+    # A singleton independent of the archive lock prevents duplicate workers.
+    with exclusive_worker_lock(config.database.parent/'backup-worker.lock'):
+        with contextlib.closing(database.open_db(config.database)) as db:
+            with db:db.execute('DELETE FROM backup_progress')
+        while not stop.is_set():
+            try:
+                if workers.writes_permitted():
+                    with contextlib.closing(database.open_db(config.database)) as db:
+                        row=db.execute("SELECT id FROM backup_jobs WHERE status IN ('queued','running','retrying','waiting') AND (next_attempt<=? OR expires<=?) ORDER BY next_attempt,updated,created,id LIMIT 1",(int(time.time()),int(time.time()))).fetchone()
+                        if row:process(config,db,row[0])
+                        elif not once:stop.wait(1)
+                elif not once:stop.wait(1)
+            except Exception as exc:
+                logging.error('Sunhill backup worker error: %s',type(exc).__name__)
+                if not once:stop.wait(2)
+            if once:return

@@ -123,11 +123,6 @@ Obsługiwane typy znaczników to `motion`, `person`, `vehicle` i `animal`.
 Wyzwalacze zależą od encji udostępnianych przez konkretną kamerę i integrację.
 Nie należy umieszczać tokenu w repozytorium.
 
-## Surowe nagrania dla alarmu
+## Kopia alarmowa od 2.0.0
 
-Od 1.4.7 można pobrać manifest przedziału oraz oryginalne MP4 z uprawnieniami
-konta automatyzacji: [API nagrań](raw-recordings-api.md). Nie potrzeba FTP.
-Zadanie alarmowe powinno działać poza NVR. Przy segmentach 120 s poczekaj na
-publikację ostatniego segmentu i ponów brakujący zakres, zamiast uznawać świeżą
-lukę indeksową za utratę nagrania. Dodatkowo warto nadzorować osiągalność NVR
-niezależnie od jego własnej kolejki zdarzeń; wyłączony NVR nie wyśle alertu.
+HA zleca NVR wysyłkę oryginalnych MP4 przez FTP/FTPS/SFTP, sam określa zakres, kamery i cel. Poprzednie API recordings-range usunięto. [Kontrakt, pełny przykładowy YAML i powiadomienia](backup-api.md). Niezależny monitoring dostępności NVR nadal potrzebny.

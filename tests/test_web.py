@@ -611,28 +611,9 @@ class WebTests(unittest.TestCase):
     self.assertEqual(self.call(f'/api/recordings/{rid}/file')[0]['status'],'401 Unauthorized')
     response,empty=self.call(f'/api/recordings/{rid}/file','HEAD')
     self.assertEqual(response['status'],'401 Unauthorized');self.assertEqual(empty,b'')
- def test_raw_recordings_range_manifest_and_download_acl(self):
-    from urllib.parse import urlencode
-    cookie,csrf=self.login()
-    _,body=self.call('/api/cameras','POST',{'slug':'brama','name':'Brama','main_url':'rtsp://x/test'},cookie,csrf);cid=json.loads(body)['id']
-    file=self.root/'brama/2026/11/21/190900.mp4';file.parent.mkdir(parents=True);file.write_bytes(b'original-MP4');st=file.stat()
-    db=database.open_db(self.file)
-    db.execute("INSERT INTO recordings(relative_path,camera,local_time,utc_first,duration,file_size,mtime_ns,generation) VALUES (?,?,?,?,?,?,?,?)",('brama/2026/11/21/190900.mp4','brama','2026-11-21T19:09:00','2026-11-21T18:09:00+00:00',60,st.st_size,st.st_mtime_ns,1));rid=db.execute('SELECT id FROM recordings').fetchone()[0]
-    uid=security.create_user(db,'backup','password-for-backup','viewer');db.execute('INSERT INTO camera_permissions(user_id,camera_id,may_download) VALUES (?,?,0)',(uid,cid));db.commit();db.close()
-    endpoint=f'/api/cameras/{cid}/recordings-range';query={'QUERY_STRING':urlencode({'start':'2026-11-21T18:09:10Z','end':'2026-11-21T18:10:20Z'})}
-    self.assertEqual(self.call(endpoint,extra=query)[0]['status'],'401 Unauthorized')
-    response,body=self.call(endpoint,cookie=cookie,extra=query);self.assertEqual(response['status'],'200 OK');result=json.loads(body)
-    self.assertEqual(result['segments'],[{'id':rid,'start':'2026-11-21T18:09:10+00:00','duration':50.0,'offset':10.0,'file_start':'2026-11-21T18:09:00+00:00','bytes':st.st_size,'url':f'/api/recordings/{rid}/file?download=1'}]);self.assertEqual(result['gaps'],[{'start':'2026-11-21T18:10:00+00:00','end':'2026-11-21T18:10:20+00:00'}])
-    response,body=self.call(f'/api/recordings/{rid}/file',cookie=cookie,extra={'QUERY_STRING':'download=1'});self.assertEqual(response['status'],'200 OK');self.assertEqual(body,b'original-MP4')
-    self.assertEqual(self.call(endpoint,cookie=cookie,extra={'QUERY_STRING':'start=2026-11-21T00:00:00&end=2026-11-22T00:00:00'})[0]['status'],'400 Bad Request')
-    self.assertEqual(self.call(endpoint,cookie=cookie,extra={'QUERY_STRING':'start=2026-11-21T00:00:00Z&end=2026-11-23T00:00:00Z'})[0]['status'],'400 Bad Request')
-    response,body=self.call(endpoint,cookie=cookie,extra={'QUERY_STRING':'start=2026-11-22T00:00:00Z&end=2026-11-22T01:00:00Z'});self.assertEqual(response['status'],'200 OK');self.assertEqual(json.loads(body)['segments'],[]);self.assertEqual(len(json.loads(body)['gaps']),1)
-    response,body=self.call('/api/login','POST',{'username':'backup','password':'password-for-backup'});viewer=next(v for k,v in response['headers'] if k=='Set-Cookie' and v.startswith('sunhill_session=')).split(';')[0]
-    self.assertEqual(self.call(endpoint,cookie=viewer,extra=query)[0]['status'],'403 Forbidden')
-    db=database.open_db(self.file);db.execute('UPDATE camera_permissions SET may_download=1 WHERE user_id=?',(uid,));db.commit();db.close()
-    self.assertEqual(self.call(endpoint,cookie=viewer,extra=query)[0]['status'],'200 OK')
-    db=database.open_db(self.file);db.execute('DELETE FROM camera_permissions WHERE user_id=?',(uid,));db.commit();db.close()
-    self.assertEqual(self.call(f'/api/recordings/{rid}/file',cookie=viewer,extra={'QUERY_STRING':'download=1'})[0]['status'],'403 Forbidden')
+ def test_removed_raw_recordings_range(self):
+    cookie,csrf=self.login();_,body=self.call('/api/cameras','POST',{'slug':'brama','name':'Brama','main_url':'rtsp://x/test'},cookie,csrf);cid=json.loads(body)['id']
+    self.assertEqual(self.call(f'/api/cameras/{cid}/recordings-range',cookie=cookie)[0]['status'],'404 Not Found')
  def test_indexed_file_replacement_is_rejected_until_reindexed(self):
     import os
     cookie,csrf=self.login()

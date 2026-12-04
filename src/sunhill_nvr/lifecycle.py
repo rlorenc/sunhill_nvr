@@ -5,7 +5,7 @@ import re
 RTSP_CONTRACT=1
 NAME=re.compile(r'sunhill-[a-z0-9-]+\.(?:service|timer)\Z')
 ACTIVE=(
-    'sunhill-activity.service','sunhill-web.service','sunhill-media.service','sunhill-live-proxy.service','sunhill-export.service',
+    'sunhill-activity.service','sunhill-web.service','sunhill-media.service','sunhill-live-proxy.service','sunhill-export.service','sunhill-backup.service',
     'sunhill-index.service','sunhill-recorder.service','sunhill-health.service','sunhill-stream-health.service',
     'sunhill-clock.service','sunhill-retention.service','sunhill-retention-preview.service','sunhill-go2rtc.service',
     'sunhill-controller.timer',

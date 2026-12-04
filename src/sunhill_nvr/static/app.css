@@ -281,3 +281,5 @@ button,input,select,summary{scroll-margin:12px}button:focus-visible,input:focus-
 .montage-cut input{max-width:100px}
 .montage-camera{margin:6px;font-size:12px}
 @media(pointer:coarse){#montage-panel,.montage-camera{display:none!important}}
+
+.mobile-basic .backup-admin{display:none!important}

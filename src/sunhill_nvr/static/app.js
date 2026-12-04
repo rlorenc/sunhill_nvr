@@ -452,6 +452,7 @@ function view(which) {
   closeAccountMenu();
   const cameraWasHidden=$('camera-view').hidden;
   if(which!=='archive'&&!$('archive-view').hidden){protectedGeneration++;protectedBusy=false;$('protected-panel').open=false;$('archive-object-overlay').hidden=true;nativeArchiveCache={camera:null,at:0,frames:[]};resetMotionSearch();cancelArchiveFrameWatch();playbackGeneration++;archiveLoadGeneration++;archiveListController?.abort();calendarGeneration++;archiveAutoRecovery=null;$('archive-calendar-panel').open=false;clearTimeout(previewTimer);$('timeline-preview').hidden=true;$('archive-player').pause();clearArchiveBuffers();}
+  if(which!=='admin'&&$('backup-token')){$('backup-token').value='';$('backup-token').type='password';}
   if(which!=='sync')stopSync();$('camera-view').hidden=which!=='cameras';$('archive-view').hidden=which!=='archive';$('sync-view').hidden=which!=='sync';$('admin-view').hidden=which!=='admin';$('settings-view').hidden=which!=='settings';
   for(const [id,active] of [['show-cameras',which==='cameras'],['show-archive',which==='archive'||which==='sync'],['show-sync',which==='sync'],['show-settings',which==='settings'],['show-admin',which==='admin']]){const tab=$(id);if(active)tab.setAttribute('aria-current','page');else tab.removeAttribute('aria-current');}
   if(which==='cameras'&&cameraWasHidden&&!cameraRefreshPending)renderCameras();
@@ -1529,6 +1530,20 @@ function eventSettingsPanel(camera){
   void load();panel.addEventListener('toggle',()=>{if(panel.open)void load();});return panel;
 }
 $('event-filter').addEventListener('change',()=>{renderEvents();renderTimeline();});
+let backupRefreshPending=false;
+async function refreshBackup(){
+  if(backupRefreshPending||document.hidden||mobileArchive()||!me||me.role!=='admin'||$('admin-view').hidden||$('backup-admin').hidden)return;
+  backupRefreshPending=true;const owner=me;let data;try{data=await api('/api/settings/backup');}finally{backupRefreshPending=false;}
+  if(mobileArchive()||me!==owner||!me||me.role!=='admin'||$('admin-view').hidden||$('backup-admin').hidden)return;
+  $('backup-token-status').textContent=data.enabled?'API aktywne':'API wyłączone - utwórz token';
+  const list=$('backup-jobs');list.replaceChildren();
+  for(const job of data.jobs){const row=element('div');row.append(element('p',`${job.event_id} · ${job.protocol.toUpperCase()} · ${job.status} · ${job.files} plików · ${(job.bytes/1048576).toFixed(1)} MiB · ${job.active_transfers} transferów · ${(job.read_bps*8/1e6).toFixed(1)} Mb/s odczytu`));row.append(element('p',`${job.start} - ${job.end}${job.error?' · '+job.error:''}`));if(['queued','running','retrying','waiting'].includes(job.status)){const cancel=element('button','Anuluj');cancel.type='button';cancel.addEventListener('click',async()=>{if(!window.confirm('Anulować zlecenie? Wysłane pliki pozostaną na serwerze.'))return;try{await api('/api/settings/backup/'+job.job_id,'DELETE');await refreshBackup();}catch(e){notify(e.message,'error');}});row.append(cancel);}list.append(row);}
+}
+setInterval(()=>{if(!mobileArchive()&&!document.hidden&&me?.role==='admin'&&!$('admin-view').hidden&&!$('backup-admin').hidden)void refreshBackup().catch(()=>{});},2000);
+$('backup-refresh')?.addEventListener('click',()=>refreshBackup().catch(e=>notify(e.message,'error')));
+$('backup-token-create')?.addEventListener('click',async()=>{if(!window.confirm('Utworzyć token? Poprzedni token zostanie unieważniony.'))return;try{const data=await api('/api/settings/backup/token','POST',{});$('backup-token').value=data.token;$('backup-token').type='password';await refreshBackup();}catch(e){notify(e.message,'error');}});
+$('backup-token-revoke')?.addEventListener('click',async()=>{if(!window.confirm('Unieważnić token? Przyjęte zlecenia będą kontynuowane.'))return;try{await api('/api/settings/backup/token','DELETE');$('backup-token').value='';await refreshBackup();}catch(e){notify(e.message,'error');}});
+$('backup-token-show')?.addEventListener('click',()=>{$('backup-token').type=$('backup-token').type==='password'?'text':'password';});
 $('event-token-create').addEventListener('click',async()=>{if(!window.confirm('Utworzenie tokenu unieważni poprzedni. Kontynuować?'))return;try{const result=await api('/api/integrations/events/token','POST',{});$('event-token').value=result.token;notify('Token pokazany tylko teraz. Skopiuj go w bezpieczne miejsce.');}catch(error){notify(error.message,'error');}});
 $('event-token-revoke').addEventListener('click',async()=>{if(!window.confirm('Unieważnić token zdarzeń?'))return;try{await api('/api/integrations/events/token','DELETE');$('event-token').value='';notify('Token unieważniony.');}catch(error){notify(error.message,'error');}});
 let previewTimer=null;
@@ -1776,7 +1791,9 @@ const adminSections=['overview','cameras','users','storage','network','integrati
 function selectAdminSection(section){
   if(!adminSections.includes(section))return;
   const changed=activeAdminSection!==section;activeAdminSection=section;
-  for(const panel of document.querySelectorAll('[data-admin-section]'))panel.hidden=panel.dataset.adminSection!==section;
+  for(const panel of document.querySelectorAll('[data-admin-section]'))panel.hidden=panel.dataset.adminSection!==section||(panel.id==='backup-admin'&&mobileArchive());
+  if(section==='integrations'&&!mobileArchive())void refreshBackup().catch(e=>notify(e.message,'error'));
+  else if($('backup-token')){$('backup-token').value='';$('backup-token').type='password';}
   for(const name of adminSections){const button=$('admin-tab-'+name);if(name===section)button.setAttribute('aria-current','page');else button.removeAttribute('aria-current');}
   if(changed&&statisticsSectionVisible())void refreshCameraStatistics(adminRefreshGeneration);
 }

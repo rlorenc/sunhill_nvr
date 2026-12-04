@@ -13,7 +13,7 @@ from .lifecycle import ENABLED
 SERVICES = (
     'nginx.service', 'sunhill-activity.service', 'sunhill-web.service', 'sunhill-media.service',
     'sunhill-live-proxy.service', 'sunhill-go2rtc.service',
-    'sunhill-export.service', 'sunhill-index.service', 'sunhill-recorder.service',
+    'sunhill-export.service','sunhill-backup.service', 'sunhill-index.service', 'sunhill-recorder.service',
     'sunhill-health.service', 'sunhill-stream-health.service', 'sunhill-clock.service',
     'sunhill-retention.service', 'sunhill-retention-preview.service',
     'sunhill-controller.timer', 'sunhill-upgrade-apply.timer',

@@ -216,6 +216,7 @@ def main(argv=None) -> int:
     sub.add_parser('renew-setup')
     migration=sub.add_parser('migrate');migration.add_argument('--rtsp-only',action='store_true')
     worker=sub.add_parser('export-worker');worker.add_argument('--once',action='store_true')
+    backup_worker=sub.add_parser('backup-worker');backup_worker.add_argument('--once',action='store_true')
     index=sub.add_parser('index-worker');index.add_argument('--once',action='store_true')
     health=sub.add_parser('health-worker');health.add_argument('--once',action='store_true')
     clock=sub.add_parser('clock-worker');clock.add_argument('--once',action='store_true')
@@ -248,7 +249,10 @@ def main(argv=None) -> int:
     if args.command=='renew-setup':
         with contextlib.closing(database.open_db(config.database)) as db:print(security.issue_setup_token(db))
         return 0
-    if args.command=='migrate':migrate_database(config,rtsp_only=args.rtsp_only);return 0
+    if args.command=='migrate':
+        try:import cryptography,paramiko
+        except ImportError:raise RuntimeError('Install python3-cryptography and python3-paramiko before upgrading to 2.0.0') from None
+        migrate_database(config,rtsp_only=args.rtsp_only);return 0
     if args.command=='verify-rtsp-recorders':
         from . import stream_health
         with contextlib.closing(database.open_db(config.database)) as db:
@@ -278,6 +282,9 @@ def main(argv=None) -> int:
                     print('Potwierdzona wersja firmware: '+verified['FirmwareVersion']);return 0
         print('Kamera potwierdziła upload. Sprawdź wersję firmware po restarcie; nie ponawiaj automatycznie.');return 0
     if args.command=='export-worker':export_loop(config,once=args.once);return 0
+    if args.command=='backup-worker':
+        from . import backup
+        backup.loop(config,once=args.once);return 0
     if args.command=='index-worker':
         next_full=[0.0]
         from . import index_control

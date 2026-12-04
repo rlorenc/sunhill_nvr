@@ -1,5 +1,12 @@
 # Wymagania Sunhill NVR
 
+## 2.0.0 - kandydat instalacyjny (baza 1d8fd05)
+
+- Na decyzję użytkownika: HA definiuje kamery, bezwzględny przedział czasu i poświadczenia/cel FTP, FTPS lub SFTP per zadanie. NVR wysyła oryginalne opublikowane MP4, także przyszłe segmenty, przez niezależny worker z trwałą kolejką SQLite (migracja 17). Brak globalnego limitu Mb/s; do czterech równoległych transferów. Brak S3, transkodowania i lokalnych kopii MP4.
+- Dedykowany token Bearer przez HTTPS, generowany/unieważniany w desktopowej administracji; szyfrowanie poświadczeń Fernet z osobnym kluczem 0600, usuwanie pola po zakończeniu. FTP nieszyfrowany; FTPS weryfikuje certyfikat, SFTP weryfikuje przypięty odcisk klucza. Dedykowane API `recordings-range` usunięte, pozostałe API i odtwarzanie zachowane. Mobile bez nowych żądań i kontrolek.
+- Zlecenia idempotentne, ponawiane po restarcie, ochrona oczekujących nagrań przed retencją z awaryjnym pierwszeństwem zapisu, manifest luk i lokalnych SHA256, kontrola zdalnego rozmiaru, powiadomienia `sunhill_nvr`. Anulowanie nie usuwa przesłanych plików. Nie ma osobnego endpointu testu połączenia. [Kontrakt i HA](docs/backup-api.md).
+- Odbiór lokalny: 100 testów celowanych Python (6 kolejka/API, 4 transport, 11 baza, 26 zdrowie, 22 workery, 5 jednostki, 18 aktualizacja, 7 monitor usług, 1 usunięte API), FTP oraz oba tryby FTPS na lokalnym serwerze testowym, dotychczasowe testy JS. Brak Paramiko w środowisku testowym: nie wykonano połączenia SFTP. Brak pełnego odbioru systemd, HA, przeglądarki nowego panelu, CI Ubuntu 26.04, pełnej regresji i pomiaru pod obciążeniem produkcyjnym. Dotychczasowe 80 statusów K/C/N bez zmian; nowy moduł pozostaje kandydatem. Brak publikacji zdalnej.
+
 Decyzja użytkownika (1.4.8, poz. 48, 52–55, 57): montaż wielokamerowy tylko w desktopowym archiwum wielu kamer, z ciągłą osią czasu i jednym eksportem MP4. Mobile pozostaje ograniczone do szybkiego przeglądania kamer i archiwum.
 
 Decyzja użytkownika (1.3.0): cztery wydania zgodnie z [roadmapą 1.3](docs/roadmap-1.3.md). Rozszerzyć ochronę nagrań i diagnostykę strumieni; wykonać wszystkie prace jakościowe wskazane w kolejce. Pozostałe propozycje funkcjonalne poza zakresem. Zasada RTSP-only i camera-native pozostaje.

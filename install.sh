@@ -18,6 +18,10 @@ if [[ "${1:-}" == --update ]]; then
     if (( check_only || retry_incomplete )) || [[ $# -gt 2 ]]; then printf 'Usage: %s --update [RELEASE.tar.gz]\n' "$0" >&2; exit 1; fi
     source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
     shift
+    if ! /usr/bin/python3 -c "import cryptography, paramiko"; then
+        printf "%s\n" "Install backup dependencies first: apt-get install -y python3-cryptography python3-paramiko" >&2
+        exit 1
+    fi
     exec /usr/bin/python3 -u "$source_dir/scripts/update_cli.py" "$@"
 fi
 host=${1:-}
@@ -237,7 +241,7 @@ fi
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
 package_install_started=1
-packages=(python3 gunicorn ffmpeg openssl nginx curl util-linux tzdata ca-certificates liblz4-1)
+packages=(python3 python3-cryptography python3-paramiko gunicorn ffmpeg openssl nginx curl util-linux tzdata ca-certificates liblz4-1)
 apt-get install -y "${packages[@]}"
 validate_executable_dependencies /usr/bin/python3 /usr/bin/gunicorn /usr/bin/ffmpeg /usr/bin/ffprobe \
     /usr/bin/openssl /usr/sbin/nginx /usr/bin/findmnt /usr/bin/systemctl \
@@ -342,7 +346,7 @@ nginx -t
 PYTHONPATH=/opt/sunhill-nvr/recovery/app /usr/bin/python3 -c 'from sunhill_nvr.upgrade_admin import context; context()'
 systemctl daemon-reload
 start_initial_services
-systemctl enable --now sunhill-activity.service sunhill-web.service sunhill-media.service sunhill-live-proxy.service sunhill-export.service \
+systemctl enable --now sunhill-activity.service sunhill-web.service sunhill-media.service sunhill-live-proxy.service sunhill-export.service sunhill-backup.service \
     sunhill-index.service sunhill-recorder.service sunhill-health.service sunhill-stream-health.service sunhill-clock.service sunhill-retention.service sunhill-retention-preview.service \
     sunhill-controller.timer sunhill-upgrade-ready.service sunhill-upgrade-apply.timer
 systemctl enable --now nginx

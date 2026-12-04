@@ -159,7 +159,7 @@ Tryby naprawcze i migracja mechanizmu recovery są opisane w [dokumentacji aktua
 | --- | --- |
 | [Magazyn i TLS](docs/storage-and-tls.md) | Konfiguracja dysków, ścieżek i dostępu HTTPS |
 | [Home Assistant](docs/home-assistant.md) | Zdarzenia, powiadomienia i przykładowe automatyzacje |
-| [API oryginalnych nagrań](docs/raw-recordings-api.md) | Zakres czasu, luki i pobieranie MP4 do zewnętrznych skryptów |
+| [API kopii zewnętrznych](docs/backup-api.md) | Zlecenia HA, wysyłka FTP/FTPS/SFTP, kolejka i manifest |
 | [Aktualizacje i recovery](docs/releasing.md) | Wydania, kopie, migracje i odzyskiwanie |
 | [Analiza i odbiór 1.1.0](docs/analytics-1.1.0.md) | Dokument historyczny 1.1.x; lokalne modele wycofane w 1.2.0 |
 | [Historia zmian](CHANGELOG.md) | Zmiany w kolejnych wersjach |

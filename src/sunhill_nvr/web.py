@@ -21,7 +21,7 @@ import secrets
 from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
-from . import security,database,workers,archive_time
+from . import security,database,workers,archive_time,backup
 from .media_layout import validate_media_layout,nested_auxiliary
 from .cameras import Camera, validate, with_credentials
 from . import camera_discovery,player_assets,camera_statistics,camera_control,camera_settings,camera_events,live_workspace,camera_reboot,motion_search,object_analytics,onvif_capabilities,camera_firmware
@@ -208,6 +208,36 @@ class Application:
             except (OSError,ValueError,http.client.HTTPException):
                 raise APIError('503 Service Unavailable','Odtwarzacz bramki chwilowo niedostępny')
             return '200 OK',data,[]
+        backup_match=re.fullmatch(r'/api/v1/backup(?:/([a-f0-9]{32}))?',url)
+        if backup_match:
+            # This token grants authority to export any selected recording to an
+            # arbitrary permitted network host. Never accept it over LAN HTTP.
+            if not self.request_origin(environ).startswith('https://'):
+                raise APIError('403 Forbidden','Kopia zewnętrzna wymaga HTTPS')
+            auth=environ.get('HTTP_AUTHORIZATION','')
+            if not backup.token_valid(db,auth):raise APIError('401 Unauthorized','Nieprawidłowy token kopii')
+            jid=backup_match.group(1)
+            if jid is None and method=='POST':
+                try:
+                    # Coordinate initial protection with the final retention check.
+                    from .retention import shared_archive_lock,RetentionBusy
+                    with shared_archive_lock(self.archive_lock):
+                        result=backup.enqueue(db,self.db_path,auth,self.json_body(environ))
+                    return '202 Accepted',result,[]
+                except RetentionBusy:raise APIError('503 Service Unavailable','Rotacja archiwum - ponów z tym samym event_id')
+                except PermissionError:raise APIError('401 Unauthorized','Nieprawidłowy token kopii')
+                except backup.Conflict:raise APIError('409 Conflict','Identyfikator zajęty lub kolejka pełna')
+                except (ValueError,TypeError,OverflowError):raise APIError('400 Bad Request','Nieprawidłowe zlecenie kopii')
+            if jid and method in ('GET','DELETE'):
+                if method=='DELETE':
+                    with db:
+                        db.execute('BEGIN IMMEDIATE')
+                        if not backup.token_valid(db,auth):raise APIError('401 Unauthorized','Nieprawidłowy token kopii')
+                        result=backup.cancel(db,jid,transaction=True)
+                else:result=backup.status(db,jid)
+                if result is None:raise APIError('404 Not Found','Nieznane zlecenie')
+                return '200 OK',result,[]
+            raise APIError('405 Method Not Allowed','Niedozwolona metoda')
         if url=='/api/integrations/events' and method=='POST':
             authorization=environ.get('HTTP_AUTHORIZATION','')
             if not authorization.startswith('Bearer ') or len(authorization)>135:
@@ -403,6 +433,31 @@ class Application:
                 db.execute("DELETE FROM system_settings WHERE key='event_token_hash'")
                 self.audit(db,user[0],'integration.token.revoke','integration','events')
             return '200 OK',{'ok':True},[]
+        if url=='/api/settings/backup' and method=='GET':
+            self.admin(user)
+            return '200 OK',{'enabled':bool(db.execute('SELECT 1 FROM system_settings WHERE key=?',(backup.TOKEN_KEY,)).fetchone()),'jobs':backup.listing(db)},[]
+        if url=='/api/settings/backup/token' and method in ('POST','DELETE'):
+            self.admin(user)
+            if not origin.startswith('https://'):raise APIError('403 Forbidden','Token kopii wymaga HTTPS')
+            with db:
+                db.execute('BEGIN IMMEDIATE');self.current_admin(db,token)
+                if method=='POST':
+                    new_token=secrets.token_urlsafe(32)
+                    db.execute('INSERT INTO system_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(backup.TOKEN_KEY,security.token_hash(new_token)))
+                    self.audit(db,user[0],'backup.token.rotate','integration','backup')
+                    return '201 Created',{'token':new_token},[]
+                db.execute('DELETE FROM system_settings WHERE key=?',(backup.TOKEN_KEY,))
+                self.audit(db,user[0],'backup.token.revoke','integration','backup')
+            return '200 OK',{'ok':True},[]
+        match=re.fullmatch(r'/api/settings/backup/([a-f0-9]{32})',url)
+        if match and method=='DELETE':
+            self.admin(user)
+            with db:
+                db.execute('BEGIN IMMEDIATE');self.current_admin(db,token)
+                result=backup.cancel(db,match.group(1),transaction=True)
+                self.audit(db,user[0],'backup.cancel','backup',match.group(1))
+            if result is None:raise APIError('404 Not Found','Nieznane zlecenie')
+            return '200 OK',result,[]
         if url=='/api/settings/home-assistant' and method=='GET':
             self.admin(user);data=dict(db.execute("SELECT key,value FROM system_settings WHERE key IN ('ha_url','ha_token','ha_enabled')"))
             return '200 OK',{'url':data.get('ha_url',''),'enabled':data.get('ha_enabled')=='1','token_configured':bool(data.get('ha_token'))},[]
@@ -1151,37 +1206,6 @@ class Application:
             return '200 OK',{'days':sorted(days)},[]
         # Read-only automation manifest. Reuse the export planner and the existing
         # permission-checked original-file endpoint, never expose filesystem paths.
-        match=re.fullmatch(r'/api/cameras/([1-9][0-9]{0,9})/recordings-range',url)
-        if match and method=='GET':
-            from datetime import timedelta
-            cid=int(match.group(1));self.require_download(db,user,cid)
-            params=parse_qs(environ.get('QUERY_STRING',''),keep_blank_values=True)
-            try:
-                if set(params)!={'start','end'} or any(len(v)!=1 for v in params.values()):raise ValueError()
-                start=export_service.parse_instant(params['start'][0]);end=export_service.parse_instant(params['end'][0])
-                if not 1970<=start.year<=2099 or not 1970<=end.year<=2099 or not timedelta(0)<end-start<=timedelta(days=1):raise ValueError()
-            except (ValueError,TypeError,OverflowError):raise APIError('400 Bad Request','Wymagany przedział czasu ze strefą, maksymalnie 24 h')
-            try:
-                # A consistent read snapshot, not an archive-wide lock. Each
-                # subsequent file GET rechecks ACL and file identity and locks it.
-                db.execute('BEGIN')
-                self.require_download(db,security.get_user(db,token),cid)
-                try:planned,metadata=export_service.plan(db,cid,start,end)
-                except export_service.NoRecordingsError:
-                    return '200 OK',{'camera_id':cid,'start':start.isoformat(),'end':end.isoformat(),'segments':[],
-                        'gaps':[{'start':start.isoformat(),'end':end.isoformat()}]},[]
-                segments=[]
-                for segment in planned.segments:
-                    row=db.execute('SELECT r.id,r.utc_first FROM recordings r JOIN cameras c ON r.camera=c.slug WHERE c.id=? AND r.relative_path=?',(cid,str(segment.path))).fetchone()
-                    if not row:raise export_service.ExportError('recording disappeared')
-                    rid,original_start=row
-                    segments.append({'id':rid,'start':segment.start.isoformat(),'duration':segment.duration,
-                        'offset':segment.offset,'file_start':original_start,'bytes':metadata[segment.path][0],
-                        'url':f'/api/recordings/{rid}/file?download=1'})
-                return '200 OK',{'camera_id':cid,'start':start.isoformat(),'end':end.isoformat(),'segments':segments,
-                    'gaps':[{'start':g.start.isoformat(),'end':g.end.isoformat()} for g in planned.gaps]},[]
-            except export_service.AmbiguousRecordingError:raise APIError('409 Conflict','Niejednoznaczny czas nagrania')
-            except (ValueError,OverflowError,export_service.ExportError):raise APIError('409 Conflict','Nie można bezpiecznie przygotować listy nagrań')
         match=re.fullmatch(r'/api/cameras/([1-9][0-9]{0,9})/recordings',url)
         if match and method=='GET':
             from datetime import date

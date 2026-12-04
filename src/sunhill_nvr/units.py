@@ -11,7 +11,7 @@ def systemd_path(path: Path) -> str:
     return '"'+value.replace('\\','\\\\').replace('"','\\"').replace('%','%%')+'"'
 
 def worker(name: str, command: str, config: Config, *, write_paths: tuple[Path,...], root: bool=False) -> str:
-    if name not in ('export','index','retention','retention-preview','recorder','health','stream-health','clock','activity','controller','web','media','live-proxy','go2rtc'):
+    if name not in ('export','backup','index','retention','retention-preview','recorder','health','stream-health','clock','activity','controller','web','media','live-proxy','go2rtc'):
         raise ValueError('unknown service')
     if '\n' in command or '\r' in command:raise ValueError('unsafe command')
     user='root' if root else 'sunhill'
@@ -65,6 +65,7 @@ def render(config: Config, *, rtsp_only: bool=True) -> dict[str,str]:
         ('media','/usr/bin/gunicorn --config /opt/sunhill-nvr/current/app/sunhill_nvr/gunicorn_settings.py sunhill_nvr.wsgi:application',(state,lock)),
         ('live-proxy','/usr/bin/python3 -m sunhill_nvr.live_proxy',(state,)),
         ('export',py+' export-worker',(state,lock,config.exports)),
+        ('backup',py+' backup-worker',(state,lock)),
         ('index',py+' index-worker',(state,lock,config.archive)),
         ('retention',py+' retention-worker --apply',(state,lock,config.archive)),
         ('retention-preview',py+' retention-preview-worker',(state,lock)),
@@ -78,6 +79,7 @@ def render(config: Config, *, rtsp_only: bool=True) -> dict[str,str]:
         ('go2rtc','/opt/sunhill-nvr/bin/go2rtc -config /opt/sunhill-nvr/control/current/go2rtc.json',(state,)),
     ]:
         units[f'sunhill-{name}.service']=worker(name,command,config,write_paths=paths,root=(name=='activity'))
+    units['sunhill-backup.service']=units['sunhill-backup.service'].replace('Restart=on-failure','Nice=5\nIOWeight=50\nRestart=on-failure')
     units['sunhill-go2rtc.service']=units['sunhill-go2rtc.service'].replace('ExecStart=/opt/sunhill-nvr/bin/go2rtc', 'ExecCondition=/usr/bin/test -s /opt/sunhill-nvr/control/current/go2rtc.json\nExecStart=/opt/sunhill-nvr/bin/go2rtc')
     # The privileged controller is timer-driven and must run once, not forever.
     controller=worker('controller',py+' control-rtsp-once',config,write_paths=(state,config.control_state,Path('/run')),root=True)

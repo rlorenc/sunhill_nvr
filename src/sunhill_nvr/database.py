@@ -149,6 +149,30 @@ DELETE FROM camera_motion_latest;
 16: '''
 CREATE INDEX idx_event_interval_end ON event_markers(COALESCE(ended_at,last_seen,started_at),started_at,camera_id);
 CREATE INDEX idx_event_object_recent ON event_markers(camera_id,event_type,started_at DESC) WHERE source='camera-object';
+''',
+17: '''
+CREATE TABLE backup_jobs (
+ id TEXT PRIMARY KEY, event_id TEXT NOT NULL UNIQUE, request_hash TEXT NOT NULL,
+ start TEXT NOT NULL, end TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL,
+ expires INTEGER NOT NULL, next_attempt INTEGER NOT NULL, status TEXT NOT NULL,
+ credentials BLOB, protocol TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+ error TEXT, manifest_json TEXT
+);
+CREATE INDEX idx_backup_ready ON backup_jobs(status,next_attempt,created);
+CREATE TABLE backup_cameras (job_id TEXT NOT NULL REFERENCES backup_jobs(id) ON DELETE CASCADE,
+ camera_id INTEGER NOT NULL, slug TEXT NOT NULL, PRIMARY KEY(job_id,camera_id));
+CREATE INDEX idx_backup_camera_slug ON backup_cameras(slug,job_id);
+CREATE TABLE backup_files (job_id TEXT NOT NULL REFERENCES backup_jobs(id) ON DELETE CASCADE,
+ camera_id INTEGER NOT NULL, relative_path TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL,
+ size INTEGER NOT NULL, sha256 TEXT NOT NULL, remote_path TEXT NOT NULL,
+ PRIMARY KEY(job_id,relative_path));
+CREATE TABLE backup_progress (job_id TEXT NOT NULL REFERENCES backup_jobs(id) ON DELETE CASCADE,
+ relative_path TEXT NOT NULL, bytes_read INTEGER NOT NULL, total INTEGER NOT NULL,
+ read_bps INTEGER NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(job_id,relative_path));
+CREATE TABLE backup_attempts (job_id TEXT NOT NULL REFERENCES backup_jobs(id) ON DELETE CASCADE,
+ relative_path TEXT NOT NULL, next_attempt INTEGER NOT NULL, attempts INTEGER NOT NULL,
+ PRIMARY KEY(job_id,relative_path));
+ALTER TABLE pending_notifications ADD COLUMN details_json TEXT;
 '''
 }
 

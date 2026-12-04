@@ -221,7 +221,13 @@ def retention_once(config,db,*,preview: bool=True) -> retention.RetentionResult:
             return storage_check()
         if not guard():raise WorkerError('archive mount mismatch')
         marker=identify(config.archive)
-        def is_protected(relative):return protection.is_protected(db,relative)
+        from . import backup
+        def is_protected(relative):
+            if protection.is_protected(db,relative):return True
+            if not backup.protected(db,relative):return False
+            # Manual protection is unchanged; only backup reservations yield to
+            # emergency recording space. Active uploads independently release FD.
+            return space_for(config.archive).free_for_service>recording_minimum_free(db,config)+1_000_000_000
         minimum,buffer=storage_limits(db,config)
         # Start reclaiming halfway through the buffer. The configured reserve
         # triggers rotation; it is not the emergency recorder cutoff.
