@@ -46,9 +46,7 @@ eval(code+`
   $('archive-detection-boxes').listeners.click();await flushLiveWorkspace();if(hiddenBoxes||!detectionSaved?.detection_boxes||$('live-detection-boxes').textContent!=='Ukryj ramki AI')throw new Error('detection visibility not synchronized or saved');
   workspaceOwner=null;workspaceReady=false;me={timezone:'Europe/Warsaw'};
   const originalView=view;let logoTarget=null;view=which=>{logoTarget=which;};$('brand-live').listeners.click();if(logoTarget!=='cameras')throw new Error('brand did not open Live');me=null;logoTarget=null;$('brand-live').listeners.click();if(logoTarget!==null)throw new Error('brand bypassed login');me={timezone:'Europe/Warsaw'};view=originalView;
-  api=async()=>({origin:'https://nvr.example',supported:false,pending:false,status:{state:'idle',message:''}});
-  await refreshDomain();
-  if(!$('domain-current').textContent.includes('https://nvr.example')||!$('domain-status').textContent.includes('migracji'))throw new Error('domain settings status missing');
+  if(adminSections.join(',')!=='overview,cameras,users,storage,integrations')throw new Error('admin sections not simplified');
   // Only hardware features positively confirmed by a camera are offered.
   api=async()=>({enabled:true,supported:[],status:null});
   const unknownEvents=eventSettingsPanel({id:1}),unknownBoxes=metadataSettingsPanel({id:1});
@@ -417,9 +415,8 @@ eval(code+`
   $('manage-layout-select').value='';$('manage-layout-select').listeners.change();if(!$('delete-layout').disabled)throw new Error('layout deletion enabled without selection');
   // Inventory refresh is bounded and discards stale responses. An optional
   // status endpoint failing must not prevent camera/user controls from rendering.
-  const originals=[refreshDomain,refreshTLS,refreshRotation,refreshServices,refreshUpgradeStatus];
-  refreshDomain=async()=>{throw new Error('domain offline');};refreshTLS=refreshRotation=refreshServices=async()=>{};
-  refreshUpgradeStatus=async()=>({pending:false,status:{state:'idle'}});
+  const originals=[refreshRotation,refreshServices];
+  refreshRotation=async()=>{throw new Error('rotation offline');};refreshServices=async()=>{};
   $('ha-form').elements={url:node(),enabled:node()};$('monitoring-form').elements={stale_after:node()};$('storage-form').elements={minimum:node(),buffer:node()};$('archive-form').elements={archive:node(),exports:node(),staging:node()};
   let firstInventory;let inventoryCalls=0,adminCalls=[];
   api=async url=>{adminCalls.push(url);if(url==='/api/admin/inventory'){
@@ -429,11 +426,11 @@ eval(code+`
     if(url==='/api/settings/recording')return {segment_seconds:300};
     if(url==='/api/settings/storage')return {archive:'/fixture',exports:'/exports',change_status:{message:''},minimum_free:1e10,free_buffer:5e9};
     if(url==='/api/settings/monitoring')return {stale_after:900};
-    if(url==='/api/audit')return {events:[]};throw new Error('unexpected admin endpoint '+url);};
+    throw new Error('unexpected admin endpoint '+url);};
   const staleInventory=refreshAdmin();await refreshAdmin();
   firstInventory({users:[],accounts:[],cameras:[]});await staleInventory;
-  if($('users').children[0].children[0].textContent!=='new-admin - admin'||adminCalls.length!==7)throw new Error('stale admin refresh or unbounded inventory requests');
-  if(!$('notice').textContent.includes('domain offline'))throw new Error('optional admin failure was not visible');
+  if($('users').children[0].children[0].textContent!=='new-admin - admin'||adminCalls.length!==6)throw new Error('stale admin refresh or unbounded inventory requests');
+  if(!$('notice').textContent.includes('rotation offline'))throw new Error('optional admin failure was not visible');
   const savedMe=me;me={role:'admin'};
   const statsCard=node(),statsPanel=node();statsCard.dataset.cameraId='1';statsCard.querySelector=()=>statsPanel;
   $('manage-cameras').querySelectorAll=()=>[statsCard];
@@ -458,7 +455,7 @@ eval(code+`
   await $('archive-form').listeners.submit({preventDefault(){},target:$('archive-form')});
   if(!submittedStorage||submittedStorage.staging!=='/stage')throw new Error('explicit staging lost on archive change');
   storageRequest=null;storageDirty=false;storageLocalMessage=null;
-  [refreshDomain,refreshTLS,refreshRotation,refreshServices,refreshUpgradeStatus]=originals;
+  [refreshRotation,refreshServices]=originals;
   const oldFormData=formData,oldRefreshAdmin=refreshAdmin,oldRefreshCameras=refreshCameras;let refreshedAdmin=0,refreshedCameras=0,createdCamera=false;
   formData=()=>({ip:'192.168.0.100'});refreshAdmin=async()=>{refreshedAdmin++;};refreshCameras=async()=>{refreshedCameras++;};
   api=async(url,method,data)=>{if(url==='/api/cameras'&&method==='POST'&&data.ip==='192.168.0.100')createdCamera=true;return {sub_configured:true};};

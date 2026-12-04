@@ -233,17 +233,6 @@ for service in ('sunhill-clock.service','sunhill-stream-health.service'):
     subprocess.run(['sudo','systemctl','stop',service],check=True,timeout=20)
     subprocess.run(['sudo','systemctl','start',service],check=True,timeout=20)
 
-def upload(kind,content):
-    headers={'Host':'nvr.example.com','Origin':'https://nvr.example.com','Cookie':cookie,
-             'X-CSRF-Token':csrf,'Content-Type':'application/octet-stream'}
-    connection=HTTPConnection('127.0.0.1',8080,timeout=30)
-    try:
-        connection.request('POST','/api/update-uploads/'+kind,body=content,headers=headers)
-        response=connection.getresponse();payload=response.read()
-        if response.status!=201:raise RuntimeError('update upload failed: '+str(response.status))
-        return json.loads(payload)['id']
-    finally:connection.close()
-
 def install_update(source,version,directory, *, expected_failure=False):
     import sys as _sys
     _sys.path.insert(0,str(Path('scripts').resolve()))
@@ -254,22 +243,12 @@ def install_update(source,version,directory, *, expected_failure=False):
     write_tar(package,files,version)
     subprocess.run(['sudo','install','-o','root','-g','root','-m','0644',str(package),'/opt/sunhill-nvr/updates/'+package.name],check=True)
     previous=Path('/opt/sunhill-nvr/current').resolve().name
-    request('/api/updates','POST',{'package':package.name},expected=202)
-    deadline=time.monotonic()+360
-    while time.monotonic()<deadline:
-        try:
-            result=request('/api/updates');status=result['status']['state']
-            if status in ('failed','recovery_required') and not result['pending']:
-                if expected_failure and status=='failed' and Path('/opt/sunhill-nvr/current').resolve().name==previous:return
-                raise RuntimeError('approved update failed: '+status)
-            if status=='done' and not result['pending'] and Path('/opt/sunhill-nvr/current').resolve().name==version:
-                if expected_failure:raise RuntimeError('deliberately broken update was activated')
-                return
-        except (ConnectionError,TimeoutError,OSError):pass
-        except RuntimeError as exc:
-            if 'returned 503' not in str(exc):raise
-        time.sleep(3)
-    raise RuntimeError('approved update did not finish: '+version)
+    # Since 2.0.3 updates are server operations, not web API operations.
+    result=subprocess.run(['sudo','env','PYTHONPATH=/opt/sunhill-nvr/recovery/app','/usr/bin/python3','-m','sunhill_nvr.upgrade_admin','apply','/opt/sunhill-nvr/updates/'+package.name],timeout=360)
+    active=Path('/opt/sunhill-nvr/current').resolve().name
+    if expected_failure:
+        if result.returncode==0 or active!=previous:raise RuntimeError('failed update was not rolled back')
+    elif result.returncode or active!=version:raise RuntimeError('console update failed: '+version)
 
 with tempfile.TemporaryDirectory() as temporary:
     # Upgrade fixtures must be strictly newer than the installed version.
@@ -393,7 +372,9 @@ with tempfile.TemporaryDirectory() as browser_fixture:
     finally:live.close()
 # Exercise the hostname change after approved updates, including the frozen
 # recovery helper used by an installation made from this release.
-request('/api/settings/domain','POST',{'hostname':'alternate.example.com'},expected=202)
+# Exercise the retained server-side recovery mechanism without a web endpoint.
+subprocess.run(['sudo','-u','sunhill','env','PYTHONPATH=/opt/sunhill-nvr/current/app','/usr/bin/python3','-c',
+                "from pathlib import Path; from sunhill_nvr.domain_inbox import submit; submit(Path('/opt/sunhill-nvr/data/upgrade-inbox'),'alternate.example.com',1)"],check=True,timeout=20)
 deadline=time.monotonic()+90
 while True:
     connection=HTTPConnection('127.0.0.1',8080,timeout=5)

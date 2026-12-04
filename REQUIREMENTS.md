@@ -1,5 +1,7 @@
 # Wymagania Sunhill NVR
 
+Decyzja użytkownika (2.0.3, poz. 3, 5, 8, 13, 80): HTTP lub HTTPS dla Bearer API kopii; w Integracjach pozostaje wyłącznie token kopii. Usunięcie WWW Sieć i dostęp, System, Dziennik i historii/anulowania zleceń kopii wraz z dedykowanym kodem; konfiguracja serwera i aktualizacje w konsoli, audyt wewnętrzny i monitoring zachowane.
+
 Decyzja użytkownika (2.0.2): wspólny `incident_id` dla wielu `event_id`, trwała deduplikacja fizycznych segmentów MP4 w obrębie tego samego incydentu i celu, z uwzględnieniem rezerwacji transferów w toku; osobny manifest każdego zlecenia. HA zarządza identyfikatorem incydentu.
 
 Decyzja użytkownika (2.0.1, poz. 19, 48, 52–55, 57): intuicyjny montaż desktop z powrotem do dowolnej kamery, automatyczny układ archiwum wielu kamer, doraźne powiększenie/zmniejszenie bez zapamiętywania rozmiarów. Mobile bez rozbudowy.

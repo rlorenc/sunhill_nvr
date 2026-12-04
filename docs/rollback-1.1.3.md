@@ -24,7 +24,7 @@ bash install.sh --rollback-history
 
 ## Przywrócenie
 
-W panelu WWW wybierz Administracja / Aktualizacja aplikacji / Przywracanie wersji, datę i wersję oraz potwierdź przywrócenie historycznej bazy. Dostęp tylko administratora. W konsoli root, zawsze z zachowanego katalogu 1.1.3 lub nowszego:
+Do 2.0.2 dostępny był panel WWW przywracania. Od 2.0.3 przywracanie wyłącznie w konsoli root. W konsoli root, zawsze z zachowanego katalogu 1.1.3 lub nowszego:
 
 ```bash
 bash install.sh --rollback                 # najnowszy dostępny punkt inny niż bieżąca wersja

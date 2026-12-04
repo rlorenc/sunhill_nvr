@@ -1,10 +1,10 @@
-# API kopii zewnętrznych - 2.0.2
+# API kopii zewnętrznych - 2.0.3
 
 Home Assistant wybiera kamery, bezwzględny zakres czasu i cel. NVR wysyła oryginalne zamknięte MP4 bez transkodowania i bez lokalnych kopii filmu. Nie ma globalnego limitu przepustowości; niezależna usługa `sunhill-backup.service` wykonuje maksymalnie cztery transfery równolegle. Priorytet procesora i I/O jest niższy niż zwykłych procesów, ale rzeczywistej izolacji wydajności na sprzęcie produkcyjnym jeszcze nie zmierzono.
 
 ## Uruchomienie
 
-Przed aktualizacją istniejącej instalacji: `sudo apt install python3-cryptography python3-paramiko`. Czysty instalator instaluje te zależności. W desktopowej administracji, Integracje / Kopia zewnętrzna, wygeneruj token. API wymaga HTTPS z zaufanym certyfikatem. Token ma prawo wysyłać nagrania wszystkich kamer do dopuszczalnych hostów; chronić jak hasło administratora. Nie umieszczać w logach, repozytorium lub adresie URL. Unieważnienie tokenu blokuje nowe wywołania, ale nie anuluje aktywnych zleceń. Można je anulować w administracji.
+Przed aktualizacją istniejącej instalacji: `sudo apt install python3-cryptography python3-paramiko`. Czysty instalator instaluje te zależności. W desktopowej administracji, Integracje / Kopia zewnętrzna, wygeneruj token. API akceptuje HTTP LAN i HTTPS. HTTP nie szyfruje tokenu ani poświadczeń przesyłanych przez HA; używaj tylko zaufanego LAN. HTTPS z zaufanym certyfikatem pozostaje zalecany poza izolowaną siecią. Token ma prawo wysyłać nagrania wszystkich kamer do dopuszczalnych hostów; chronić jak hasło administratora. Nie umieszczać w logach, repozytorium lub adresie URL. Unieważnienie tokenu blokuje nowe wywołania, ale nie anuluje aktywnych zleceń. Stan i anulowanie zleceń są dostępne przez API Bearer; panel zachowuje tylko zarządzanie tokenem.
 
 ## Kontrakt
 
@@ -35,7 +35,7 @@ Przed aktualizacją istniejącej instalacji: `sudo apt install python3-cryptogra
 - `start`, `end`: ISO8601 z offsetem lub Z; przedział [start,end), maksymalnie 24 h, koniec maksymalnie 24 h w przyszłości. Graniczne pliki wysyłane w całości. Nie są przycinane.
 - `destination`: `protocol` (`ftp`, `ftps`, `sftp`), `host`, `username`, `password`, `directory`; opcjonalny port. FTP 21, FTPS `tls_mode: "explicit"` (domyślny, 21) albo `"implicit"` (990). FTPS weryfikuje zaufanie i nazwę certyfikatu, szyfruje kanał danych. SFTP port 22, obowiązkowy `host_key_fingerprint` w formacie OpenSSH SHA256 (43 znaki base64 bez paddingu po prefiksie). Odcisk zweryfikować niezależnie u administratora serwera. FTP przesyła hasło i materiał bez szyfrowania; tylko zaufana sieć. Tryb pasywny. Ścieżki bez `..`, znaków sterujących i ucieczki poza katalog. Adresy loopback/link-local i inne specjalne są odrzucane, prywatne LAN są dozwolone.
 
-HTTP 202 zwraca `job_id`, `incident_id`, `event_id`, `status`, `cameras`, `start`, `end` i metryki. `files`/`bytes` oznaczają zabezpieczone pliki i ich łączny rozmiar (także współdzielone), `reused_files`/`reused_bytes` oznaczają tę część pokrycia, którą wykorzystano z rejestru innych zadań, bez nowej wysyłki. Nie są licznikami ruchu sieciowego. `GET /api/v1/backup/{job_id}` zwraca stan i manifest po zakończeniu. `DELETE /api/v1/backup/{job_id}` anuluje aktywne zadanie; nie usuwa już wysłanych plików. 400 niepoprawne dane, 401 nieprawidłowy token, 403 brak HTTPS, 404 nieznane zadanie, 409 konflikt/pełna kolejka (64 aktywne), 503 chwilowa blokada rotacji (ponowić identyczne żądanie). Nie ma endpointu samodzielnego testu połączenia; test krótkim przedziałem nagrania. Wycofano tylko dedykowane `recordings-range` z 1.4.7; odtwarzanie i zwykły eksport pozostają.
+HTTP 202 zwraca `job_id`, `incident_id`, `event_id`, `status`, `cameras`, `start`, `end` i metryki. `files`/`bytes` oznaczają zabezpieczone pliki i ich łączny rozmiar (także współdzielone), `reused_files`/`reused_bytes` oznaczają tę część pokrycia, którą wykorzystano z rejestru innych zadań, bez nowej wysyłki. Nie są licznikami ruchu sieciowego. `GET /api/v1/backup/{job_id}` zwraca stan i manifest po zakończeniu. `DELETE /api/v1/backup/{job_id}` anuluje aktywne zadanie; nie usuwa już wysłanych plików. 400 niepoprawne dane, 401 nieprawidłowy token, 404 nieznane zadanie, 409 konflikt/pełna kolejka (64 aktywne), 503 chwilowa blokada rotacji (ponowić identyczne żądanie). Nie ma endpointu samodzielnego testu połączenia; test krótkim przedziałem nagrania. Wycofano tylko dedykowane `recordings-range` z 1.4.7; odtwarzanie i zwykły eksport pozostają.
 
 ## Kolejka i wynik
 
@@ -58,7 +58,7 @@ Poświadczenia zlecenia są zaszyfrowane Fernet w SQLite; plik klucza `data/back
 `secrets.yaml` (uzupełnij prawdziwe dane i zabezpiecz plik):
 
 ```yaml
-sunhill_backup_url: https://nvr.example.com/api/v1/backup
+sunhill_backup_url: http://192.168.1.50/api/v1/backup  # przykład LAN; HTTPS także działa
 sunhill_backup_authorization: "Bearer REPLACE_WITH_NVR_TOKEN"
 sunhill_backup_host: backup.example.com
 sunhill_backup_username: sunhill
@@ -161,4 +161,4 @@ Powiadomienia korzystają z istniejącej konfiguracji wysyłania zdarzeń do HA 
 
 ## Diagnostyka
 
-`systemctl status sunhill-backup.service`, `journalctl -u sunhill-backup.service -n 100 --no-pager`. Stan w desktopowej administracji pokazuje liczbę zatwierdzonych plików/bajtów i przybliżony bieżący odczyt (nie pomiar potwierdzonego zdalnego transferu). Mobile bez nowych kontrolek i żądań. Niezależny monitoring dostępności NVR w HA nadal potrzebny.
+`systemctl status sunhill-backup.service`, `journalctl -u sunhill-backup.service -n 100 --no-pager`. GET statusu z Bearer pokazuje liczbę zatwierdzonych plików/bajtów i przybliżony bieżący odczyt (nie pomiar potwierdzonego zdalnego transferu). Panel nie odpytuje już historii zleceń. Mobile bez nowych kontrolek i żądań. Niezależny monitoring dostępności NVR w HA nadal potrzebny.

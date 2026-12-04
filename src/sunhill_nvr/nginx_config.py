@@ -33,27 +33,6 @@ def _locations(app_port: int,stream_port: int, *, client_ip: str, hostname: str,
         proxy_buffering off;
         gzip off;
     }}
-    location = /api/settings/tls {{
-        client_max_body_size 128k;
-        proxy_pass http://127.0.0.1:{app_port};
-        proxy_set_header Host $host;
-        proxy_set_header Origin $http_origin;
-        proxy_set_header X-Forwarded-Proto {forwarded_proto};
-        proxy_set_header X-Sunhill-LAN-Origin {lan_origin};
-        proxy_set_header X-Sunhill-Client-IP {client_ip};
-        proxy_buffering off;
-    }}
-    location ~ ^/api/update-uploads/(archive|signature)$ {{
-        client_max_body_size 201m;
-        proxy_request_buffering off;
-        proxy_pass http://127.0.0.1:{app_port};
-        proxy_set_header Host $host;
-        proxy_set_header Origin $http_origin;
-        proxy_set_header X-Forwarded-Proto {forwarded_proto};
-        proxy_set_header X-Sunhill-LAN-Origin {lan_origin};
-        proxy_set_header X-Sunhill-Client-IP {client_ip};
-        proxy_read_timeout 1800s;
-    }}
     location ~ "^/api/cameras/[1-9][0-9]{{0,9}}/firmware$" {{
         client_max_body_size 128m;
         proxy_request_buffering off;

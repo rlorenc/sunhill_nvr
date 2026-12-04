@@ -190,14 +190,21 @@ class BackupTests(unittest.TestCase):
     j2=self.incident('event-2');self.process(j2);self.process(j2)
     first=backup.status(self.db,j1)['manifest']['files'][0];second=backup.status(self.db,j2)['manifest']['files'][0]
     self.assertNotEqual(first['segment_id'],second['segment_id']);self.assertNotEqual(first['remote_path'],second['remote_path']);self.assertEqual(backup.status(self.db,j2)['reused_files'],0)
- def test_https_bearer_wsgi(self):
+ def test_http_and_https_bearer_wsgi(self):
     app=Application(self.db_path,self.root,self.base/'exports',allowed_origin='https://nvr.example',archive_lock=self.config.archive_lock,trust_client_header=True)
     def call(path,method='POST',data=None,auth=self.auth,extra=None):
         raw=json.dumps(data).encode() if data is not None else b'';env={'PATH_INFO':path,'REQUEST_METHOD':method,'CONTENT_LENGTH':str(len(raw)),'CONTENT_TYPE':'application/json','wsgi.input':io.BytesIO(raw),'REMOTE_ADDR':'127.0.0.1','HTTP_AUTHORIZATION':auth}
         env.update(extra or {});response={};body=b''.join(app(env,lambda status,headers:response.update(status=status)))
         return response['status'],json.loads(body)
-    self.assertEqual(call('/api/v1/backup',data=self.data,auth='')[0],'401 Unauthorized')
-    self.assertEqual(call('/api/v1/backup',data=self.data,extra={'HTTP_X_SUNHILL_LAN_ORIGIN':'http://192.168.1.1','HTTP_X_SUNHILL_CLIENT_IP':'192.168.1.2','HTTP_HOST':'192.168.1.1'})[0],'403 Forbidden')
-    code,result=call('/api/v1/backup',data=self.data);self.assertEqual(code,'202 Accepted');jid=result['job_id'];self.assertNotIn('VERY-SECRET-PASSWORD',json.dumps(result));self.assertEqual(call('/api/v1/backup/'+jid,'GET')[1]['status'],'queued');self.assertEqual(call('/api/v1/backup/'+jid,'DELETE')[1]['status'],'cancelled')
+    lan={'HTTP_X_SUNHILL_LAN_ORIGIN':'http://192.168.1.1','HTTP_X_SUNHILL_CLIENT_IP':'192.168.1.2','HTTP_HOST':'192.168.1.1'}
+    for extra in ({},lan):
+        self.assertEqual(call('/api/v1/backup',data=self.data,auth='',extra=extra)[0],'401 Unauthorized')
+        self.assertEqual(call('/api/v1/backup',data=self.data,auth='Bearer invalid',extra=extra)[0],'401 Unauthorized')
+    code,result=call('/api/v1/backup',data=self.data,extra=lan);self.assertEqual(code,'202 Accepted');jid=result['job_id'];self.assertNotIn('VERY-SECRET-PASSWORD',json.dumps(result))
+    self.assertEqual(call('/api/v1/backup',data=self.data)[1]['job_id'],jid)
+    for extra in ({},lan):
+        self.assertEqual(call('/api/v1/backup/'+jid,'GET',extra=extra)[1]['status'],'queued')
+        self.assertEqual(call('/api/v1/backup/'+jid,'DELETE',auth='',extra=extra)[0],'401 Unauthorized')
+    self.assertEqual(call('/api/v1/backup/'+jid,'DELETE',extra=lan)[1]['status'],'cancelled')
 
 if __name__=='__main__':unittest.main()

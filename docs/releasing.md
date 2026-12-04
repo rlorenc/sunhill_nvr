@@ -30,7 +30,7 @@ Plik musi być zwykłym plikiem należącym do root, bez zapisu dla grupy i inny
 install -o root -g root -m 0644 /tmp/sunhill-nvr-0.2.1.tar.gz /opt/sunhill-nvr/updates/
 ```
 
-Następnie wybierz paczkę w panelu administratora. Wydania nie są pobierane ani instalowane automatycznie. Nie pozwalamy aplikacji WWW wgrać dowolnego wykonywanego jako root kodu bez zatwierdzenia root. Aktualizator kontroluje wersję, manifest i ścieżki, a następnie korzysta z dotychczasowego mechanizmu maintenance, kopii konfiguracji i bazy, migracji, kontroli gotowości oraz rollbacku. Aktualizacja aplikacji nie zmienia automatycznie systemowego kontraktu recovery. Dotychczasowe funkcje podpisanych wydań pozostają w kodzie jako opcjonalna ścieżka historyczna, ale nie są wymagane w 0.2.0.
+Do 2.0.2 można było następnie wybrać paczkę w panelu administratora. Od 2.0.3 aktualizacje wyłącznie z konsoli root (`bash install.sh --update`). Wydania nie są pobierane ani instalowane automatycznie. Nie pozwalamy aplikacji WWW wgrać dowolnego wykonywanego jako root kodu bez zatwierdzenia root. Aktualizator kontroluje wersję, manifest i ścieżki, a następnie korzysta z dotychczasowego mechanizmu maintenance, kopii konfiguracji i bazy, migracji, kontroli gotowości oraz rollbacku. Aktualizacja aplikacji nie zmienia automatycznie systemowego kontraktu recovery. Dotychczasowe funkcje podpisanych wydań pozostają w kodzie jako opcjonalna ścieżka historyczna, ale nie są wymagane w 0.2.0.
 
 Odbiór rzeczywistego rollbacku, FTP w trakcie maintenance i migracji zbioru nazw jednostek recovery pozostaje otwarty. Instalacja 0.2.1 nie migruje automatycznie starego rozproszonego układu /etc i /var/lib. Testuj na izolowanej VM ze snapshotem.
 

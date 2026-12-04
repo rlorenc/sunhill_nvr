@@ -345,32 +345,6 @@ class WebTests(unittest.TestCase):
     self.assertEqual(self.app.websocket_origin,'wss://nvr.example')
     response,_=self.call('/api/login','POST',{'username':'admin','password':'password-for-tests'})
     self.assertEqual(response['status'],'200 OK')
- def test_domain_change_requires_admin_and_csrf_and_queues_once(self):
-    from unittest.mock import patch
-    inbox=self.file.parent/'upgrade-inbox';inbox.mkdir(mode=0o700)
-    cookie,csrf=self.login()
-    response,body=self.call('/api/settings/domain',cookie=cookie)
-    self.assertEqual(response['status'],'200 OK');self.assertEqual(json.loads(body)['origin'],'https://nvr.example')
-    self.assertEqual(self.call('/api/settings/domain','POST',{'hostname':'new.example.com'},cookie)[0]['status'],'403 Forbidden')
-    with patch('sunhill_nvr.domain_inbox.recovery_available',return_value=False):
-        self.assertEqual(self.call('/api/settings/domain','POST',{'hostname':'new.example.com'},cookie,csrf)[0]['status'],'503 Service Unavailable')
-    self.app.domain_status=self.file.parent/'domain-status.json'
-    self.app.domain_status.write_text(json.dumps({'state':'applying','message':'changing','updated':1}))
-    with patch('sunhill_nvr.domain_inbox.recovery_available',return_value=True):
-        self.assertEqual(self.call('/api/settings/domain','POST',{'hostname':'new.example.com'},cookie,csrf)[0]['status'],'409 Conflict')
-    self.app.domain_status.unlink()
-    with patch('sunhill_nvr.domain_inbox.recovery_available',return_value=True):
-        self.assertEqual(self.call('/api/settings/domain','POST',{'hostname':'nvr.example'},cookie,csrf)[0]['status'],'400 Bad Request')
-        self.assertEqual(self.call('/api/settings/domain','POST',{'hostname':'bad;host'},cookie,csrf)[0]['status'],'400 Bad Request')
-        self.assertEqual(self.call('/api/settings/domain','POST',{'hostname':'NEW.example.com'},cookie,csrf)[0]['status'],'202 Accepted')
-    self.assertEqual(json.loads((inbox/'domain-request.json').read_text())['hostname'],'new.example.com')
-    with patch('sunhill_nvr.domain_inbox.recovery_available',return_value=True):
-        self.assertEqual(self.call('/api/settings/domain','POST',{'hostname':'other.example.com'},cookie,csrf)[0]['status'],'409 Conflict')
-    db=database.open_db(self.file);security.create_user(db,'viewer','password-for-tests','viewer');db.close()
-    response,body=self.call('/api/login','POST',{'username':'viewer','password':'password-for-tests'})
-    viewer=next(v for k,v in response['headers'] if k=='Set-Cookie' and v.startswith('sunhill_session=')).split(';')[0]
-    self.assertEqual(self.call('/api/settings/domain',cookie=viewer)[0]['status'],'403 Forbidden')
-    self.assertEqual(self.call('/api/settings/domain','POST',{'hostname':'third.example.com'},viewer,json.loads(body)['csrf'])[0]['status'],'403 Forbidden')
  def test_setup_requires_one_time_console_token_and_expected_origin(self):
     from sunhill_nvr.cli import initialize_setup
     from sunhill_nvr.config import parse
@@ -973,21 +947,6 @@ class WebTests(unittest.TestCase):
     with patch.object(self.app,'json_body',side_effect=revoke):
         self.assertEqual(self.call('/api/rotation/previews','POST',{},cookie,csrf)[0]['status'],'403 Forbidden')
     db=database.open_db(self.file);self.assertEqual(db.execute('SELECT count(*) FROM rotation_preview_jobs').fetchone()[0],0);db.close()
- def test_tls_request_is_admin_only_private_and_never_echoes_the_key(self):
-    inbox=self.file.parent/'upgrade-inbox';inbox.mkdir(mode=0o700)
-    cookie,csrf=self.login()
-    r,_=self.call('/api/settings/tls','POST',{'certificate':'cert','key':'private'},cookie)
-    self.assertEqual(r['status'],'403 Forbidden')
-    r,body=self.call('/api/settings/tls','POST',{'certificate':'cert','key':'private'},cookie,csrf)
-    self.assertEqual(r['status'],'202 Accepted');self.assertNotIn(b'private',body)
-    r,body=self.call('/api/settings/tls',cookie=cookie)
-    self.assertEqual(r['status'],'200 OK');self.assertTrue(json.loads(body)['pending']);self.assertNotIn(b'private',body)
-    self.assertEqual(self.call('/api/settings/tls','POST',{'certificate':'cert','key':'private'},cookie,csrf)[0]['status'],'409 Conflict')
-    db=database.open_db(self.file);security.create_user(db,'viewer','viewer-test-password','viewer')
-    session=security.authenticate(db,'viewer','viewer-test-password','other-client');db.close()
-    viewer='sunhill_session='+session.token
-    self.assertEqual(self.call('/api/settings/tls',cookie=viewer)[0]['status'],'403 Forbidden')
-    self.assertEqual(self.call('/api/settings/tls','POST',{'certificate':'cert','key':'private'},viewer,session.csrf)[0]['status'],'403 Forbidden')
  def test_storage_noop_normalizes_and_does_not_queue(self):
     self.app.staging_root=Path(self.temp.name)/'stage'
     self.app.upgrade_inbox.mkdir(mode=0o700);cookie,csrf=self.login()
@@ -1051,6 +1010,27 @@ class WebTests(unittest.TestCase):
     db=database.open_db(self.file);security.create_user(db,'viewer','viewer-test-password','viewer')
     session=security.authenticate(db,'viewer','viewer-test-password','other-client');db.close()
     self.assertEqual(self.call('/api/settings/storage/archive','POST',{'archive':'/home/store/new'},'sunhill_session='+session.token,session.csrf)[0]['status'],'403 Forbidden')
+ def test_removed_admin_routes_and_token_only_backup_panel(self):
+    self.app.upgrade_inbox.mkdir(mode=0o700)
+    cookie,csrf=self.login()
+    for path in ('/api/settings/domain','/api/settings/tls','/api/updates','/api/audit'):
+        self.assertEqual(self.call(path,cookie=cookie)[0]['status'],'404 Not Found',path)
+    for path in ('/api/settings/domain','/api/settings/tls','/api/updates','/api/update-uploads/archive'):
+        self.assertEqual(self.call(path,'POST',{},cookie,csrf)[0]['status'],'404 Not Found',path)
+    self.assertEqual(self.call('/api/update-uploads/archive/'+'a'*32,'DELETE',None,cookie,csrf)[0]['status'],'404 Not Found')
+    self.assertEqual(self.call('/api/settings/backup/'+'a'*32,'DELETE',None,cookie,csrf)[0]['status'],'404 Not Found')
+    self.assertEqual(list(self.app.upgrade_inbox.iterdir()),[])
+    html=self.call('/')[1].decode()
+    for marker in ('admin-tab-network','admin-tab-system','admin-tab-audit','backup-jobs','backup-refresh'):
+        self.assertNotIn(marker,html)
+    self.assertIn('backup-token-create',html)
+    self.assertEqual(json.loads(self.call('/api/settings/backup',cookie=cookie)[1]),{'enabled':False})
+    self.assertEqual(self.call('/api/settings/backup/token','POST',{},cookie)[0]['status'],'403 Forbidden')
+    result,body=self.call('/api/settings/backup/token','POST',{},cookie,csrf)
+    self.assertEqual(result['status'],'201 Created');self.assertTrue(json.loads(body)['token'])
+    self.assertEqual(json.loads(self.call('/api/settings/backup',cookie=cookie)[1]),{'enabled':True})
+    self.assertEqual(self.call('/api/settings/backup/token','DELETE',None,cookie,csrf)[0]['status'],'200 OK')
+    self.assertEqual(json.loads(self.call('/api/settings/backup',cookie=cookie)[1]),{'enabled':False})
  def test_version_visible_and_media_paths_queued_without_signing_key(self):
     from sunhill_nvr import __version__
     self.assertIn(('v'+__version__).encode(),self.call('/')[1])
@@ -1062,57 +1042,6 @@ class WebTests(unittest.TestCase):
     self.assertEqual(self.call('/api/settings/storage/archive','POST',data,cookie,csrf)[0]['status'],'202 Accepted')
     request=json.loads((self.app.upgrade_inbox/'storage-request.json').read_text())
     self.assertEqual(request['archive'],data['archive']);self.assertEqual(request['exports'],data['exports'])
- def test_approved_update_endpoint_does_not_require_signing_key(self):
-    from sunhill_nvr import approved_update
-    from unittest.mock import patch
-    self.app.upgrade_inbox.mkdir(mode=0o700);self.app.upgrade_public_key=Path(self.temp.name)/'nonexistent-key'
-    cookie,csrf=self.login()
-    package='sunhill-nvr-0.2.1.tar.gz'
-    with patch.object(approved_update,'available',return_value=[package]):
-        self.assertEqual(self.call('/api/updates','POST',{'package':package},cookie)[0]['status'],'403 Forbidden')
-        self.assertEqual(self.call('/api/updates','POST',{'package':'../invalid.tar.gz'},cookie,csrf)[0]['status'],'400 Bad Request')
-        self.assertEqual(self.call('/api/updates','POST',{'package':package},cookie,csrf)[0]['status'],'202 Accepted')
-        data=json.loads(self.call('/api/updates',cookie=cookie)[1]);self.assertFalse(data['key_configured']);self.assertTrue(data['pending']);self.assertIn(package,data['packages'])
- def test_rollback_endpoint_requires_confirmation_and_admin(self):
-    from sunhill_nvr import rollback_history,__version__
-    from unittest.mock import patch
-    self.app.upgrade_inbox.mkdir(mode=0o700);cookie,csrf=self.login()
-    row={'id':'a'*32,'version':'1.0.2','replaced_by':__version__,'created':1}
-    data={'restore_point':row['id'],'expected':__version__,'confirm':True}
-    with patch.object(rollback_history,'read',return_value=[row]):
-        self.assertEqual(json.loads(self.call('/api/updates',cookie=cookie)[1])['restore_points'],[row])
-        self.assertEqual(self.call('/api/updates','POST',data,cookie)[0]['status'],'403 Forbidden')
-        self.assertEqual(self.call('/api/updates','POST',{**data,'confirm':False},cookie,csrf)[0]['status'],'409 Conflict')
-        self.assertEqual(self.call('/api/updates','POST',{**data,'expected':'0.0.1'},cookie,csrf)[0]['status'],'409 Conflict')
-        self.assertEqual(self.call('/api/updates','POST',data,cookie,csrf)[0]['status'],'202 Accepted')
-        self.assertTrue(json.loads(self.call('/api/updates',cookie=cookie)[1])['pending'])
-        self.assertEqual(self.call('/api/updates','POST',data,cookie,csrf)[0]['status'],'409 Conflict')
- def test_update_upload_requires_admin_and_csrf_and_queues_a_pair(self):
-    self.app.upgrade_inbox.mkdir(mode=0o700);self.app.upgrade_public_key=Path(self.temp.name)/'public.pem';self.app.upgrade_public_key.write_text('test-key')
-    cookie,csrf=self.login()
-    upload=lambda kind,data,csrf_value: self.call('/api/update-uploads/'+kind,'POST',cookie=cookie,csrf=csrf_value,extra={'CONTENT_LENGTH':str(len(data)),'CONTENT_TYPE':'application/octet-stream','wsgi.input':io.BytesIO(data)})
-    self.assertEqual(upload('archive',b'archive','')[0]['status'],'403 Forbidden')
-    r,body=upload('archive',b'archive',csrf);self.assertEqual(r['status'],'201 Created');archive=json.loads(body)['id']
-    r,body=upload('signature',b'signature',csrf);self.assertEqual(r['status'],'201 Created');signature=json.loads(body)['id']
-    r,_=self.call('/api/updates','POST',{'archive':archive,'signature':signature},cookie,csrf);self.assertEqual(r['status'],'202 Accepted')
-    r,body=self.call('/api/updates',cookie=cookie);self.assertTrue(json.loads(body)['pending']);self.assertTrue(json.loads(body)['key_configured'])
-    r,_=self.call(f'/api/update-uploads/archive/{archive}','DELETE',None,cookie,csrf);self.assertEqual(r['status'],'409 Conflict')
- def test_update_request_reports_busy_upload_lock(self):
-    from sunhill_nvr import upgrade_inbox
-    self.app.upgrade_inbox.mkdir(mode=0o700);self.app.upgrade_public_key=Path(self.temp.name)/'public.pem';self.app.upgrade_public_key.write_text('test-key')
-    cookie,csrf=self.login()
-    with upgrade_inbox._upload_lock(self.app.upgrade_inbox):
-        result,_=self.call('/api/updates','POST',{'archive':'a'*32,'signature':'b'*32},cookie,csrf)
-    self.assertEqual(result['status'],'409 Conflict')
- def test_viewer_cannot_inspect_or_upload_updates(self):
-    cookie,csrf=self.login()
-    self.call('/api/users','POST',{'username':'viewer','password':'viewer-password-123','role':'viewer'},cookie,csrf)
-    response,body=self.call('/api/login','POST',{'username':'viewer','password':'viewer-password-123'},extra={'REMOTE_ADDR':'192.0.2.2'})
-    viewer_cookie=next(v for k,v in response['headers'] if k=='Set-Cookie' and v.startswith('sunhill_session=')).split(';')[0]
-    viewer_csrf=json.loads(body)['csrf']
-    self.assertEqual(self.call('/api/updates',cookie=viewer_cookie)[0]['status'],'403 Forbidden')
-    response,_=self.call('/api/update-uploads/archive','POST',cookie=viewer_cookie,csrf=viewer_csrf,extra={'CONTENT_LENGTH':'3','wsgi.input':io.BytesIO(b'zip')})
-    self.assertEqual(response['status'],'403 Forbidden')
  def test_export_preview_queue_and_access_control(self):
     cookie,csrf=self.login()
     r,body=self.call('/api/cameras','POST',{'slug':'brama','name':'Brama','main_url':'rtsp://x/test'},cookie,csrf);cid=json.loads(body)['id']
@@ -1260,11 +1189,14 @@ class WebTests(unittest.TestCase):
     r,b=self.call(url,cookie=vcookie,extra={'QUERY_STRING':'before='+data['next_cursor']});self.assertEqual(len(json.loads(b)['recordings']),4)
     db=database.open_db(self.file);db.execute('UPDATE camera_permissions SET may_download=0 WHERE user_id=?',(viewer,));db.commit();db.close()
     self.assertEqual(json.loads(self.call(url,cookie=vcookie)[1])['recordings'],[])
- def test_layout_and_audit_endpoints(self):
+ def test_layout_and_internal_audit(self):
     cookie,csrf=self.login();_,body=self.call('/api/cameras','POST',{'slug':'cam','name':'Cam','main_url':'rtsp://x/test'},cookie,csrf);cid=json.loads(body)['id']
     r,body=self.call('/api/layouts','POST',{'name':'Brama','cameras':[cid]},cookie,csrf);self.assertEqual(r['status'],'201 Created');lid=json.loads(body)['id']
     r,body=self.call('/api/layouts',cookie=cookie);self.assertEqual(json.loads(body)['layouts'][0]['cameras'],[cid])
-    r,body=self.call('/api/audit',cookie=cookie);self.assertEqual(json.loads(body)['events'][0]['action'],'camera.create')
+    db=database.open_db(self.file)
+    try:self.assertIsNotNone(db.execute("SELECT 1 FROM audit_log WHERE action='camera.create'").fetchone())
+    finally:db.close()
+    self.assertEqual(self.call('/api/audit',cookie=cookie)[0]['status'],'404 Not Found')
     r,_=self.call(f'/api/layouts/{lid}','DELETE',None,cookie,csrf);self.assertEqual(r['status'],'200 OK')
  def test_revocation_during_protection_or_frame_blocks_operation(self):
     from unittest.mock import patch

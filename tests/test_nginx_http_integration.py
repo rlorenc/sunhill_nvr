@@ -177,6 +177,19 @@ class NginxHttpIntegrationTests(unittest.TestCase):
             lan_cookie='; '.join(c.split(';',1)[0] for c in headers.get_all('Set-Cookie'));lan_csrf=json.loads(body)['csrf']
             self.assertEqual(request('/api/me',port=redirect_port,cookie=lan_cookie,extra=lan)[0],200)
             self.assertEqual(request('/api/cameras',port=redirect_port,cookie=lan_cookie,extra=lan)[0],200)
+            status,_,body=request('/api/settings/backup/token','POST',{},port=redirect_port,cookie=lan_cookie,csrf=lan_csrf,extra=lan)
+            self.assertEqual(status,201,body);bearer={'Authorization':'Bearer '+json.loads(body)['token']}
+            now=dt.datetime.now(dt.timezone.utc)
+            payload={'incident_id':'ci-incident','event_id':'ci-event','cameras':[1],'start':(now-dt.timedelta(minutes=1)).isoformat(),'end':now.isoformat(),'destination':{'protocol':'ftp','host':'backup.example.com','username':'test','password':'test-secret','directory':'/alarm'}}
+            self.assertEqual(request('/api/v1/backup','POST',payload,port=redirect_port,extra=lan)[0],401)
+            status,_,body=request('/api/v1/backup','POST',payload,port=redirect_port,extra={**lan,**bearer})
+            self.assertEqual(status,202,body);job=json.loads(body)['job_id'];self.assertNotIn(b'test-secret',body)
+            status,_,body=request('/api/v1/backup','POST',payload,extra=bearer)
+            self.assertEqual(status,202,body);self.assertEqual(json.loads(body)['job_id'],job)
+            self.assertEqual(request('/api/v1/backup/'+job,port=redirect_port,extra={**lan,**bearer})[0],200)
+            self.assertEqual(request('/api/v1/backup/'+job,'DELETE',extra=bearer)[0],200)
+            self.assertEqual(request('/api/settings/backup/token','DELETE',port=redirect_port,cookie=lan_cookie,csrf=lan_csrf,extra=lan)[0],200)
+            self.assertEqual(request('/api/v1/backup/'+job,extra=bearer)[0],401)
             self.assertEqual(request('/live/api/ws?src=cam',port=redirect_port,cookie=lan_cookie,extra={**lan,'Origin':'https://attacker.example'})[0],403)
             self.assertEqual(seen,[])
             self.assertEqual(request('/live/api/ws?src=cam',port=redirect_port,cookie=lan_cookie,extra=lan)[0],418)

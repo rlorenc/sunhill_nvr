@@ -27,12 +27,7 @@ wybrać istniejący tryb zakładania administratora w konsoli, ustawiając
 
 ## Certyfikat HTTPS dla LAN
 
-Panel administratora przyjmuje plik PEM z pełnym łańcuchem i plik PEM z
-niezaszyfrowanym kluczem prywatnym. Nazwa musi pasować do skonfigurowanej domeny,
-certyfikat musi pozostać ważny co najmniej 24 godziny i mieć łańcuch zaufany
-przez system serwera. Prywatny klucz nie jest zwracany przez API. Żądanie jest
-przekazywane do uprzywilejowanej usługi, która waliduje dane, sprawdza
-konfigurację Nginx i w razie błędu przywraca poprzednią konfigurację.
+Od 2.0.3 konfiguracja certyfikatu oraz domeny należy do administratora serwera (instalator, konsola i Nginx), nie do WWW. Zachowano serwerowe mechanizmy walidacji i odzyskiwania poprzedniej konfiguracji po błędzie, ale usunięto formularz i API instalacji certyfikatu.
 
 Przerwana zmiana jest odtwarzana przed startem Nginx. Zaufanie certyfikatu na
 urządzeniach użytkownika nadal zależy od ich własnych magazynów CA i konfiguracji
@@ -52,7 +47,7 @@ sudo env PYTHONPATH=/opt/sunhill-nvr/recovery/app /usr/bin/python3 -m sunhill_nv
 ```
 
 Opcja `--next-hostname nvr2.example.com` pozwala uwzględnić przyszłą nazwę DNS
-przed zmianą domeny w panelu. Publiczny CA znajduje się pod
+przed zmianą domeny w konfiguracji serwera. Publiczny CA znajduje się pod
 `/opt/sunhill-nvr/config/tls/current/local-ca.pem`. Przekaż wyłącznie ten publiczny plik
 zaufanym kanałem, sprawdź jego odcisk i zainstaluj go w magazynie zaufania
 każdego klienta. DNS w LAN musi wskazywać adres NVR; nie używaj adresu IP

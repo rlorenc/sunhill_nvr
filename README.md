@@ -23,7 +23,7 @@ System jest używany w rzeczywistej instalacji monitoringu z 11 kamerami IP i wi
 | Import nagrań | Przyrostowe indeksowanie istniejących plików MP4, wybór kamery i okresu, wstrzymywanie skanu, liczniki postępu i bezpieczne czyszczenie starych pustych plików. |
 | Eksport | Pobieranie oryginalnych plików, eksport wybranego fragmentu do MP4, zapisywanie klatek i ochrona pliku lub zakresu przed rotacją, lista chronionych nagrań i oznaczenie ich na osi czasu. |
 | Magazyn danych | Konfigurowalne katalogi nagrań, bufora i eksportów, automatyczna rotacja, kontrola wolnego miejsca oraz wymiana dysku bez rejestrowania UUID. |
-| Administracja | Konta użytkowników, uprawnienia do kamer, statystyki strumieni i nagrań, stan usług, diagnostyka i dziennik operacji. |
+| Administracja | Konta użytkowników, uprawnienia do kamer, statystyki strumieni i nagrań, stan usług, diagnostyka; wewnętrzny audyt bez przeglądarki WWW. |
 | Integracje | Zdarzenia i powiadomienia dla Home Assistant, dostęp lokalny i zdalny przez HTTPS oraz Cloudflare Tunnel. |
 
 ## Architektura
@@ -185,7 +185,7 @@ Szczegóły przygotowania wydań i zasady pracy: [AGENTS.md](AGENTS.md) oraz [HA
 
 ### Ręczne przywracanie wersji (1.1.3+)
 
-Zachowane punkty przywracania są dostępne w Administracja / Aktualizacja aplikacji oraz przez `bash install.sh --rollback-history`, `bash install.sh --rollback` i `bash install.sh --downgrade WERSJA`. Od 1.1.6 obowiązuje kontrakt RTSP-only, a pierwsza aktualizacja zgodnej instalacji z rozpakowanego wydania może wymagać przygotowania przypiętego recovery. Uwaga: przywracana jest historyczna baza, a nie migracja danych wstecz. [Instrukcja](docs/rollback-1.1.3.md).
+Od 2.0.3 zachowane punkty przywracania są dostępne wyłącznie w konsoli przez `bash install.sh --rollback-history`, `bash install.sh --rollback` i `bash install.sh --downgrade WERSJA`. Od 1.1.6 obowiązuje kontrakt RTSP-only, a pierwsza aktualizacja zgodnej instalacji z rozpakowanego wydania może wymagać przygotowania przypiętego recovery. Uwaga: przywracana jest historyczna baza, a nie migracja danych wstecz. [Instrukcja](docs/rollback-1.1.3.md).
 
 ### 1.1.4: diagnoza urządzeń i RTSP-only
 

@@ -26,10 +26,10 @@ from .media_layout import validate_media_layout,nested_auxiliary
 from .cameras import Camera, validate, with_credentials
 from . import camera_discovery,player_assets,camera_statistics,camera_control,camera_settings,camera_events,live_workspace,camera_reboot,motion_search,object_analytics,onvif_capabilities,camera_firmware
 from .nginx_config import HOST
-from . import rollback_history,device_diagnosis,native_capabilities
+from . import device_diagnosis,native_capabilities
 from .fd_mount import MountBoundary,MountUnavailable
 from .files import FileBody, InvalidRange, acquire_shared, open_confined, open_export, delete_export, parse_range, recorded_identity
-from . import archive_compat, __version__, approved_update, jobs, export_service, protection, media, home_assistant, health_service, limits, upgrade_inbox, rotation_service, tls_inbox, storage_inbox, domain_inbox, monitor, stream_health, clock_service
+from . import archive_compat, __version__, jobs, export_service, protection, media, home_assistant, health_service, limits, rotation_service, storage_inbox, monitor, stream_health, clock_service
 
 MAX_BODY=16*1024
 ARCHIVE_PAGE_SIZE=10000
@@ -62,20 +62,6 @@ def clear_audio_status(db,slug: str) -> None:
     if db.execute("DELETE FROM pending_notifications WHERE source=? AND state IN ('recording_audio_missing','recording_audio_ok')",(slug,)).rowcount:
         health_service.invalidate_delivery(db)
 
-def domain_status(path: Path) -> dict:
-    result={'state':'idle','message':'','updated':None}
-    try:
-        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
-        try:
-            info=os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_size>4096:raise ValueError()
-            value=json.loads(os.read(fd,4097))
-            if (isinstance(value,dict) and value.get('state') in ('applying','done','failed','recovery_required')
-                and isinstance(value.get('message'),str) and type(value.get('updated')) is int):return value
-        finally:os.close(fd)
-    except (OSError,ValueError,TypeError):pass
-    return result
-
 class Application:
     def __init__(self, db_path: Path, archive_root: Path = Path('/home/store/kamery'), export_root: Path = Path('/opt/sunhill-nvr/data/exports'), *, allowed_origin: str, archive_lock: Path = Path('/opt/sunhill-nvr/data/archive.lock'), timezone: str = 'Europe/Warsaw', control_state: Path = Path('/opt/sunhill-nvr/control'), upgrade_public_key: Path = Path('/opt/sunhill-nvr/config/release-public.pem'), trust_client_header: bool = False, minimum_free: int = 10_000_000_000, free_buffer: int = 5_000_000_000, staging_root: Path | None=None):
         self.db_path=db_path
@@ -85,11 +71,7 @@ class Application:
         self.archive_lock=archive_lock
         self.timezone=timezone
         self.upgrade_inbox=db_path.parent/'upgrade-inbox'
-        self.upgrade_status=control_state/'upgrade'/'status.json'
-        self.tls_status=control_state/'upgrade'/'tls-status.json'
-        self.domain_status=control_state/'upgrade'/'domain-status.json'
         self.storage_status=control_state/'upgrade'/'storage-status.json'
-        self.upgrade_public_key=upgrade_public_key
         self.trust_client_header=trust_client_header
         if type(minimum_free) is not int or type(free_buffer) is not int or minimum_free<0 or free_buffer<0 or minimum_free+free_buffer>2**63-1:raise ValueError('invalid storage defaults')
         self.default_minimum_free=minimum_free;self.default_free_buffer=free_buffer
@@ -210,10 +192,6 @@ class Application:
             return '200 OK',data,[]
         backup_match=re.fullmatch(r'/api/v1/backup(?:/([a-f0-9]{32}))?',url)
         if backup_match:
-            # This token grants authority to export any selected recording to an
-            # arbitrary permitted network host. Never accept it over LAN HTTP.
-            if not self.request_origin(environ).startswith('https://'):
-                raise APIError('403 Forbidden','Kopia zewnętrzna wymaga HTTPS')
             auth=environ.get('HTTP_AUTHORIZATION','')
             if not backup.token_valid(db,auth):raise APIError('401 Unauthorized','Nieprawidłowy token kopii')
             jid=backup_match.group(1)
@@ -306,110 +284,6 @@ class Application:
             except security.PasswordValidationError as error:raise APIError('400 Bad Request',str(error))
             except (ValueError,TypeError):raise APIError('400 Bad Request','Nieprawidłowe dane hasła')
             return '200 OK',{'ok':True},[('Set-Cookie',f'sunhill_session=; Path=/; HttpOnly{secure_cookie}; SameSite=Strict; Max-Age=0'),('Set-Cookie',f'sunhill_csrf=; Path=/{secure_cookie}; SameSite=Strict; Max-Age=0')]
-        if url=='/api/settings/domain' and method=='GET':
-            self.admin(user)
-            status=domain_status(self.domain_status)
-            return '200 OK',{'origin':self.allowed_origin,'status':status,'supported':domain_inbox.recovery_available(),'pending':(self.upgrade_inbox/'domain-request.json').is_file()},[]
-        if url=='/api/settings/domain' and method=='POST':
-            self.admin(user);data=self.json_body(environ)
-            if not domain_inbox.recovery_available():raise APIError('503 Service Unavailable','Ta instalacja wymaga migracji mechanizmu odzyskiwania przed zmianą domeny')
-            if domain_status(self.domain_status)['state'] in ('applying','recovery_required'):
-                raise APIError('409 Conflict','Trwa zmiana domeny lub jej odzyskiwanie')
-            if set(data)!={'hostname'}:raise APIError('400 Bad Request','Wymagana nazwa domeny')
-            try:
-                hostname=data['hostname']
-                if not isinstance(hostname,str) or not HOST.fullmatch(hostname) or hostname.lower()==urlsplit(self.allowed_origin).hostname:raise ValueError()
-                domain_inbox.submit(self.upgrade_inbox,hostname,user[0])
-                with db:self.audit(db,user[0],'domain.change','system',hostname.lower())
-                return '202 Accepted',{'ok':True},[]
-            except FileExistsError:raise APIError('409 Conflict','Zmiana domeny już oczekuje')
-            except (OSError,ValueError):raise APIError('400 Bad Request','Nieprawidłowa nazwa domeny lub niedostępny katalog')
-        if url=='/api/settings/tls' and method=='GET':
-            self.admin(user)
-            status={'state':'idle','message':'','updated':None}
-            try:
-                fd=os.open(self.tls_status,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
-                try:
-                    info=os.fstat(fd)
-                    if not stat.S_ISREG(info.st_mode) or info.st_size>4096:raise ValueError()
-                    value=json.loads(os.read(fd,4097))
-                    if (isinstance(value,dict) and value.get('state') in ('applying','done','failed','recovery_required')
-                        and isinstance(value.get('message'),str) and type(value.get('updated')) is int):status=value
-                finally:os.close(fd)
-            except (OSError,ValueError,TypeError):pass
-            return '200 OK',{'status':status,'pending':(self.upgrade_inbox/'tls-request.json').is_file()},[]
-        if url=='/api/settings/tls' and method=='POST':
-            self.admin(user);data=self.json_body(environ,maximum=128*1024)
-            if set(data)!={'certificate','key'}:raise APIError('400 Bad Request','Wymagany certyfikat i klucz')
-            try:
-                tls_inbox.submit(self.upgrade_inbox,data['certificate'],data['key'],user[0])
-                with db:self.audit(db,user[0],'tls.install','system','certificate')
-                return '202 Accepted',{'ok':True},[]
-            except FileExistsError:raise APIError('409 Conflict','Zmiana certyfikatu już oczekuje')
-            except (OSError,ValueError):raise APIError('400 Bad Request','Nieprawidłowy plik lub niedostępny katalog')
-        if url=='/api/updates' and method=='GET':
-            self.admin(user)
-            status={'state':'idle','message':'','updated':None}
-            try:
-                fd=os.open(self.upgrade_status,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
-                try:
-                    info=os.fstat(fd)
-                    if not stat.S_ISREG(info.st_mode) or info.st_size>4096:raise ValueError()
-                    value=json.loads(os.read(fd,4097))
-                    if (isinstance(value,dict) and value.get('state') in ('verifying','applying','done','failed','recovery_required')
-                        and isinstance(value.get('message'),str) and type(value.get('updated')) is int):status=value
-                finally:os.close(fd)
-            except (OSError,ValueError,TypeError):pass
-            try:history=rollback_history.read(self.upgrade_status.parent)
-            except (OSError,ValueError,RuntimeError):history=[]
-            return '200 OK',{'status':status,'pending':(self.upgrade_inbox/'request.json').is_file() or (self.upgrade_inbox/approved_update.REQUEST).is_file() or (self.upgrade_inbox/rollback_history.REQUEST).is_file(),
-                             'restore_points':[r for r in history if r['version']!=__version__],
-                             'packages':approved_update.available(),'version':__version__,
-                             'key_configured':self.upgrade_public_key.is_file() and not self.upgrade_public_key.is_symlink()},[]
-        match=re.fullmatch(r'/api/update-uploads/(archive|signature)',url)
-        if match and method=='POST':
-            self.admin(user)
-            try:
-                raw=environ.get('CONTENT_LENGTH','')
-                if not isinstance(raw,str) or not raw.isdigit() or len(raw)>10:raise ValueError()
-                token=upgrade_inbox.store(self.upgrade_inbox,match.group(1),environ['wsgi.input'],int(raw))
-                return '201 Created',{'id':token},[]
-            except BlockingIOError:raise APIError('409 Conflict','Trwa już przesyłanie aktualizacji')
-            except (OSError,ValueError,KeyError):raise APIError('400 Bad Request','Nieprawidłowy plik, brak miejsca lub niedostępny katalog aktualizacji')
-        match=re.fullmatch(r'/api/update-uploads/(archive|signature)/([0-9a-f]{32})',url)
-        if match and method=='DELETE':
-            self.admin(user)
-            try:upgrade_inbox.remove(self.upgrade_inbox,match.group(1),match.group(2))
-            except (OSError,ValueError):raise APIError('409 Conflict','Nie można usunąć pliku aktualizacji')
-            return '200 OK',{'ok':True},[]
-        if url=='/api/updates' and method=='POST':
-            self.admin(user);data=self.json_body(environ)
-            if set(data)=={'restore_point','expected','confirm'}:
-                if data['confirm'] is not True or data['expected']!=__version__:raise APIError('409 Conflict','Potwierdź przywrócenie bazy aktualnej wersji.')
-                try:
-                    rollback_history.submit(self.upgrade_inbox,self.upgrade_status.parent,data['restore_point'],data['expected'],user[0])
-                    with db:self.audit(db,user[0],'upgrade.rollback','system','application')
-                    return '202 Accepted',{'ok':True},[]
-                except (BlockingIOError,FileExistsError):raise APIError('409 Conflict','Inna operacja oczekuje na wykonanie')
-                except (OSError,TypeError,ValueError,RuntimeError):raise APIError('400 Bad Request','Punkt przywracania jest niedostępny')
-            if set(data)=={'package'}:
-                try:
-                    approved_update.submit(self.upgrade_inbox,data['package'],user[0])
-                    with db:self.audit(db,user[0],'upgrade.request','system','application')
-                    return '202 Accepted',{'ok':True},[]
-                except BlockingIOError:raise APIError('409 Conflict','Trwa już operacja aktualizacji')
-                except FileExistsError:raise APIError('409 Conflict','Aktualizacja oczekuje już na uruchomienie')
-                except (OSError,TypeError,ValueError):raise APIError('400 Bad Request','Paczka nie została zatwierdzona przez administratora systemu')
-            if set(data)!={'archive','signature'}:raise APIError('400 Bad Request','Nieprawidłowe żądanie aktualizacji')
-            if self.upgrade_public_key.is_symlink() or not self.upgrade_public_key.is_file():
-                raise APIError('409 Conflict','Brak zaufanego klucza podpisu aktualizacji')
-            try:
-                upgrade_inbox.request(self.upgrade_inbox,data['archive'],data['signature'],user[0])
-                with db:self.audit(db,user[0],'upgrade.request','system','application')
-                return '202 Accepted',{'ok':True},[]
-            except BlockingIOError:raise APIError('409 Conflict','Trwa już operacja na plikach aktualizacji')
-            except FileExistsError:raise APIError('409 Conflict','Aktualizacja oczekuje już na uruchomienie')
-            except (OSError,TypeError,ValueError):raise APIError('400 Bad Request','Nieprawidłowe pliki aktualizacji')
         if url=='/api/time/resolve' and method=='POST':
             data=self.json_body(environ)
             if set(data)!={'local','fold'}:raise APIError('400 Bad Request','Nieprawidłowy czas')
@@ -435,10 +309,9 @@ class Application:
             return '200 OK',{'ok':True},[]
         if url=='/api/settings/backup' and method=='GET':
             self.admin(user)
-            return '200 OK',{'enabled':bool(db.execute('SELECT 1 FROM system_settings WHERE key=?',(backup.TOKEN_KEY,)).fetchone()),'jobs':backup.listing(db)},[]
+            return '200 OK',{'enabled':bool(db.execute('SELECT 1 FROM system_settings WHERE key=?',(backup.TOKEN_KEY,)).fetchone())},[]
         if url=='/api/settings/backup/token' and method in ('POST','DELETE'):
             self.admin(user)
-            if not origin.startswith('https://'):raise APIError('403 Forbidden','Token kopii wymaga HTTPS')
             with db:
                 db.execute('BEGIN IMMEDIATE');self.current_admin(db,token)
                 if method=='POST':
@@ -449,15 +322,6 @@ class Application:
                 db.execute('DELETE FROM system_settings WHERE key=?',(backup.TOKEN_KEY,))
                 self.audit(db,user[0],'backup.token.revoke','integration','backup')
             return '200 OK',{'ok':True},[]
-        match=re.fullmatch(r'/api/settings/backup/([a-f0-9]{32})',url)
-        if match and method=='DELETE':
-            self.admin(user)
-            with db:
-                db.execute('BEGIN IMMEDIATE');self.current_admin(db,token)
-                result=backup.cancel(db,match.group(1),transaction=True)
-                self.audit(db,user[0],'backup.cancel','backup',match.group(1))
-            if result is None:raise APIError('404 Not Found','Nieznane zlecenie')
-            return '200 OK',result,[]
         if url=='/api/settings/home-assistant' and method=='GET':
             self.admin(user);data=dict(db.execute("SELECT key,value FROM system_settings WHERE key IN ('ha_url','ha_token','ha_enabled')"))
             return '200 OK',{'url':data.get('ha_url',''),'enabled':data.get('ha_enabled')=='1','token_configured':bool(data.get('ha_token'))},[]
@@ -753,10 +617,6 @@ class Application:
                 count=db.execute('DELETE FROM saved_layouts WHERE id=? AND user_id=?',(int(match.group(1)),user[0])).rowcount
             if not count:raise APIError('404 Not Found','Nie znaleziono układu')
             return '200 OK',{'ok':True},[]
-        if url=='/api/audit' and method=='GET':
-            self.admin(user)
-            rows=db.execute('SELECT created_at,user_id,action,object_type,object_id FROM audit_log ORDER BY id DESC LIMIT 500').fetchall()
-            return '200 OK',{'events':[{'timestamp':r[0],'user_id':r[1],'action':r[2],'object_type':r[3],'object_id':r[4]} for r in rows]},[]
         if url=='/api/cameras' and method=='GET':
             rows=db.execute('SELECT cameras.id,cameras.slug,cameras.name,cameras.enabled,camera_details.sub_url,camera_health.state,camera_details.last_file_at,stream_health.state,stream_health.checked_at,camera_details.record_mode,camera_health.last_checked FROM cameras JOIN camera_details ON cameras.id=camera_details.camera_id LEFT JOIN camera_health ON cameras.id=camera_health.camera_id LEFT JOIN stream_health ON cameras.id=stream_health.camera_id ORDER BY cameras.name').fetchall()
             storage=db.execute("SELECT state FROM system_health WHERE name='storage'").fetchone()

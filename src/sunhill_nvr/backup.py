@@ -130,7 +130,6 @@ def status(db,jid, *, include_manifest=True):
     return result
 
 
-def listing(db):return [status(db,jid,include_manifest=False) for jid, in db.execute('SELECT id FROM backup_jobs ORDER BY created DESC,id DESC LIMIT 100')]
 
 
 def enqueue(db,db_path,authorization,data, *, now=None):

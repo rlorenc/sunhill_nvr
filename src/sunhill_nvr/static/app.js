@@ -1536,11 +1536,7 @@ async function refreshBackup(){
   backupRefreshPending=true;const owner=me;let data;try{data=await api('/api/settings/backup');}finally{backupRefreshPending=false;}
   if(mobileArchive()||me!==owner||!me||me.role!=='admin'||$('admin-view').hidden||$('backup-admin').hidden)return;
   $('backup-token-status').textContent=data.enabled?'API aktywne':'API wyłączone - utwórz token';
-  const list=$('backup-jobs');list.replaceChildren();
-  for(const job of data.jobs){const row=element('div');row.append(element('p',`${job.event_id} · ${job.protocol.toUpperCase()} · ${job.status} · ${job.files} plików zabezpieczonych · ${(job.bytes/1048576).toFixed(1)} MiB · ${job.active_transfers} transferów · ${(job.read_bps*8/1e6).toFixed(1)} Mb/s odczytu`));row.append(element('p',`Incydent: ${job.incident_id||job.event_id} · Współdzielone: ${job.reused_files||0} plików (${((job.reused_bytes||0)/1048576).toFixed(1)} MiB) · ${job.start} - ${job.end}${job.error?' · '+job.error:''}`));if(['queued','running','retrying','waiting'].includes(job.status)){const cancel=element('button','Anuluj');cancel.type='button';cancel.addEventListener('click',async()=>{if(!window.confirm('Anulować zlecenie? Wysłane pliki pozostaną na serwerze.'))return;try{await api('/api/settings/backup/'+job.job_id,'DELETE');await refreshBackup();}catch(e){notify(e.message,'error');}});row.append(cancel);}list.append(row);}
 }
-setInterval(()=>{if(!mobileArchive()&&!document.hidden&&me?.role==='admin'&&!$('admin-view').hidden&&!$('backup-admin').hidden)void refreshBackup().catch(()=>{});},2000);
-$('backup-refresh')?.addEventListener('click',()=>refreshBackup().catch(e=>notify(e.message,'error')));
 $('backup-token-create')?.addEventListener('click',async()=>{if(!window.confirm('Utworzyć token? Poprzedni token zostanie unieważniony.'))return;try{const data=await api('/api/settings/backup/token','POST',{});$('backup-token').value=data.token;$('backup-token').type='password';await refreshBackup();}catch(e){notify(e.message,'error');}});
 $('backup-token-revoke')?.addEventListener('click',async()=>{if(!window.confirm('Unieważnić token? Przyjęte zlecenia będą kontynuowane.'))return;try{await api('/api/settings/backup/token','DELETE');$('backup-token').value='';await refreshBackup();}catch(e){notify(e.message,'error');}});
 $('backup-token-show')?.addEventListener('click',()=>{$('backup-token').type=$('backup-token').type==='password'?'text':'password';});
@@ -1673,7 +1669,7 @@ async function refreshAdmin() {
   const generation=++adminRefreshGeneration;
   const {users,cameras:adminCameras}=await api('/api/admin/inventory');
   if(generation!==adminRefreshGeneration)return;
-  const [ha,storage,monitoring,audit,recording]=await Promise.all([api('/api/settings/home-assistant'),api('/api/settings/storage'),api('/api/settings/monitoring'),api('/api/audit'),api('/api/settings/recording')]);
+  const [ha,storage,monitoring,recording]=await Promise.all([api('/api/settings/home-assistant'),api('/api/settings/storage'),api('/api/settings/monitoring'),api('/api/settings/recording')]);
   if(generation!==adminRefreshGeneration)return;
   const usersBox=$('users');usersBox.replaceChildren();
   for(const user of users){
@@ -1731,10 +1727,8 @@ async function refreshAdmin() {
   }
   $('overview-cameras').textContent=adminCameras.filter(c=>c.enabled).length+' / '+adminCameras.length;$('overview-rtsp').textContent=String(adminCameras.filter(c=>c.enabled&&c.recording==='rtsp').length);filterAdminCameras();
   if(statisticsSectionVisible())void refreshCameraStatistics(generation);
-  const events=audit.events;$('audit').replaceChildren();for(const event of events)$('audit').append(element('p',new Date(event.timestamp*1000).toLocaleString()+' | '+event.user_id+' | '+event.action+' | '+event.object_type+' '+event.object_id));
-  const results=await Promise.allSettled([refreshDomain(),refreshTLS(),refreshRotation(),refreshServices(),refreshUpgradeStatus()]);
+  const results=await Promise.allSettled([refreshRotation(),refreshServices()]);
   if(generation!==adminRefreshGeneration)return;
-  const upgrade=results[4];if(upgrade.status==='fulfilled'&&(upgrade.value.pending||['verifying','applying','recovery_required'].includes(upgrade.value.status.state)))watchUpgrade();
   const failed=results.find(result=>result.status==='rejected');if(failed)notify('Nie udało się odświeżyć części statusów: '+failed.reason.message);
 }
 
@@ -1787,7 +1781,7 @@ $('layout-select').addEventListener('change',()=>{renderCameras();queueLiveWorks
 $('layout-form').addEventListener('submit',async(event)=>{event.preventDefault();try{const name=event.target.elements.name.value;const ids=Array.from($('layout-cameras').querySelectorAll('input:checked')).map(x=>Number(x.value));await api('/api/layouts','POST',{name,cameras:ids});event.target.reset();await refreshLayouts();notify('Układ zapisany.');}catch(error){notify(error.message,'error');}});
 $('manage-layout-select').addEventListener('change',()=>{$('delete-layout').disabled=!$('manage-layout-select').value;});
 $('delete-layout').addEventListener('click',async()=>{const id=$('manage-layout-select').value;if(!id)return;if(!window.confirm('Usunąć wybrany układ kamer?'))return;try{await api(`/api/layouts/${id}`,'DELETE');await refreshLayouts();renderCameras();queueLiveWorkspace();notify('Układ usunięty.');}catch(error){notify(error.message,'error');}});
-const adminSections=['overview','cameras','users','storage','network','integrations','system','audit'];
+const adminSections=['overview','cameras','users','storage','integrations'];
 function selectAdminSection(section){
   if(!adminSections.includes(section))return;
   const changed=activeAdminSection!==section;activeAdminSection=section;
@@ -1885,56 +1879,6 @@ for(const button of document.querySelectorAll('[data-seek]'))button.addEventList
 $('camera-form').addEventListener('submit',async(event)=>{event.preventDefault();const button=$('camera-discover-submit'),status=$('camera-discover-status');if(button.disabled)return;button.disabled=true;status.textContent='Wykrywanie strumieni wideo...';try{const result=await api('/api/cameras','POST',formData(event.target));event.target.reset();status.textContent=result.sub_configured?'Wykryto strumień główny i pomocniczy.':'Kamera dodana ze strumieniem głównym (brak potwierdzonego pomocniczego).';await Promise.all([refreshCameras(),refreshAdmin()]);openAdminCamera(result.id);notify('Kamera dodana.');}catch(e){status.textContent=e.message;notify(e.message);}finally{button.disabled=false;}});
 $('camera-manual-form').addEventListener('submit',async(event)=>{event.preventDefault();try{const result=await api('/api/cameras','POST',formData(event.target));event.target.reset();await Promise.all([refreshCameras(),refreshAdmin()]);openAdminCamera(result.id);notify('Kamera dodana.');}catch(e){notify(e.message);}});
 $('user-form').addEventListener('submit',async(event)=>{event.preventDefault();try{await api('/api/users','POST',formData(event.target));event.target.reset();await refreshAdmin();notify('Użytkownik dodany.');}catch(e){notify(e.message);}});
-async function refreshUpgradeStatus(){
-  const value=await api('/api/updates');const status=value.status;
-  $('upgrade-status').textContent='Wersja '+(value.version||'')+' | '+(value.pending?'Aktualizacja oczekuje na uruchomienie.':status.message||'Brak oczekującej aktualizacji.');
-  const select=$('upgrade-form').elements.package,chosen=select.value;
-  select.replaceChildren();for(const name of (value.packages||[])){const option=element('option',name);option.value=name;select.append(option);}
-  if((value.packages||[]).includes(chosen))select.value=chosen;
-  $('upgrade-form').querySelector('button[type="submit"]').disabled=value.pending||!(value.packages||[]).length;
-  const rollback=$('rollback-form');if(rollback){const point=rollback.elements.point,previous=point.value;point.replaceChildren();for(const row of (value.restore_points||[])){const option=element('option',row.version+' - '+new Date(row.created*1000).toLocaleString('pl-PL'));option.value=row.id;point.append(option);}if((value.restore_points||[]).some(r=>r.id===previous))point.value=previous;rollback.dataset.version=value.version;rollback.querySelector('button').disabled=value.pending||['applying','verifying','recovery_required'].includes(status.state)||!point.options.length;}
-  return value;
-}
-async function refreshDomain(){
-  const value=await api('/api/settings/domain');
-  $('domain-current').textContent='Aktualny adres: '+value.origin;
-  $('domain-form').querySelector('button').disabled=!value.supported||value.pending||['applying','recovery_required'].includes(value.status.state);
-  $('domain-status').textContent=!value.supported?'Ta instalacja wymaga migracji mechanizmu odzyskiwania przed zmianą domeny.':value.pending?'Zmiana domeny oczekuje na przetworzenie.':value.status.message||'Brak oczekującej zmiany domeny.';
-  return value;
-}
-$('domain-refresh').addEventListener('click',async()=>{try{await refreshDomain();}catch(error){notify(error.message,'error');}});
-$('domain-form').addEventListener('submit',async(event)=>{
-  event.preventDefault();const form=event.target,button=form.querySelector('button');let queued=false;button.disabled=true;
-  try{await api('/api/settings/domain','POST',{hostname:form.elements.hostname.value});queued=true;form.reset();await refreshDomain();notify('Zmiana domeny oczekuje na sprawdzenie.');}
-  catch(error){notify(error.message,'error');}finally{if(!queued)button.disabled=false;}
-});
-async function refreshTLS(){
-  const value=await api('/api/settings/tls');$('tls-status').textContent=value.pending?'Zmiana certyfikatu oczekuje na przetworzenie.':value.status.message||'Brak oczekującej zmiany certyfikatu.';
-  return value;
-}
-$('tls-refresh').addEventListener('click',async()=>{try{await refreshTLS();}catch(error){notify(error.message,'error');}});
-$('tls-form').addEventListener('submit',async(event)=>{
-  event.preventDefault();const form=event.target,button=form.querySelector('button');button.disabled=true;
-  try{
-    const cert=form.elements.certificate.files[0],key=form.elements.key.files[0];
-    if(!cert||!key||cert.size+key.size>80*1024)throw new Error('Wybierz certyfikat i klucz o łącznym rozmiarze do 80 KiB.');
-    await api('/api/settings/tls','POST',{certificate:await cert.text(),key:await key.text()});form.reset();await refreshTLS();
-    notify('Certyfikat oczekuje na sprawdzenie i instalację.');
-  }catch(error){notify(error.message,'error');}finally{button.disabled=false;}
-});
-let upgradePollTimer=null;
-function watchUpgrade(){
-  if(upgradePollTimer!==null)return;
-  const poll=async()=>{
-    upgradePollTimer=null;if(!me||$('admin-view').hidden)return;
-    try{
-      const result=await refreshUpgradeStatus();
-      if(!result.pending&&!['verifying','applying','recovery_required'].includes(result.status.state))return;
-    }catch{$('upgrade-status').textContent='Serwer jest niedostępny. Oczekiwanie na zakończenie aktualizacji...';}
-    upgradePollTimer=setTimeout(poll,5000);
-  };
-  upgradePollTimer=setTimeout(poll,5000);
-}
 async function refreshRotation(){
   const data=await api('/api/rotation'),labels={unknown:'Brak zapisanych operacji',rotation_ok:'Rotacja działa poprawnie',rotation_blocked:'Nie udało się odzyskać wymaganego miejsca',rotation_error:'Błąd rotacji'};
   const latest=data.history[0];let status=labels[data.state]||'Brak danych';
@@ -2021,19 +1965,6 @@ $('rotation-preview').addEventListener('click',async()=>{
     };await poll();
   }catch(error){button.disabled=false;notify(error.message,'error');}
 });
-async function uploadUpdateFile(kind,file){
-  const response=await fetch('/api/update-uploads/'+kind,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/octet-stream','X-CSRF-Token':cookie('sunhill_csrf')},body:file});
-  const value=await response.json();if(!response.ok)throw new Error(value.error||'Nie udało się przesłać pliku.');return value.id;
-}
-$('upgrade-refresh').addEventListener('click',async()=>{try{await refreshUpgradeStatus();}catch(error){notify(error.message,'error');}});
-$('upgrade-form').addEventListener('submit',async(event)=>{
-  event.preventDefault();const form=event.target,button=form.querySelector('button[type="submit"]');
-  const name=form.elements.package.value;if(!name)return;
-  button.disabled=true;
-  try{await api('/api/updates','POST',{package:name});watchUpgrade();await refreshUpgradeStatus();notify('Aktualizacja oczekuje na instalację.');}
-  catch(error){notify(error.message,'error');button.disabled=false;}
-});
-$('rollback-form')?.addEventListener('submit',async event=>{event.preventDefault();const form=event.target,button=form.querySelector('button');if(!form.elements.confirm.checked||!form.elements.point.value)return;button.disabled=true;try{await api('/api/updates','POST',{restore_point:form.elements.point.value,expected:form.dataset.version,confirm:true});form.elements.confirm.checked=false;watchUpgrade();await refreshUpgradeStatus();notify('Przywrócenie wersji oczekuje na wykonanie.');}catch(error){notify(error.message,'error');button.disabled=false;}});
 let syncItems=[],syncTimer=null,syncSeconds=0,syncStarted=0,syncBase=0,syncPlaying=false,syncDay='',syncGeneration=0,syncLoading=null,syncHold=null;
 let montageDraft=null,montagePreview=null,montageRevision=0,montageBusy=false;
 const montageColors=['#315c96','#247e68','#98672f','#7656a4','#317e8d','#a84e53'];
