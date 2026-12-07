@@ -1,5 +1,7 @@
 # Wymagania Sunhill NVR
 
+Decyzja użytkownika (2.0.5, poz. 8, 15, 18, 19, 28, 73): jedno aktywne pobieranie Camshot na IP tabletu w NVR, brak nadrabiania, obniżanie maksymalnego FPS po błędzie, minimum 30 s przerwy odpornej na restart producenta. Istniejące funkcje i kamery RTSP bez zmian; priorytet stabilności Fully Kiosk. Odbiór fizyczny otwarty.
+
 Decyzja użytkownika (2.0.4, poz. 8, 15, 18, 19, 28, 73): RTSP albo Fully Kiosk jako źródło obrazu, wybierane w formularzu dodawania kamery. Konwersja JPEG do wspólnego H.264/RTSP i konfiguracja istniejącego go2rtc automatyczne, bez ręcznych usług. RTSP recorder, istniejące kamery i funkcje bez zmian. Brak wymogu natywnego audio/AI z JPEG. Odbiór rzeczywistego tabletu otwarty.
 
 Decyzja użytkownika (2.0.3, poz. 3, 5, 8, 13, 80): HTTP lub HTTPS dla Bearer API kopii; w Integracjach pozostaje wyłącznie token kopii. Usunięcie WWW Sieć i dostęp, System, Dziennik i historii/anulowania zleceń kopii wraz z dedykowanym kodem; konfiguracja serwera i aktualizacje w konsoli, audyt wewnętrzny i monitoring zachowane.

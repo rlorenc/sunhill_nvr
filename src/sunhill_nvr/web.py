@@ -638,9 +638,9 @@ class Application:
                 if source_type not in ('rtsp','fully_kiosk'):raise ValueError()
                 if source_type=='fully_kiosk':
                     if set(data)-{'ip','port','fps','name','slug','password','recording'}:raise ValueError()
-                    uri=fully_kiosk.build(data.get('ip'),data.get('password'),data.get('port',2323),data.get('fps',5))
+                    uri=fully_kiosk.build(data.get('ip'),data.get('password'),data.get('port',2323),data.get('fps',fully_kiosk.DEFAULT_FPS))
                     ip=fully_kiosk.public(uri)['ip']
-                    fully_kiosk.probe(uri)
+                    fully_kiosk.probe(uri,state_dir=self.db_path.parent/'fully-kiosk-poll')
                     data={'slug':data.get('slug') or 'tablet-'+ip.replace('.','-'),'name':data.get('name') or 'Tablet '+ip,'main_url':uri,'recording':data.get('recording','rtsp')}
                 elif 'ip' in data:
                     if set(data)-{'ip','name','slug','username','password','recording'}:raise ValueError()
@@ -1002,7 +1002,9 @@ class Application:
                     ip,port,password,fps=fully_kiosk.parse(previous[0])
                     if 'password' in data and not isinstance(data['password'],str):raise ValueError()
                     source=fully_kiosk.build(data.get('ip',ip),data.get('password') or password,data.get('port',port),data.get('fps',fps))
-                    if source!=previous[0]:fully_kiosk.probe(source)
+                    # FPS-only edits must remain possible while the tablet is in cooldown.
+                    if fully_kiosk.parse(source)[:3]!=(ip,port,password):
+                        fully_kiosk.probe(source,state_dir=self.db_path.parent/'fully-kiosk-poll')
                     data={k:v for k,v in data.items() if k in ('name','recording','enabled')}
                     data['main_url']=source
                 elif 'port' in data or 'fps' in data:raise ValueError()
@@ -1046,6 +1048,14 @@ class Application:
                 self.audit(db,user[0],'camera.update','camera',cid)
                 db.commit()
                 result={'ok':True}
+                if tablet and fully_kiosk.parse(camera.main_url)[3]!=fps:
+                    try:
+                        fully_kiosk.reset_rate(camera.main_url,state_dir=self.db_path.parent/'fully-kiosk-poll')
+                    except (OSError,fully_kiosk.SourceError):
+                        # Configuration is already committed. Keep the safer cap
+                        # and tell the administrator rather than claiming rollback.
+                        result['adaptive_limit_reset']=False
+                        logging.warning('Fully Kiosk: adaptive limit retained after FPS edit')
                 if detected:result.update({'discovery':detected.method,'sub_configured':bool(detected.sub)})
                 return '200 OK',result,[]
             except (camera_discovery.DiscoveryError,fully_kiosk.SourceError) as exc:

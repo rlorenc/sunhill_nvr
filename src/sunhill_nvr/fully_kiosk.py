@@ -6,6 +6,10 @@ fingerprint enter the process command line; credentials never enter argv.
 from __future__ import annotations
 
 import contextlib
+import fcntl
+import json
+import math
+import tempfile
 import hashlib
 import http.client
 import ipaddress
@@ -23,6 +27,9 @@ SCHEME = 'fullykiosk'
 FPS = (1, 2, 3, 5, 10)
 NETWORKS = tuple(map(ipaddress.ip_network, ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')))
 MAX_JPEG = 4 * 1024 * 1024
+COOLDOWN = 30.0
+LOCK_TIMEOUT = 3.0
+DEFAULT_FPS = 1
 
 
 class SourceError(ValueError):
@@ -37,7 +44,7 @@ def _integer(value, minimum, maximum):
     return value
 
 
-def build(ip, password, port=2323, fps=5):
+def build(ip, password, port=2323, fps=DEFAULT_FPS):
     try:
         if not isinstance(ip, str):
             raise ValueError()
@@ -93,7 +100,7 @@ def gateway_source(slug, value):
     return f'exec:/usr/bin/python3 -m sunhill_nvr.fully_kiosk {slug} {fingerprint(value)}#killsignal=15#killtimeout=6'
 
 
-def fetch_jpeg(source, *, connection=http.client.HTTPConnection):
+def _request_jpeg(source, *, connection=http.client.HTTPConnection):
     ip, port, password, _ = parse(source)
     conn = connection(ip, port, timeout=3)
     try:
@@ -115,8 +122,123 @@ def fetch_jpeg(source, *, connection=http.client.HTTPConnection):
         conn.close()
 
 
-def probe(source):
-    jpeg = fetch_jpeg(source)
+
+def _state_dir():
+    from .config import load
+    return load(Path(os.environ['SUNHILL_CONFIG'])).database.parent / 'fully-kiosk-poll'
+
+
+def _boot_id():
+    return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+
+
+def _save_state(path, state):
+    # Separate lock inode: replacing the state must never replace the lock.
+    fd, name = tempfile.mkstemp(prefix=path.name + '.', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            json.dump(state, f, separators=(',', ':'))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(name, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(name)
+
+
+def _lower(fps):
+    return max((n for n in FPS if n < fps), default=1)
+
+
+def _read_state(path, boot, now, fps):
+    initial = dict(boot=boot, requested=fps, cap=max(FPS), last_at=0.0, next_at=0.0, cooldown=0.0, active=False)
+    try:
+        with path.open() as f:
+            state = json.load(f)
+        if (state['requested'] not in FPS or state['cap'] not in FPS or
+                type(state['active']) is not bool or
+                any(type(state[k]) not in (int, float) or not math.isfinite(state[k]) or state[k] < 0 for k in ('last_at','next_at','cooldown'))):
+            raise ValueError()
+        if state['boot'] != boot or state['active']:
+            # Unclean termination (including SIGKILL) could leave an HTTP
+            # request executing remotely. Quarantine before another request.
+            state = dict(initial, requested=state['requested'], cap=_lower(min(state['requested'],state['cap'])), cooldown=now+COOLDOWN)
+            _save_state(path, state)
+        return state
+    except FileNotFoundError:
+        return initial
+    except (ValueError, KeyError, TypeError):
+        state = dict(initial, cap=1, cooldown=now+COOLDOWN)
+        _save_state(path, state)
+        return state
+
+
+@contextlib.contextmanager
+def _poll_lock(ip, state_dir, clock, sleep):
+    directory = Path(state_dir) if state_dir is not None else _state_dir()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (directory / (ip + '.lock')).open('a+b') as lock:
+        deadline = clock() + LOCK_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if clock() >= deadline:
+                    raise SourceError('Fully Kiosk: inne pobieranie jest w toku.') from None
+                sleep(min(0.05, max(0, deadline-clock())))
+        yield directory / (ip + '.json')
+
+
+def reset_rate(source, *, state_dir=None, clock=time.monotonic, sleep=time.sleep):
+    """Explicit administrator FPS edit; does not issue HTTP or clear cooldown."""
+    ip, _, _, fps = parse(source)
+    with _poll_lock(ip, state_dir, clock, sleep) as path:
+        state = _read_state(path, _boot_id(), clock(), fps)
+        state.update(cap=fps)
+        _save_state(path, state)
+
+
+def fetch_jpeg(source, *, connection=http.client.HTTPConnection, state_dir=None,
+               probe_only=False, clock=time.monotonic, sleep=time.sleep):
+    """One request at a time per tablet IP, across processes and probes.
+
+    State uses a monotonic clock scoped to the current Linux boot. An in-flight
+    marker survives a killed producer. No request can bypass an active cooldown.
+    Only an explicit administrator FPS edit raises a reduced cap; aliases and
+    reconnects cannot reset it. The next interval starts after the last response.
+    """
+    ip, _, _, fps = parse(source)
+    with _poll_lock(ip, state_dir, clock, sleep) as path:
+        state = _read_state(path, _boot_id(), clock(), fps)
+        if clock() < state['cooldown']:
+            raise SourceError('Fully Kiosk: przerwa ochronna po błędzie pobierania.')
+        effective = min(fps, state['cap'], 1 if probe_only else fps)
+        delay = max(state['next_at'], state['last_at']+1/effective) - clock()
+        if delay > 0:
+            sleep(delay)
+        state.update(active=True, requested=min(fps,state['cap']))
+        _save_state(path, state)
+        try:
+            data = _request_jpeg(source, connection=connection)
+        except BaseException:
+            # Do not hide signals; the state also protects against SIGKILL.
+            state.update(active=False, cap=_lower(min(fps, state['cap'])), cooldown=clock()+COOLDOWN)
+            _save_state(path, state)
+            print(f'Fully Kiosk: błąd pobierania; limit {state["cap"]} FPS; przerwa {COOLDOWN:.0f} s.', file=sys.stderr)
+            raise
+        now = clock()
+        state.update(active=False, cooldown=0.0, last_at=now, next_at=now+1/effective)
+        _save_state(path, state)
+        return data
+
+def probe(source, *, state_dir=None):
+    jpeg = fetch_jpeg(source, state_dir=state_dir, probe_only=True)
     try:
         result = subprocess.run(['/usr/bin/ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-f', 'image2pipe', '-c:v', 'mjpeg', '-i', 'pipe:0', '-frames:v', '1', '-abort_on', 'empty_output', '-f', 'null', '-'], input=jpeg, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
         if result.returncode:
@@ -131,7 +253,8 @@ def encoder_command(fps):
             '-probesize', '32', '-analyzeduration', '0', '-c:v', 'mjpeg', '-threads', '1', '-i', 'pipe:0',
             '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p', '-fps_mode', 'vfr',
             '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-threads', '1',
-            '-g', str(fps * 2), '-keyint_min', str(fps), '-sc_threshold', '0', '-crf', '25',
+            '-g', str(fps * 2), '-keyint_min', '1', '-sc_threshold', '0',
+            '-force_key_frames', 'expr:gte(t,n_forced*2)', '-crf', '25',
             '-mpegts_flags', '+resend_headers', '-muxdelay', '0', '-muxpreload', '0', '-f', 'mpegts', 'pipe:1']
 
 
@@ -139,10 +262,11 @@ def encode(source, *, output=None, fetch=fetch_jpeg, stop=lambda: False, max_fra
     """Poll once per interval, never catch up in bursts or repeat old frames.
 
     FFmpeg timestamps actual arrivals; a failed fetch closes the source rather
-    than pretending to record a frozen image. The ordinary recorder reconnects.
+    than pretending to record a frozen image. The persisted guard controls
+    reconnect attempts across producer restarts.
     """
     _, _, _, fps = parse(source)
-    process = subprocess.Popen(encoder_command(fps), stdin=subprocess.PIPE, stdout=output, stderr=subprocess.DEVNULL, bufsize=0)
+    process = None
     count = 0
     try:
         while not stop() and (max_frames is None or count < max_frames):
@@ -150,6 +274,8 @@ def encode(source, *, output=None, fetch=fetch_jpeg, stop=lambda: False, max_fra
             jpeg = fetch(source)
             if stop():
                 break
+            if process is None:
+                process = subprocess.Popen(encoder_command(fps), stdin=subprocess.PIPE, stdout=output, stderr=subprocess.DEVNULL, bufsize=0)
             view = memoryview(jpeg)
             while view:
                 n = process.stdin.write(view)
@@ -161,14 +287,15 @@ def encode(source, *, output=None, fetch=fetch_jpeg, stop=lambda: False, max_fra
             if delay > 0 and not stop() and (max_frames is None or count < max_frames):
                 time.sleep(delay)
     finally:
-        with contextlib.suppress(OSError):
-            process.stdin.close()
-        try:
-            process.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
-    if process.returncode:
+        if process is not None:
+            with contextlib.suppress(OSError):
+                process.stdin.close()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+    if process is not None and process.returncode:
         raise SourceError('Kodowanie Fully Kiosk zakończyło się błędem.')
     return count
 

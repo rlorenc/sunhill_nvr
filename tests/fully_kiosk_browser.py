@@ -15,7 +15,7 @@ with sync_playwright() as p:
     page=browser.new_page(viewport={'width':1500,'height':1000});page.set_default_timeout(5000);errors=[];page.on('pageerror',lambda error:errors.append(str(error)))
     page.set_content(html);page.add_style_tag(content=(ROOT/'app.css').read_text());page.evaluate(setup)
     form=page.locator('#camera-form');assert form.locator('[name=port]').is_disabled();form.locator('[name=source_type]').select_option('fully_kiosk')
-    assert form.locator('[name=username]').is_disabled();assert form.locator('[name=port]').input_value()=='2323';assert form.locator('[name=fps]').input_value()=='5';assert form.locator('[name=password]').get_attribute('required') is not None
+    assert form.locator('[name=username]').is_disabled();assert form.locator('[name=port]').input_value()=='2323';assert form.locator('[name=fps]').input_value()=='1';assert form.locator('[name=password]').get_attribute('required') is not None
     form.locator('[name=ip]').fill('192.168.1.40');form.locator('[name=password]').fill('test&pass');form.locator('[name=name]').fill('Tablet');form.locator('[name=fps]').select_option('3');page.locator('#camera-discover-submit').click()
     page.wait_for_function('requests.length===1 && document.querySelector("#camera-form [name=source_type]").value==="rtsp"')
     payload=page.evaluate('requests[0].body');assert payload['source_type']=='fully_kiosk' and payload['ip']=='192.168.1.40' and payload['fps']=='3' and payload['port']=='2323' and payload['password']=='test&pass' and 'username' not in payload,payload
