@@ -4,7 +4,6 @@ import json
 import re
 from dataclasses import dataclass, field
 from urllib.parse import quote,urlsplit,urlunsplit
-from . import fully_kiosk
 
 SLUG=re.compile(r'[a-z0-9][a-z0-9_-]{0,63}\Z')
 
@@ -53,20 +52,9 @@ def validate(camera: Camera) -> None:
         raise ValueError('invalid camera name')
     if not isinstance(camera.recording,str) or camera.recording not in ('rtsp','none'):
         raise ValueError('invalid recording mode')
-    if fully_kiosk.is_source(camera.main_url):
-        fully_kiosk.parse(camera.main_url)
-        if camera.sub_url is not None:raise ValueError('Fully Kiosk has no substream')
-    else:
-        validate_rtsp(camera.main_url)
-        if camera.sub_url is not None:validate_rtsp(camera.sub_url)
-
-def gateway_sources(slug,main,sub=None):
-    if fully_kiosk.is_source(main):
-        return {slug:fully_kiosk.gateway_source(slug,main), '~'+slug:'rtsp://127.0.0.1:8554/'+slug}
-    result={slug:main}
-    if sub:result[slug+'_sub']=sub
-    result['~'+slug]='ffmpeg:'+slug+'#video=h264#audio=aac'
-    return result
+    validate_rtsp(camera.main_url)
+    if camera.sub_url is not None:
+        validate_rtsp(camera.sub_url)
 
 def go2rtc_config(cameras: list[Camera]) -> str:
     """JSON is valid YAML and avoids raw YAML injection by camera URL or name.
@@ -82,9 +70,16 @@ def go2rtc_config(cameras: list[Camera]) -> str:
         names.add(camera.slug)
         if not camera.enabled:
             continue
-        for alias,source in gateway_sources(camera.slug,camera.main_url,camera.sub_url).items():
-            if alias in streams:raise ValueError('camera stream aliases collide')
+        aliases = [(camera.slug,camera.main_url)]
+        if camera.sub_url:
+            aliases.append((camera.slug+'_sub',camera.sub_url))
+        for alias,source in aliases:
+            if alias in streams:
+                raise ValueError('camera stream aliases collide')
             streams[alias]=source
+        # '~' is forbidden in camera slugs, so this alias cannot shadow an
+        # existing camera or alter the native stream used for recording.
+        streams['~'+camera.slug]='ffmpeg:'+camera.slug+'#video=h264#audio=aac'
     return json.dumps({'api':{'listen':'127.0.0.1:1984'},
                        'rtsp':{'listen':'127.0.0.1:8554'},
                        'webrtc':{'listen':''},'streams':streams},ensure_ascii=False,indent=2)+'\n'

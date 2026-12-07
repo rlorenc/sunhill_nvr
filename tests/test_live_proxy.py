@@ -124,24 +124,6 @@ class LiveProxyTests(unittest.IsolatedAsyncioTestCase):
     self.assertIsNone(live_proxy.authorize_stream(self.dbfile,state,self.token,'~cam'))
     publish('rtsp://replacement');self.assertEqual(auth(),(1,folder.name))
     path.chmod(0o666);self.assertIsNone(auth())
- @unittest.skipUnless(os.geteuid()==0,'root-owned gateway fixture required')
- async def test_fully_kiosk_gateway_fingerprint_and_permissions(self):
-    from sunhill_nvr import fully_kiosk,config_reconcile
-    state=Path(self.tmp.name)/'control';state.mkdir(mode=0o750)
-    folder=state/'config-tablet';folder.mkdir(mode=0o750);(state/'current').symlink_to(folder.name)
-    path=folder/'go2rtc.json';db=database.open_db(self.dbfile)
-    def change(password):
-        with db:db.execute('UPDATE camera_details SET main_url=? WHERE camera_id=1',(fully_kiosk.build('192.168.1.40',password),))
-    def publish():
-        path.write_text(config_reconcile.desired_gateway(db)['go2rtc.json']);path.chmod(0o640)
-    def auth(alias):return live_proxy.authorize_stream(self.dbfile,state,self.token,alias)
-    try:
-        change('old-secret');publish();self.assertEqual(auth('cam'),(1,folder.name));self.assertEqual(auth('~cam'),(1,folder.name));self.assertIsNone(auth('cam_sub'))
-        change('new-secret');self.assertIsNone(auth('cam'));self.assertIsNone(auth('~cam'))
-        publish();self.assertEqual(auth('~cam'),(1,folder.name));self.assertNotIn('secret',path.read_text())
-        with db:db.execute('UPDATE cameras SET enabled=0 WHERE id=1')
-        self.assertIsNone(auth('cam'))
-    finally:db.close()
  async def test_identity_change_during_handshake_denies_old_stream(self):
     identities=iter([(1,'config-old'),(2,'config-new')])
     async def serve(reader,writer):

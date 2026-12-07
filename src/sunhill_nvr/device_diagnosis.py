@@ -141,9 +141,6 @@ def filter_abilities(result,abilities):
 
 
 def diagnose(row):
-    from .fully_kiosk import is_source
-    if is_source(row[0]):
-        return {'controls':{},'settings':[],'native_events':[],'partial':False,'talkback':False,'reboot':False,'firmware_upgrade':False,'checked_at':int(time.time()),'device':{'manufacturer':'Fully Kiosk','model':'Tablet','protocol':'HTTP JPEG'}}
     try:
         with camera_control.Reolink(row[0]) as client:
             abilities=reported_abilities(client)

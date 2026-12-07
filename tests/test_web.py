@@ -177,25 +177,6 @@ class WebTests(unittest.TestCase):
     for patch in ({'REMOTE_ADDR':'192.168.0.8'},{'HTTP_HOST':'192.168.0.9'},{'HTTP_X_SUNHILL_CLIENT_IP':'8.8.8.8'},{'HTTP_HOST':'8.8.8.8','HTTP_X_SUNHILL_LAN_ORIGIN':'http://8.8.8.8'}):
         self.assertEqual(self.app.request_origin({**lan,**patch}),'https://nvr.example')
         self.assertEqual(self.call('/api/login','POST',{'username':'admin','password':'password-for-tests'},extra={**lan,**patch})[0]['status'],'403 Forbidden')
- def test_fully_kiosk_create_edit_and_no_credentials_in_api(self):
-    from unittest.mock import patch
-    from sunhill_nvr import fully_kiosk,cameras
-    cookie,csrf=self.login();payload={'source_type':'fully_kiosk','name':'Tablet','ip':'192.168.1.40','password':'secret&password#','port':2323,'fps':5}
-    with patch('sunhill_nvr.fully_kiosk.probe') as probe:
-        r,b=self.call('/api/cameras','POST',payload,cookie,csrf);self.assertEqual(r['status'],'201 Created',b);cid=json.loads(b)['id'];endpoint=f'/api/cameras/{cid}'
-        probe.assert_called_once()
-        for url in ('/api/cameras',endpoint,'/api/admin/inventory'):
-            r,b=self.call(url,cookie=cookie);self.assertEqual(r['status'],'200 OK');self.assertIn(b'fully_kiosk',b);self.assertNotIn(b'secret',b)
-        self.assertEqual(self.call(endpoint,'PATCH',{'fps':3,'password':''},cookie,csrf)[0]['status'],'200 OK')
-        db=database.open_db(self.file);source=db.execute('SELECT main_url FROM camera_details WHERE camera_id=?',(cid,)).fetchone()[0];db.close()
-        self.assertEqual(fully_kiosk.parse(source),('192.168.1.40',2323,'secret&password#',3));self.assertEqual(probe.call_count,1)
-        guard=json.loads((self.file.parent/'fully-kiosk-poll'/'192.168.1.40.json').read_text());self.assertEqual(guard['cap'],3);self.assertNotIn('secret',str(guard))
-        self.assertEqual(self.call(endpoint,'PATCH',{'main_url':'rtsp://192.168.1.4/main'},cookie,csrf)[0]['status'],'400 Bad Request')
-        self.assertEqual(self.call(endpoint,'PATCH',{'fps':4},cookie,csrf)[0]['status'],'400 Bad Request')
-        self.assertEqual(self.call('/api/cameras','POST',{**payload,'ip':'127.0.0.1'},cookie,csrf)[0]['status'],'400 Bad Request')
-        self.assertEqual(self.call(endpoint,'PATCH',{'enabled':False},cookie,csrf)[0]['status'],'200 OK')
-    config=cameras.go2rtc_config([cameras.Camera('tablet','Tablet',source)])
-    self.assertNotIn('secret',config);self.assertIn('exec:/usr/bin/python3 -m sunhill_nvr.fully_kiosk',config)
  def test_auto_camera_create_and_rediscover_without_leaking_credentials(self):
     from unittest.mock import patch
     from sunhill_nvr.camera_discovery import Streams,DiscoveryError
