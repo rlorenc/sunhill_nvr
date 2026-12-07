@@ -21,7 +21,7 @@ import secrets
 from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
-from . import security,database,workers,archive_time,backup
+from . import security,database,workers,archive_time,backup,fully_kiosk
 from .media_layout import validate_media_layout,nested_auxiliary
 from .cameras import Camera, validate, with_credentials
 from . import camera_discovery,player_assets,camera_statistics,camera_control,camera_settings,camera_events,live_workspace,camera_reboot,motion_search,object_analytics,onvif_capabilities,camera_firmware
@@ -498,9 +498,11 @@ class Application:
                 by_user={u['id']:u for u in users}
                 for uid,cid,download in db.execute('SELECT user_id,camera_id,may_download FROM camera_permissions ORDER BY camera_id'):
                     if uid in by_user:by_user[uid]['permissions'].append({'id':cid,'download':bool(download)})
-                rows=db.execute('SELECT c.id,c.slug,c.name,c.enabled,d.record_mode,d.onvif_url,d.onvif_username,d.onvif_password IS NOT NULL AND d.onvif_password<>\'\',d.clock_offset,d.clock_checked,d.clock_error,d.onvif_auth FROM cameras c JOIN camera_details d ON d.camera_id=c.id ORDER BY c.name').fetchall()
+                rows=db.execute('SELECT c.id,c.slug,c.name,c.enabled,d.record_mode,d.onvif_url,d.onvif_username,d.onvif_password IS NOT NULL AND d.onvif_password<>\'\',d.clock_offset,d.clock_checked,d.clock_error,d.onvif_auth,d.main_url FROM cameras c JOIN camera_details d ON d.camera_id=c.id ORDER BY c.name').fetchall()
                 count=sum(bool(r[3]) and r[5] is not None for r in rows);now=int(time.time());max_age=clock_service.max_sample_age(count)
                 cameras=[{'id':r[0],'slug':r[1],'name':r[2],'enabled':bool(r[3]),'recording':r[4],'accounts':[],
+                          'source_type':'fully_kiosk' if fully_kiosk.is_source(r[12]) else 'rtsp',
+                          **({'fully_kiosk':fully_kiosk.public(r[12])} if fully_kiosk.is_source(r[12]) else {}),
                           'onvif':{'url':r[5] or '', 'username':r[6] or '', 'password_configured':bool(r[7]),
                                    'offset':r[8],'checked':r[9],'error':r[10],'auth_mode':r[11],
                                    'fresh':monitor.sample_fresh(r[9],now,max_age)}} for r in rows]
@@ -618,13 +620,13 @@ class Application:
             if not count:raise APIError('404 Not Found','Nie znaleziono układu')
             return '200 OK',{'ok':True},[]
         if url=='/api/cameras' and method=='GET':
-            rows=db.execute('SELECT cameras.id,cameras.slug,cameras.name,cameras.enabled,camera_details.sub_url,camera_health.state,camera_details.last_file_at,stream_health.state,stream_health.checked_at,camera_details.record_mode,camera_health.last_checked FROM cameras JOIN camera_details ON cameras.id=camera_details.camera_id LEFT JOIN camera_health ON cameras.id=camera_health.camera_id LEFT JOIN stream_health ON cameras.id=stream_health.camera_id ORDER BY cameras.name').fetchall()
+            rows=db.execute('SELECT cameras.id,cameras.slug,cameras.name,cameras.enabled,camera_details.sub_url,camera_health.state,camera_details.last_file_at,stream_health.state,stream_health.checked_at,camera_details.record_mode,camera_health.last_checked,camera_details.main_url FROM cameras JOIN camera_details ON cameras.id=camera_details.camera_id LEFT JOIN camera_health ON cameras.id=camera_health.camera_id LEFT JOIN stream_health ON cameras.id=stream_health.camera_id ORDER BY cameras.name').fetchall()
             storage=db.execute("SELECT state FROM system_health WHERE name='storage'").fetchone()
             paused=storage[0] if storage and storage[0] in ('disk_low','disk_unavailable') else None
             gateway=db.execute("SELECT state,changed_at FROM system_health WHERE name='stream_service'").fetchone()
             gateway_failed=bool(gateway and gateway[0]=='stream_service_error')
             now=int(time.time());stream_age=stream_health.max_sample_age(sum(1 for row in rows if row[3]))
-            result=[{'id':r[0],'slug':r[1],'name':r[2],'may_download':security.may_access(db,user,r[0],download=True),'sub_configured':bool(r[4]),'health':(r[5] or 'unknown') if monitor.sample_fresh(r[10],now,monitor.HEALTH_MAX_AGE) else 'unknown','health_checked_at':r[10],'last_file_at':r[6],'enabled':bool(r[3]),'stream_health':('unknown' if not monitor.sample_fresh(r[8],now,stream_age) or (gateway and gateway[0]=='stream_service_ok' and r[8]<gateway[1]) else (r[7] or 'unknown')),'stream_checked_at':r[8],
+            result=[{'id':r[0],'slug':r[1],'name':r[2],'source_type':'fully_kiosk' if fully_kiosk.is_source(r[11]) else 'rtsp','may_download':security.may_access(db,user,r[0],download=True),'sub_configured':bool(r[4]),'health':(r[5] or 'unknown') if monitor.sample_fresh(r[10],now,monitor.HEALTH_MAX_AGE) else 'unknown','health_checked_at':r[10],'last_file_at':r[6],'enabled':bool(r[3]),'stream_health':('unknown' if not monitor.sample_fresh(r[8],now,stream_age) or (gateway and gateway[0]=='stream_service_ok' and r[8]<gateway[1]) else (r[7] or 'unknown')),'stream_checked_at':r[8],
                      'stream_gateway_failed':gateway_failed,'recording_pause_reason':paused if r[3] and r[9]=='rtsp' else None} for r in rows if user[2]=='admin' or security.may_access(db,user,r[0])]
             return '200 OK',{'cameras':result},[]
         if url=='/api/cameras' and method=='POST':
@@ -632,7 +634,15 @@ class Application:
             data=self.json_body(environ)
             try:
                 detected=None
-                if 'ip' in data:
+                source_type=data.pop('source_type','rtsp')
+                if source_type not in ('rtsp','fully_kiosk'):raise ValueError()
+                if source_type=='fully_kiosk':
+                    if set(data)-{'ip','port','fps','name','slug','password','recording'}:raise ValueError()
+                    uri=fully_kiosk.build(data.get('ip'),data.get('password'),data.get('port',2323),data.get('fps',5))
+                    ip=fully_kiosk.public(uri)['ip']
+                    fully_kiosk.probe(uri)
+                    data={'slug':data.get('slug') or 'tablet-'+ip.replace('.','-'),'name':data.get('name') or 'Tablet '+ip,'main_url':uri,'recording':data.get('recording','rtsp')}
+                elif 'ip' in data:
                     if set(data)-{'ip','name','slug','username','password','recording'}:raise ValueError()
                     ip=camera_discovery.validate_input(data['ip'],data.get('username',''),data.get('password',''))
                     detected=camera_discovery.discover_bounded(ip,data.get('username',''),data.get('password',''))
@@ -644,6 +654,7 @@ class Application:
                     camera=Camera(camera.slug,camera.name,with_credentials(camera.main_url,username,password),
                                   with_credentials(camera.sub_url,username,password) if camera.sub_url else None,camera.recording)
                 validate(camera)
+                if fully_kiosk.is_source(camera.main_url)!=(source_type=='fully_kiosk'):raise ValueError()
                 db.execute('BEGIN IMMEDIATE')
                 self.current_admin(db,token)
                 existing=db.execute('SELECT cameras.slug,camera_details.sub_url FROM cameras JOIN camera_details ON cameras.id=camera_details.camera_id').fetchall()
@@ -656,9 +667,10 @@ class Application:
                 self.audit(db,user[0],'camera.create','camera',cid)
                 db.commit()
                 result={'id':cid}
+                if source_type=='fully_kiosk':result.update({'source_type':'fully_kiosk','sub_configured':False})
                 if detected:result.update({'discovery':detected.method,'sub_configured':bool(detected.sub)})
                 return '201 Created',result,[]
-            except camera_discovery.DiscoveryError as exc:
+            except (camera_discovery.DiscoveryError,fully_kiosk.SourceError) as exc:
                 db.rollback();raise APIError('400 Bad Request',str(exc))
             except (ValueError,sqlite3.IntegrityError):
                 db.rollback()
@@ -937,6 +949,7 @@ class Application:
                     old_target=native_capabilities.key(db,cid)
                     current=db.execute('SELECT onvif_password,onvif_auth FROM camera_details WHERE camera_id=?',(cid,)).fetchone()
                     if not current:raise APIError('404 Not Found','Nie znaleziono kamery')
+                    if fully_kiosk.is_source(db.execute('SELECT main_url FROM camera_details WHERE camera_id=?',(cid,)).fetchone()[0]):raise ValueError()
                     target=data['url'];username=data.get('username','');password=data.get('password') or current[0] or '';auth=data.get('auth_mode',current[1])
                     if auth not in ('digest','wsse') or len(username)>128 or len(password)>512 or any(ord(c)<32 for c in username+password) or (target and auth=='wsse' and not username):raise ValueError()
                     try:(username+password+target).encode('utf-8')
@@ -957,9 +970,9 @@ class Application:
             cid=int(match.group(1))
             if method=='GET':
                 if user[2]!='admin' and not security.may_access(db,user,cid):raise APIError('403 Forbidden','Odmowa dostępu')
-                row=db.execute('SELECT cameras.slug,cameras.name,camera_details.record_mode,camera_details.sub_url,camera_details.last_file_at,camera_details.last_error FROM cameras JOIN camera_details ON cameras.id=camera_details.camera_id WHERE cameras.id=?',(cid,)).fetchone()
+                row=db.execute('SELECT cameras.slug,cameras.name,camera_details.record_mode,camera_details.sub_url,camera_details.last_file_at,camera_details.last_error,camera_details.main_url FROM cameras JOIN camera_details ON cameras.id=camera_details.camera_id WHERE cameras.id=?',(cid,)).fetchone()
                 if not row:raise APIError('404 Not Found','Nie znaleziono kamery')
-                return '200 OK',{'id':cid,'slug':row[0],'name':row[1],'recording':row[2],'sub_configured':bool(row[3]),'last_file_at':row[4],'last_error':row[5]},[]
+                return '200 OK',{'id':cid,'slug':row[0],'name':row[1],'source_type':'fully_kiosk' if fully_kiosk.is_source(row[6]) else 'rtsp','recording':row[2],'sub_configured':bool(row[3]),'last_file_at':row[4],'last_error':row[5]},[]
             self.admin(user)
             if method=='DELETE':
                 db.execute('BEGIN IMMEDIATE')
@@ -977,12 +990,23 @@ class Application:
                 except BaseException:db.rollback();raise
                 return '200 OK',{'ok':True},[]
             data=self.json_body(environ)
-            if set(data)-{'name','main_url','sub_url','recording','enabled','username','password','ip'} or not data:
+            if set(data)-{'name','main_url','sub_url','recording','enabled','username','password','ip','port','fps'} or not data:
                 raise APIError('400 Bad Request','Nieprawidłowe ustawienia kamery')
             try:
                 detected=None
                 if 'enabled' in data and type(data['enabled']) is not bool:raise ValueError()
-                if 'ip' in data:
+                previous=db.execute('SELECT main_url FROM camera_details WHERE camera_id=?',(cid,)).fetchone()
+                tablet=bool(previous and fully_kiosk.is_source(previous[0]))
+                if tablet:
+                    if set(data)-{'name','recording','enabled','ip','port','fps','password'}:raise ValueError()
+                    ip,port,password,fps=fully_kiosk.parse(previous[0])
+                    if 'password' in data and not isinstance(data['password'],str):raise ValueError()
+                    source=fully_kiosk.build(data.get('ip',ip),data.get('password') or password,data.get('port',port),data.get('fps',fps))
+                    if source!=previous[0]:fully_kiosk.probe(source)
+                    data={k:v for k,v in data.items() if k in ('name','recording','enabled')}
+                    data['main_url']=source
+                elif 'port' in data or 'fps' in data:raise ValueError()
+                elif 'ip' in data:
                     if 'main_url' in data or 'sub_url' in data:raise ValueError()
                     if not db.execute('SELECT 1 FROM cameras WHERE id=?',(cid,)).fetchone():raise APIError('404 Not Found','Nie znaleziono kamery')
                     detected=camera_discovery.discover_bounded(data['ip'],data.get('username',''),data.get('password',''))
@@ -991,6 +1015,8 @@ class Application:
                 self.current_admin(db,token)
                 row=db.execute('SELECT cameras.slug,cameras.name,camera_details.main_url,camera_details.sub_url,camera_details.record_mode,cameras.enabled FROM cameras JOIN camera_details ON cameras.id=camera_details.camera_id WHERE cameras.id=?',(cid,)).fetchone()
                 if not row:raise ValueError()
+                if tablet and previous[0]!=row[2]:raise APIError('409 Conflict','Konfiguracja tabletu uległa zmianie')
+                if fully_kiosk.is_source(row[2])!=tablet:raise ValueError()
                 camera=Camera(row[0],data.get('name',row[1]),data.get('main_url',row[2]),data.get('sub_url',row[3]) or None,data.get('recording',row[4]),data.get('enabled',bool(row[5])))
                 username=data.get('username','');password=data.get('password','')
                 if not isinstance(username,str) or not isinstance(password,str):raise ValueError()
@@ -998,6 +1024,7 @@ class Application:
                     camera=Camera(camera.slug,camera.name,with_credentials(camera.main_url,username,password),
                                   with_credentials(camera.sub_url,username,password) if camera.sub_url else None,camera.recording,camera.enabled)
                 validate(camera)
+                if fully_kiosk.is_source(camera.main_url)!=tablet:raise ValueError()
                 existing=db.execute('SELECT cameras.slug,camera_details.sub_url FROM cameras JOIN camera_details ON cameras.id=camera_details.camera_id WHERE cameras.id<>?',(cid,)).fetchall()
                 aliases={alias for slug,sub in existing for alias in ([slug,slug+'_sub'] if sub else [slug])}
                 new_aliases={camera.slug}|({camera.slug+'_sub'} if camera.sub_url else set())
@@ -1021,7 +1048,7 @@ class Application:
                 result={'ok':True}
                 if detected:result.update({'discovery':detected.method,'sub_configured':bool(detected.sub)})
                 return '200 OK',result,[]
-            except camera_discovery.DiscoveryError as exc:
+            except (camera_discovery.DiscoveryError,fully_kiosk.SourceError) as exc:
                 db.rollback();raise APIError('400 Bad Request',str(exc))
             except (ValueError,TypeError,sqlite3.IntegrityError):
                 db.rollback();raise APIError('400 Bad Request','Nieprawidłowe ustawienia kamery')

@@ -274,7 +274,7 @@ def supervise(config,stop):
         while not stop.is_set():
             try:
                 with contextlib.closing(database.open_db(config.database)) as db:
-                    rows=db.execute('SELECT c.id,d.main_url FROM cameras c JOIN camera_details d ON c.id=d.camera_id LEFT JOIN camera_event_options o ON o.camera_id=c.id WHERE c.enabled=1 AND COALESCE(o.enabled,1)=1 ORDER BY c.id').fetchall() if workers.writes_permitted() else []
+                    rows=db.execute('SELECT c.id,d.main_url FROM cameras c JOIN camera_details d ON c.id=d.camera_id LEFT JOIN camera_event_options o ON o.camera_id=c.id WHERE c.enabled=1 AND d.main_url NOT LIKE ? AND COALESCE(o.enabled,1)=1 ORDER BY c.id',('fullykiosk:%',)).fetchall() if workers.writes_permitted() else []
                     wanted={cid:(url,native_capabilities.key(db,cid)) for cid,url in rows}
                 for cid,(spec,cancel,thread) in list(children.items()):
                     if wanted.get(cid)!=spec:cancel.set()

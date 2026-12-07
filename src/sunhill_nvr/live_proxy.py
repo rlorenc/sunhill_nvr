@@ -18,7 +18,7 @@ from pathlib import Path
 from urllib.parse import parse_qs,quote,urlsplit
 from . import database,security,workers
 from .config import load
-from .cameras import camera_aliases
+from .cameras import camera_aliases,gateway_sources
 
 MAX_HEADER=16384
 CHECK_SECONDS=15
@@ -36,9 +36,9 @@ def _resolved_alias(db, token: str, alias: str):
         if len(matches)!=1:return None
         cid,slug,main,sub=matches[0]
         if not security.may_access(db,user,cid,live=True):return None
-        if alias=='~'+slug:
-            expected={alias:'ffmpeg:'+slug+'#video=h264#audio=aac',slug:main}
-        else:expected={alias:main if alias==slug else sub}
+        sources=gateway_sources(slug,main,sub)
+        expected={alias:sources[alias]}
+        if alias=='~'+slug:expected[slug]=sources[slug]
         return cid,expected
 
 
