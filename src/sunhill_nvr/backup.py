@@ -34,6 +34,8 @@ TERMINAL=('completed','incomplete','failed','cancelled')
 MAX_JOBS=64
 MAX_TRANSFERS=4  # concurrency, not a bandwidth limit
 RETRY_SECONDS=86400
+BACKUP_GAP_TOLERANCE_SECONDS=3
+BACKUP_TOTAL_GAP_TOLERANCE_PERCENT=1
 EVENT=re.compile(r'[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}\Z')
 TOKEN_KEY='backup_token_hash'
 
@@ -192,11 +194,63 @@ def gaps_for(start,end,intervals):
     cursor=start;gaps=[]
     for a,b in sorted(intervals):
         a=max(start,a);b=min(end,b)
-        if b<=cursor:continue
+        if b<=a or b<=cursor:continue
         if a>cursor:gaps.append({'start':cursor.isoformat(),'end':a.isoformat()})
         cursor=max(cursor,b)
     if cursor<end:gaps.append({'start':cursor.isoformat(),'end':end.isoformat()})
     return gaps
+
+
+def duration_us(delta):
+    """Exact integer microseconds; never round a gap before classification."""
+    return (delta.days*86400+delta.seconds)*1_000_000+delta.microseconds
+
+
+def coverage_for(start,end,intervals):
+    """Return all gaps and temporal coverage for one requested camera.
+
+    Tolerance is exclusively a final classification policy. It must not be
+    used to alter candidate selection, wait for publication or raw gaps.
+    Inputs are UTC instants (as normalized by parse_instant).
+    """
+    requested=duration_us(end-start)
+    if requested<=0:raise ValueError('invalid coverage range')
+    gaps=gaps_for(start,end,intervals)
+    bounds=[(export_service.parse_instant(g['start']),export_service.parse_instant(g['end'])) for g in gaps]
+    lengths=[duration_us(b-a) for a,b in bounds]
+    total=sum(lengths);largest=max(lengths,default=0)
+    leading=lengths[0] if bounds and bounds[0][0]==start else 0
+    trailing=lengths[-1] if bounds and bounds[-1][1]==end else 0
+    covered=requested-total
+    within=(covered>0 and not leading and not trailing
+            and largest<=BACKUP_GAP_TOLERANCE_SECONDS*1_000_000
+            and total*100<=requested*BACKUP_TOTAL_GAP_TOLERANCE_PERCENT)
+    return gaps,{
+        'requested_seconds':requested/1_000_000,
+        'covered_seconds':covered/1_000_000,
+        'coverage_percent':covered*100/requested,
+        'gap_count':len(gaps),
+        'total_gap_seconds':total/1_000_000,
+        'max_gap_seconds':largest/1_000_000,
+        'gap_tolerance_seconds':BACKUP_GAP_TOLERANCE_SECONDS,
+        'total_gap_tolerance_percent':BACKUP_TOTAL_GAP_TOLERANCE_PERCENT,
+        'total_gap_tolerance_seconds':requested*BACKUP_TOTAL_GAP_TOLERANCE_PERCENT/100_000_000,
+        'leading_gap_seconds':leading/1_000_000,
+        'trailing_gap_seconds':trailing/1_000_000,
+        'within_tolerance':within,
+        'complete':within,
+    }
+
+
+def unresolved_transfers(db,jid):
+    # Retry rows survive restarts and may outlive local discovery. An already
+    # attached, successfully published file resolves its retry row (including
+    # deduplication/recovery by another job). Preserve the existing per-job
+    # relative_path identity used by both backup_attempts and backup_files.
+    return [row[0] for row in db.execute("""SELECT a.relative_path FROM backup_attempts a
+        WHERE a.job_id=? AND NOT EXISTS(SELECT 1 FROM backup_files f
+        WHERE f.job_id=a.job_id AND f.relative_path=a.relative_path)
+        ORDER BY a.relative_path""",(jid,))]
 
 
 def discover(db,jid,start,end):
@@ -564,11 +618,17 @@ def manifest(db,jid):
     job=status(db,jid);start,end=map(export_service.parse_instant,(job['start'],job['end']))
     files=[dict(zip(('camera_id','path','start','end','bytes','sha256','remote_path','segment_id','reused'),row)) for row in db.execute('SELECT camera_id,relative_path,start,end,size,sha256,remote_path,segment_id,reused FROM backup_files WHERE job_id=? ORDER BY start,camera_id',(jid,))]
     for f in files:f['reused']=bool(f['reused'])
-    gaps=[]
+    gaps=[];coverage=[];unresolved=unresolved_transfers(db,jid)
+    slugs=dict(db.execute('SELECT camera_id,slug FROM backup_cameras WHERE job_id=?',(jid,)))
     for cid in job['cameras']:
         intervals=[(export_service.parse_instant(f['start']),export_service.parse_instant(f['end'])) for f in files if f['camera_id']==cid]
-        gaps.extend({'camera_id':cid,**g} for g in gaps_for(start,end,intervals))
-    return {'job_id':jid,'event_id':job['event_id'],'incident_id':job['incident_id'],'start':job['start'],'end':job['end'],'cameras':job['cameras'],'files':files,'gaps':gaps,'integrity':'local_sha256_and_remote_size'}
+        camera_gaps,stats=coverage_for(start,end,intervals)
+        gaps.extend({'camera_id':cid,**g} for g in camera_gaps)
+        pending=sum(path.split('/',1)[0]==slugs[cid] for path in unresolved)
+        stats['unresolved_transfer_count']=pending
+        stats['complete']=stats['within_tolerance'] and pending==0
+        coverage.append({'camera_id':cid,**stats})
+    return {'job_id':jid,'event_id':job['event_id'],'incident_id':job['incident_id'],'start':job['start'],'end':job['end'],'cameras':job['cameras'],'files':files,'gaps':gaps,'coverage':coverage,'unresolved_transfers':unresolved,'integrity':'local_sha256_and_remote_size'}
 
 
 def set_state(db,jid,state, *, error=None,next_attempt=None,report=None,now=None):
@@ -641,6 +701,11 @@ def process(config,db,jid, *, connect=backup_transport.connect,send_file=upload_
         if report['gaps'] and now<end.timestamp()+max(120,2*recording_settings.segment_seconds(db)+60):
             set_state(db,jid,'waiting',next_attempt=now+2);return
         if now<end.timestamp():set_state(db,jid,'waiting',next_attempt=now+2);return
+        if report['unresolved_transfers']:
+            # Missing sources must not become successful simply because their
+            # uncovered interval happens to fit the tolerance. Keep trying
+            # existing discovery/recovery until the original retry deadline.
+            set_state(db,jid,'retrying',error='waiting for source retry',next_attempt=now+min(300,2**min(attempts+1,8)),now=now);return
         raw=dumps(report).encode()
         def check():
             current=db.execute('SELECT status,expires FROM backup_jobs WHERE id=?',(jid,)).fetchone()
@@ -648,7 +713,7 @@ def process(config,db,jid, *, connect=backup_transport.connect,send_file=upload_
         check()
         incident,scope=job_scope(db,jid)
         with connect(d) as client:client.upload(manifest_path(d,jid,eid,incident,scope),Reader(io.BytesIO(raw),check),len(raw),check)
-        check();set_state(db,jid,'incomplete' if report['gaps'] else 'completed',report=report)
+        check();set_state(db,jid,'completed' if report['coverage'] and all(c['complete'] for c in report['coverage']) else 'incomplete',report=report)
     except Exception as exc:
         # Never log or return library exception strings, which may contain secrets.
         error='destination unavailable' if isinstance(exc,backup_transport.DestinationUnavailable) else 'transfer or archive unavailable'

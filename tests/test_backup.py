@@ -486,4 +486,135 @@ DocumentRoot "{www}"
     self.add_camera_recording(1,'Brama',filename=names[0],day='2025/12/31');self.add_camera_recording(1,'Brama',offset=60,filename=names[1],day='2026/01/01')
     result=self.finish(self.incident('event-1'));self.assertEqual(result['status'],'completed');self.assertEqual([f['remote_path'] for f in result['manifest']['files']],[f'/archive/incident-1/01_Brama/{name}' for name in names])
 
+ def finish_coverage(self,jid):
+    for _ in range(20):
+        self.process(jid,now=self.now+1000)
+        state=backup.status(self.db,jid)
+        if state['status'] in backup.TERMINAL:return state
+    self.fail(f'job did not finish: {state}')
+ def test_production_coverage_five_jobs_and_notifications(self):
+    # Synthetic reproduction of reported durations, not original manifests.
+    for cid,gap1,gap2 in [(2,8187,781750),(6,13000,0),(7,0,0),(10,172062,0)]:
+        for i in range(5):
+            gap=gap1 if i==1 else gap2 if i==4 else 0
+            self.add_camera_recording(cid,f'Camera {cid}',offset=i*60+gap/1e6,duration=60-gap/1e6,filename=f'120{i:02d}00.mp4')
+    jobs_=[]
+    for eid,cameras,offset,expected in [('main',[2,6,7],0,21187),('yard-1',[10],0,172062),('parking',[6],30,13000),('yard-2',[10],30,172062),('gate',[2],30,789937)]:
+        jid=self.incident(eid,cameras=cameras,start=(self.start+timedelta(seconds=offset)).isoformat(),end=(self.start+timedelta(seconds=offset+240)).isoformat());jobs_.append((jid,expected))
+    for jid,expected in jobs_:
+        state=self.finish_coverage(jid);self.assertEqual(state['status'],'completed');r=state['manifest']
+        self.assertEqual(sum(round(c['total_gap_seconds']*1e6) for c in r['coverage']),expected)
+        self.assertTrue(all(c['complete'] for c in r['coverage']));self.assertTrue(r['gaps']);self.assertFalse(r['unresolved_transfers'])
+        self.assertEqual(json.loads(next(v for p,v in self.sent.items() if p.endswith(jid+'/manifest.json'))),r)
+    self.assertEqual(len([p for p in self.uploads if p.endswith('.mp4')]),19)
+    self.assertGreater(sum(backup.status(self.db,j)['reused_files'] for j,_ in jobs_),0)
+    delivered=[]
+    def sender(url,token,**kwargs):delivered.append(json.loads(home_assistant.build_request(url,token,**kwargs).data))
+    health_service.deliver(self.db,send=sender)
+    self.assertEqual(sum(n['state']=='backup_completed' for n in delivered),5);self.assertFalse(any(n['state']=='backup_incomplete' for n in delivered))
+ def test_coverage_wait_preserved_and_restart(self):
+    self.data['end']=(self.start+timedelta(seconds=240)).isoformat()
+    self.add(duration=119.827938);self.add(offset=120,duration=120,name='120200.mp4');jid=self.enqueue()
+    near_end=int(self.start.timestamp())+241
+    self.process(jid,now=near_end);self.process(jid,now=near_end)
+    self.assertEqual(backup.status(self.db,jid)['status'],'waiting');self.assertEqual(len(self.uploads),2)
+    self.db.close();self.db=database.open_db(self.db_path);self.addCleanup(self.db.close);backup.recover_claims(self.db)
+    state=self.finish_coverage(jid);self.assertEqual(state['status'],'completed');self.assertEqual(state['manifest']['coverage'][0]['total_gap_seconds'],.172062)
+    self.assertEqual(state['manifest']['gaps'],[{'camera_id':1,'start':(self.start+timedelta(seconds=119.827938)).isoformat(),'end':(self.start+timedelta(seconds=120)).isoformat()}])
+    self.assertEqual(len([p for p in self.uploads if p.endswith('.mp4')]),2)
+ def test_missing_camera_in_multi_camera_job(self):
+    self.data['end']=(self.start+timedelta(seconds=240)).isoformat()
+    for cid in range(1,12):self.add_camera_recording(cid,f'Camera {cid}',duration=240)
+    with self.db:self.db.execute("DELETE FROM recordings WHERE camera='cam-11'")
+    jid=self.incident('all',cameras='all');r=self.finish_coverage(jid);self.assertEqual(r['status'],'incomplete');self.assertEqual(len(r['manifest']['coverage']),11)
+    self.assertEqual([c['camera_id'] for c in r['manifest']['coverage'] if not c['complete']],[11])
+ def test_failed_transfer_lost_source_blocks_even_full_coverage(self):
+    self.add();lost=self.add(offset=20,duration=.5,name='short.mp4');jid=self.enqueue()
+    def fail_one(config,jid,eid,d,item,**kwargs):
+        if item[1]==lost:raise backup_transport.TransferError('test failure')
+        return self.send(config,jid,eid,d,item,**kwargs)
+    backup.process(self.config,self.db,jid,connect=self.connect,send_file=fail_one)
+    self.assertEqual(backup.status(self.db,jid)['status'],'retrying')
+    (self.root/lost).unlink()
+    with self.db:self.db.execute('DELETE FROM recordings WHERE relative_path=?',(lost,))
+    self.db.close();self.db=database.open_db(self.db_path);self.addCleanup(self.db.close)
+    self.process(jid,now=self.now+1000);self.assertEqual(backup.status(self.db,jid)['status'],'retrying')
+    report=backup.manifest(self.db,jid);self.assertEqual(report['gaps'],[]);self.assertTrue(report['coverage'][0]['within_tolerance']);self.assertFalse(report['coverage'][0]['complete']);self.assertEqual(report['unresolved_transfers'],[lost])
+    expires=self.db.execute('SELECT expires FROM backup_jobs WHERE id=?',(jid,)).fetchone()[0]
+    self.process(jid,now=expires);self.assertEqual(backup.status(self.db,jid)['status'],'failed')
+    self.assertFalse(any(p.endswith('manifest.json') for p in self.uploads))
+ def test_deduplicated_file_resolves_stale_attempt(self):
+    rel=self.add(duration=29.99);self.add(offset=30,duration=30,name='120030.mp4')
+    j1=self.incident('first');j2=self.incident('second')
+    with self.db:self.db.execute('INSERT INTO backup_attempts VALUES(?,?,?,1)',(j2,rel,self.now+300))
+    r1=self.finish_coverage(j1);r2=self.finish_coverage(j2)
+    self.assertEqual(r1['status'],'completed');self.assertEqual(r2['status'],'completed');self.assertEqual(r2['reused_files'],2);self.assertFalse(r2['manifest']['unresolved_transfers']);self.assertEqual(len([p for p in self.uploads if p.endswith('.mp4')]),2)
+ def test_manifest_transfer_failure_does_not_complete(self):
+    self.add(duration=29.99);self.add(offset=30,duration=30,name='120030.mp4');jid=self.enqueue();self.process(jid)
+    @contextlib.contextmanager
+    def fail(_):raise backup_transport.DestinationUnavailable('offline');yield
+    backup.process(self.config,self.db,jid,connect=fail,send_file=self.send,now=self.now+1000)
+    self.assertEqual(backup.status(self.db,jid)['status'],'retrying');self.assertIsNone(backup.status(self.db,jid)['manifest'])
+    r=self.finish_coverage(jid);self.assertEqual(r['status'],'completed');self.assertEqual(len([p for p in self.uploads if p.endswith('.mp4')]),2)
+ def test_missing_segment_and_edge_gaps_end_to_end(self):
+    self.data['end']=(self.start+timedelta(seconds=240)).isoformat()
+    # Camera 1: genuine 60-second missing segment. Camera 2: tiny leading
+    # gap. Camera 3: tiny trailing gap. All are independently incomplete.
+    self.add_camera_recording(1,'Missing segment',duration=60,filename='first.mp4')
+    self.add_camera_recording(1,'Missing segment',offset=120,duration=120,filename='last.mp4')
+    self.add_camera_recording(2,'Leading gap',offset=.000001,duration=239.999999,filename='first.mp4')
+    self.add_camera_recording(3,'Trailing gap',duration=239.999999,filename='first.mp4')
+    self.data['cameras']=[1,2,3];jid=self.enqueue();r=self.finish_coverage(jid)
+    self.assertEqual(r['status'],'incomplete');self.assertEqual(r['files'],4)
+    self.assertEqual([c['total_gap_seconds'] for c in r['manifest']['coverage']],[60,.000001,.000001])
+    self.assertTrue(all(not c['complete'] for c in r['manifest']['coverage']))
+    self.assertEqual(self.db.execute('SELECT state FROM pending_notifications ORDER BY rowid DESC LIMIT 1').fetchone()[0],'backup_incomplete')
+ def test_parallel_jobs_with_tolerated_gap(self):
+    self.add(duration=29.99);self.add(offset=30,duration=30,name='120030.mp4')
+    ids=[self.incident(f'parallel-{i}') for i in range(4)]
+    barrier=threading.Barrier(4)
+    def run(jid):
+        with contextlib.closing(database.open_db(self.db_path)) as db:
+            barrier.wait(5)
+            backup.process(self.config,db,jid,connect=self.connect,send_file=self.send,now=self.now+1000)
+    with ThreadPoolExecutor(max_workers=4) as pool:list(pool.map(run,ids))
+    for jid in ids:
+        r=self.finish_coverage(jid);self.assertEqual(r['status'],'completed');self.assertEqual(r['manifest']['coverage'][0]['total_gap_seconds'],.01)
+    self.assertEqual(len([p for p in self.uploads if p.endswith('.mp4')]),2)
+ def test_old_terminal_manifest_not_reclassified(self):
+    self.add(duration=30);jid=self.enqueue();self.process(jid);self.process(jid,now=self.now+1000)
+    self.assertEqual(backup.status(self.db,jid)['status'],'incomplete')
+    old=backup.status(self.db,jid)['manifest'];old.pop('coverage');old.pop('unresolved_transfers')
+    with self.db:self.db.execute('UPDATE backup_jobs SET manifest_json=? WHERE id=?',(backup.dumps(old),jid))
+    self.process(jid,now=self.now+2000);self.assertEqual(backup.status(self.db,jid)['manifest'],old);self.assertEqual(backup.status(self.db,jid)['status'],'incomplete')
+
+class CoverageTests(unittest.TestCase):
+ def evaluate(self,segments,seconds=240):
+    start=datetime(2026,12,8,9,0,tzinfo=timezone.utc)
+    intervals=[(start+timedelta(microseconds=a),start+timedelta(microseconds=b)) for a,b in segments]
+    return backup.coverage_for(start,start+timedelta(seconds=seconds),intervals)
+ def test_no_gaps_overlap_and_invalid_intervals(self):
+    gaps,c=self.evaluate([(-100,100_000_000),(50_000_000,240_000_100),(250_000_000,260_000_000),(-20,-10),(10,10),(120_000_000,110_000_000)])
+    self.assertEqual(gaps,[]);self.assertEqual(c['covered_seconds'],240);self.assertEqual(c['coverage_percent'],100);self.assertTrue(c['complete'])
+    gaps,c=self.evaluate([(100,100),(200,100),(250_000_000,260_000_000)])
+    self.assertEqual(c['covered_seconds'],0);self.assertEqual(c['total_gap_seconds'],240);self.assertEqual(len(gaps),1);self.assertFalse(c['complete'])
+ def test_single_gap_production_and_boundaries(self):
+    for seconds,gap,complete in [(240,8187,True),(240,13000,True),(240,172062,True),(240,781750,True),(240,1000000,True),(240,1000001,True),(240,2100000,True),(240,2400000,True),(240,2400001,False),(600,3000000,True),(600,3000001,False),(240,60_000_000,False)]:
+        with self.subTest(seconds=seconds,gap_us=gap):
+            gaps,c=self.evaluate([(0,60_000_000),(60_000_000+gap,seconds*1_000_000)],seconds)
+            self.assertEqual(len(gaps),1);self.assertEqual(c['total_gap_seconds'],gap/1e6);self.assertEqual(c['max_gap_seconds'],gap/1e6)
+            self.assertEqual(c['covered_seconds'],(seconds*1_000_000-gap)/1e6);self.assertEqual(c['coverage_percent'],(seconds*1_000_000-gap)*100/(seconds*1_000_000));self.assertEqual(c['complete'],complete)
+ def test_combined_gaps_exact_threshold(self):
+    for second,complete in [(1_199_999,True),(1_200_000,True),(1_200_001,False),(1_300_000,False)]:
+        with self.subTest(second_gap=second):
+            gaps,c=self.evaluate([(0,60_000_000),(61_200_000,120_000_000),(120_000_000+second,240_000_000)])
+            self.assertEqual(len(gaps),2);self.assertEqual(c['complete'],complete);self.assertEqual(c['total_gap_tolerance_seconds'],2.4)
+ def test_edges_and_missing_camera_never_tolerated(self):
+    for intervals in [[],[(1,240_000_000)],[(0,239_999_999)],[(1,239_999_999)]]:
+        with self.subTest(intervals=intervals):
+            gaps,c=self.evaluate(intervals);self.assertFalse(c['complete']);self.assertTrue(c['leading_gap_seconds'] or c['trailing_gap_seconds']);self.assertTrue(gaps)
+ def test_short_request_percentage_is_not_rounded(self):
+    for gap,complete in [(10_000,True),(10_001,False)]:
+        gaps,c=self.evaluate([(0,100_000),(100_000+gap,1_000_000)],1);self.assertEqual(c['complete'],complete)
+
 if __name__=='__main__':unittest.main()

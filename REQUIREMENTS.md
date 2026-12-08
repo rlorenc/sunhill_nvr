@@ -1,5 +1,10 @@
 # Wymagania Sunhill NVR
 
+## 2.0.8 - decyzja użytkownika
+
+- Decyzja użytkownika: klasyfikacja kopii według pokrycia niezależnie dla każdej wymaganej kamery; pojedyncza luka wewnętrzna do 3 s i suma wszystkich luk do 1% żądanego zakresu (oba limity włącznie), bez tolerancji luk brzegowych lub nierozwiązanych transferów. Dla 240 s efektywny limit to 2,4 s. Zatwierdzono 3 s jako nadrzędny limit wobec niespójnych przykładów 1 i 2 s. Zachować pełne gaps, unikalne pokrycie, manifest, statusy REST/HA, wybór i oczekiwanie na segmenty, deduplikację i oryginalne MP4. Bez migracji bazy i zmian konfiguracji HA.
+
+
 ## 2.0.7 - decyzja użytkownika
 
 - Nowe incydenty: `{directory}/{incident_id}/{camera_id}_{camera_name}/{filename}.mp4`, bez katalogów technicznych i dat; oryginalna nazwa z offsetem, nazwa kamery ustalona przy pierwszym zleceniu w incydencie, transliteracja i walidacja ścieżek. Kolizje rozwiązywać deterministycznie i trwale przed transferem; nie nadpisywać dowodów. Zachować deduplikację, sumy, statystyki, obsługę aliasów, retry, restart, protokoły i diagnostykę. Stare incydenty i ścieżki bez zmian, migracja rozszerzająca. Manifesty pod `events`, kontrakt REST i integracja HA bez zmian. Bez nowego panelu WWW i bez modyfikacji `.htaccess`. Testy i ograniczenia: [STATUS](STATUS.md), [API](docs/backup-api.md). Pozostałe wymagania bez zmian.
