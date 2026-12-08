@@ -1,4 +1,4 @@
-"""Upload-only FTP/FTPS/SFTP clients. No shell, credentials in argv, or plaintext logs."""
+"""FTP/FTPS/SFTP backup clients with safe publication and read-back verification."""
 from __future__ import annotations
 import base64
 import contextlib
@@ -106,11 +106,27 @@ def components(path):
     return parts
 
 
+def _before_publish(reader):
+    callback=getattr(reader,'before_publish',None)
+    if callback:callback()
+
+
+def _verify_existing(client,path,reader,size,check):
+    if client.inspect(path,check)!=size:raise TransferError('existing remote file differs')
+    while reader.read(256*1024):pass
+    if reader.size!=size or not hmac.compare_digest(client.inspect(path,check,digest=True),reader.digest.hexdigest()):
+        raise TransferError('existing remote file differs')
+    reader.reused_remote=True
+    _before_publish(reader)
+    check()
+
+
 class FTP:
-    def __init__(self,client):self.client=client
-    def upload(self,path,reader,size,check):
+    def __init__(self,client):self.client=client;self.home=None
+    def _enter(self,path):
         ftp=self.client;parts=components(path);name=parts.pop()
-        if path.startswith('/'):ftp.cwd('/')
+        if self.home is None:self.home=ftp.pwd()
+        ftp.cwd('/' if path.startswith('/') else self.home)
         for part in parts:
             try:ftp.cwd(part)
             except ftplib.error_perm as exc:
@@ -118,36 +134,51 @@ class FTP:
                 try:ftp.mkd(part)
                 except ftplib.error_perm:pass
                 ftp.cwd(part)
-        check()
-        if getattr(reader,'recover_existing',False):
-            # A prior attempt may have committed the final name just before
-            # losing its SQLite transaction. Verify it before another STOR.
-            ftp.voidcmd('TYPE I')
-            try:existing=ftp.size(name)
-            except ftplib.error_perm as exc:
-                if not str(exc).startswith('550'):raise
-                existing=None
-            if existing is not None:
-                if existing!=size:raise TransferError('existing remote file differs')
-                while reader.read(256*1024):pass
-                digest=hashlib.sha256()
-                def consume(chunk):check();digest.update(chunk)
-                ftp.retrbinary('RETR '+name,consume,blocksize=256*1024)
-                if reader.size!=size or not hmac.compare_digest(digest.digest(),reader.digest.digest()):raise TransferError('existing remote file differs')
-                check();return
+        return name
+    def _size(self,name):
+        ftp=self.client;ftp.voidcmd('TYPE I')
+        try:
+            size=ftp.size(name)
+            if not isinstance(size,int) or size<0:raise TransferError('invalid remote size')
+            return size
+        except ftplib.error_perm as exc:
+            if not str(exc).startswith('550'):raise
+            # 550 also means access denied. Only a successful directory
+            # listing with the name absent can establish nonexistence.
+            try:names=[n for n,_ in ftp.mlsd()]
+            except ftplib.error_perm:
+                try:names=ftp.nlst()
+                except ftplib.error_perm:raise TransferError('cannot verify remote path') from None
+            if any(n.rstrip('/').rsplit('/',1)[-1].casefold()==name.casefold() for n in names):
+                raise TransferError('cannot inspect existing remote file')
+            return None
+    def inspect(self,path,check,*,digest=False):
+        name=self._enter(path);check();size=self._size(name)
+        if not digest or size is None:return size
+        sha=hashlib.sha256();count=0
+        def consume(chunk):
+            nonlocal count
+            check();sha.update(chunk);count+=len(chunk)
+        self.client.retrbinary('RETR '+name,consume,blocksize=256*1024)
+        if count!=size:raise TransferError('remote file changed')
+        return sha.hexdigest()
+    def upload(self,path,reader,size,check):
+        ftp=self.client;name=self._enter(path);check();mp4=name.lower().endswith('.mp4')
+        if mp4 and self._size(name) is not None:
+            _verify_existing(self,path,reader,size,check);return
         ftp.storbinary('STOR '+name+'.part',reader,blocksize=256*1024)
         ftp.voidcmd('TYPE I')
         if ftp.size(name+'.part')!=size:raise TransferError('remote size mismatch')
-        check()
+        _before_publish(reader);check()
+        if mp4 and self._size(name) is not None:
+            # Never overwrite, even on an FTP server where RNTO replaces.
+            # The singleton worker and collision-family lock cover our writers;
+            # FTP cannot atomically exclude unrelated external writers.
+            raise TransferError('remote file appeared during transfer')
         try:ftp.rename(name+'.part',name)
         except ftplib.error_perm:
-            # Crash after a successful remote rename but before the SQLite
-            # commit: accept an existing final only after verifying its bytes.
             if not hasattr(reader,'digest') or ftp.size(name)!=size:raise
-            digest=hashlib.sha256()
-            def consume(chunk):check();digest.update(chunk)
-            ftp.retrbinary('RETR '+name,consume,blocksize=256*1024)
-            if not hmac.compare_digest(digest.digest(),reader.digest.digest()):raise TransferError('existing remote file differs')
+            if not hmac.compare_digest(self.inspect(path,check,digest=True),reader.digest.hexdigest()):raise TransferError('existing remote file differs')
             try:ftp.delete(name+'.part')
             except ftplib.error_perm:pass
         if ftp.size(name)!=size:raise TransferError('remote size mismatch')
@@ -155,7 +186,7 @@ class FTP:
 
 class SFTP:
     def __init__(self,client):self.client=client
-    def upload(self,path,reader,size,check):
+    def _enter(self,path):
         client=self.client;parts=components(path);name=parts.pop();root='/' if path.startswith('/') else '.'
         for part in parts:
             root=root.rstrip('/')+'/'+part
@@ -163,38 +194,36 @@ class SFTP:
             except FileNotFoundError:
                 try:client.mkdir(root)
                 except OSError:client.stat(root)
-        final=root.rstrip('/')+'/'+name;partial=final+'.part'
-        check()
-        if getattr(reader,'recover_existing',False):
-            try:existing=client.stat(final).st_size
-            except FileNotFoundError:existing=None
-            if existing is not None:
-                if existing!=size:raise TransferError('existing remote file differs')
-                while reader.read(256*1024):pass
-                digest=hashlib.sha256()
-                with client.open(final,'rb') as previous:
-                    while True:
-                        check();chunk=previous.read(256*1024)
-                        if not chunk:break
-                        digest.update(chunk)
-                if reader.size!=size or not hmac.compare_digest(digest.digest(),reader.digest.digest()):raise TransferError('existing remote file differs')
-                check();return
+        return root.rstrip('/')+'/'+name
+    def inspect(self,path,check,*,digest=False):
+        final=self._enter(path);check()
+        try:size=self.client.stat(final).st_size
+        except FileNotFoundError:return None
+        if not digest:return size
+        sha=hashlib.sha256();count=0
+        with self.client.open(final,'rb') as previous:
+            while True:
+                check();chunk=previous.read(256*1024)
+                if not chunk:break
+                sha.update(chunk);count+=len(chunk)
+        if count!=size:raise TransferError('remote file changed')
+        return sha.hexdigest()
+    def upload(self,path,reader,size,check):
+        client=self.client;final=self._enter(path);partial=final+'.part';check();mp4=final.lower().endswith('.mp4')
+        if mp4 and self.inspect(path,check) is not None:
+            _verify_existing(self,path,reader,size,check);return
         client.putfo(reader,partial,file_size=size,confirm=True)
         if client.stat(partial).st_size!=size:raise TransferError('remote size mismatch')
-        check()
-        try:client.posix_rename(partial,final)
+        _before_publish(reader);check()
+        if mp4 and self.inspect(path,check) is not None:raise TransferError('remote file appeared during transfer')
+        try:
+            if mp4:client.rename(partial,final) # standard SFTP: no replacement
+            else:
+                try:client.posix_rename(partial,final)
+                except OSError:client.rename(partial,final)
         except OSError:
-            # Standard SFTP rename is sufficient when the final name is new.
-            try:client.rename(partial,final)
-            except OSError:
-                if not hasattr(reader,'digest') or client.stat(final).st_size!=size:raise
-                digest=hashlib.sha256()
-                with client.open(final,'rb') as previous:
-                    while True:
-                        check();chunk=previous.read(256*1024)
-                        if not chunk:break
-                        digest.update(chunk)
-                if not hmac.compare_digest(digest.digest(),reader.digest.digest()):raise TransferError('existing remote file differs')
-                try:client.remove(partial)
-                except OSError:pass
+            if not hasattr(reader,'digest') or client.stat(final).st_size!=size:raise
+            if not hmac.compare_digest(self.inspect(path,check,digest=True),reader.digest.hexdigest()):raise TransferError('existing remote file differs')
+            try:client.remove(partial)
+            except OSError:pass
         if client.stat(final).st_size!=size:raise TransferError('remote size mismatch')

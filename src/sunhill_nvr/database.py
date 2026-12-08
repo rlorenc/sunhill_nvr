@@ -193,6 +193,16 @@ CREATE TABLE backup_segments (
  CHECK((state='completed')=(sha256 IS NOT NULL))
 );
 CREATE INDEX idx_backup_segments_coverage ON backup_segments(incident_id,destination_key,state,camera_id,start);
+''',
+19: '''
+CREATE TABLE backup_incidents (incident_id TEXT PRIMARY KEY, layout_version INTEGER NOT NULL CHECK(layout_version IN (1,2)), created INTEGER NOT NULL);
+INSERT INTO backup_incidents SELECT incident_id,1,min(created) FROM backup_jobs WHERE incident_id IS NOT NULL GROUP BY incident_id;
+INSERT OR IGNORE INTO backup_incidents SELECT DISTINCT incident_id,1,0 FROM backup_segments;
+CREATE TABLE backup_incident_cameras (incident_id TEXT NOT NULL REFERENCES backup_incidents(incident_id), camera_id INTEGER NOT NULL, directory_name TEXT NOT NULL, PRIMARY KEY(incident_id,camera_id));
+ALTER TABLE backup_segments ADD COLUMN path_finalized INTEGER NOT NULL DEFAULT 1 CHECK(path_finalized IN (0,1));
+ALTER TABLE backup_segments ADD COLUMN expected_sha256 TEXT;
+CREATE UNIQUE INDEX idx_backup_segment_remote ON backup_segments(incident_id,destination_key,remote_path) WHERE path_finalized=1;
+CREATE INDEX idx_backup_segment_alias ON backup_segments(incident_id,segment_id,state);
 '''
 }
 

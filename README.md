@@ -1,5 +1,7 @@
 # Sunhill NVR
 
+2.0.7: czytelna struktura kopii alarmowych nowych incydentów, trwałe ścieżki, ochrona przed kolizjami i zachowanie deduplikacji. Aktualizacja z 2.0.6 bez zmian konfiguracji HA i istniejących plików zdalnych. Kandydat instalacyjny; odbiór i ograniczenia w [HANDOVER](HANDOVER.md), [API](docs/backup-api.md).
+
 2.0.6: powrót do obsługi kamer sprzed tabletów. Przed aktualizacją usuń źródła Fully Kiosk z konfiguracji w 2.0.5 i zabezpiecz potrzebne nagrania. Szczegóły w [HANDOVER](HANDOVER.md).
 
 2.0.2: kopie alarmowe FTP/FTPS/SFTP inicjowane przez HA z trwałą deduplikacją segmentów w obrębie incydentu, bez limitu przepustowości. [API kopii](docs/backup-api.md). Kandydat instalacyjny, bez odbioru produkcyjnego. Szczegóły: [CHANGELOG](CHANGELOG.md), [HANDOVER](HANDOVER.md).

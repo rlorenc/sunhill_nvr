@@ -18,12 +18,16 @@ import stat
 import tempfile
 import threading
 import time
+import unicodedata
+import weakref
 from . import archive_time,database,export_service,recording_settings,security,workers,backup_transport
 from .files import acquire_shared,open_confined,recorded_identity
 from .retention import shared_archive_lock,exclusive_worker_lock,RetentionBusy
 from .storage import space_for
 
 _STOP=threading.Event()
+_PATH_LOCKS=weakref.WeakValueDictionary()
+_PATH_LOCKS_GUARD=threading.Lock()
 
 ACTIVE=('queued','running','retrying','waiting')
 TERMINAL=('completed','incomplete','failed','cancelled')
@@ -149,15 +153,18 @@ def enqueue(db,db_path,authorization,data, *, now=None):
             return status(db,old[0])
         if db.execute("SELECT count(*) FROM backup_jobs WHERE status IN ('queued','running','retrying','waiting')").fetchone()[0]>=MAX_JOBS:raise Conflict('queue full')
         if cameras=='all':
-            selected=db.execute("SELECT c.id,c.slug FROM cameras c JOIN camera_details d ON d.camera_id=c.id WHERE c.enabled=1 AND d.record_mode='rtsp' ORDER BY c.id").fetchall()
+            selected=db.execute("SELECT c.id,c.slug,c.name FROM cameras c JOIN camera_details d ON d.camera_id=c.id WHERE c.enabled=1 AND d.record_mode='rtsp' ORDER BY c.id").fetchall()
         else:
-            selected=db.execute('SELECT id,slug FROM cameras WHERE id IN ('+','.join('?'*len(cameras))+') ORDER BY id',cameras).fetchall()
+            selected=db.execute('SELECT id,slug,name FROM cameras WHERE id IN ('+','.join('?'*len(cameras))+') ORDER BY id',cameras).fetchall()
             if len(selected)!=len(cameras):raise ValueError('unknown cameras')
         if not selected or len(selected)>256:raise ValueError('no cameras')
+        db.execute('INSERT OR IGNORE INTO backup_incidents VALUES(?,2,?)',(incident,now))
+        if layout(db,incident)==2:
+            db.executemany('INSERT OR IGNORE INTO backup_incident_cameras VALUES(?,?,?)',[(incident,cid,camera_directory(cid,name)) for cid,slug,name in selected])
         jid=secrets.token_hex(16);expires=int(max(now,export_service.parse_instant(end).timestamp())+RETRY_SECONDS)
         db.execute('INSERT INTO backup_jobs(id,event_id,request_hash,start,end,created,updated,expires,next_attempt,status,credentials,protocol,incident_id,destination_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                    (jid,eid,digest,start,end,now,now,expires,now,'queued',cipher.encrypt(dumps(d).encode()),d['protocol'],incident,scope))
-        db.executemany('INSERT INTO backup_cameras VALUES(?,?,?)',[(jid,cid,slug) for cid,slug in selected])
+        db.executemany('INSERT INTO backup_cameras VALUES(?,?,?)',[(jid,cid,slug) for cid,slug,name in selected])
         return status(db,jid)
 
 
@@ -256,6 +263,100 @@ def shared_path(d,incident,scope,sid,path):
     return d['directory'].rstrip('/')+'/'+incident+'/segments/'+scope+'/'+sid+'/'+path
 
 
+def layout(db,incident):
+    row=db.execute('SELECT layout_version FROM backup_incidents WHERE incident_id=?',(incident,)).fetchone()
+    return row[0] if row else 1
+
+
+def camera_directory(cid,name):
+    name=unicodedata.normalize('NFKD',name.translate(str.maketrans('łŁ','lL'))).encode('ascii','ignore').decode()
+    name=re.sub(r'[^A-Za-z0-9]+','_',name).strip('_') or 'Kamera'
+    prefix=f'{cid:02d}_'
+    return prefix+name[:180-len(prefix)].rstrip('_')
+
+
+def flat_path(db,d,incident,cid,filename):
+    folder=db.execute('SELECT directory_name FROM backup_incident_cameras WHERE incident_id=? AND camera_id=?',(incident,cid)).fetchone()[0]
+    path=d['directory'].rstrip('/')+'/'+incident+'/'+folder+'/'+filename
+    backup_transport.components(path)
+    return path
+
+
+def path_lock(incident,cid,filename):
+    # Lock only a collision family, including names already ending with a
+    # generated suffix. Distinct timestamps can still use all four workers.
+    # Do not infer remote filesystem identity from DNS, account or protocol.
+    stem=Path(filename).stem.casefold()
+    while True:
+        shorter=re.sub(r'_(?:[0-9a-f]{8}|[0-9a-f]{16}|[0-9a-f]{32}|[0-9a-f]{64})$', '', stem)
+        if shorter==stem:break
+        stem=shorter
+    with _PATH_LOCKS_GUARD:
+        key=(incident,cid,stem,Path(filename).suffix.casefold())
+        lock=_PATH_LOCKS.get(key)
+        if lock is None:lock=threading.Lock();_PATH_LOCKS[key]=lock
+        return lock
+
+
+def choose_path(db,d,key,owner,item,client,reader,check):
+    incident,scope,sid=key;cid,path,_,_,size,*_=item
+    remote,finalized=db.execute('SELECT remote_path,path_finalized FROM backup_segments WHERE incident_id=? AND destination_key=? AND segment_id=?',key).fetchone()
+    if finalized:return remote
+    base=Path(path).name;stem=Path(base).stem;ext=Path(base).suffix
+    if ext.lower()!='.mp4':raise ValueError('not an MP4')
+    # A completed alias may already have a collision suffix; try it only
+    # when the actual remote bytes match. Do not use a suffix on a new server
+    # simply because another server needed one.
+    aliases=db.execute("SELECT DISTINCT remote_path,coalesce(sha256,expected_sha256) FROM backup_segments WHERE incident_id=? AND segment_id=? AND destination_key<>? AND path_finalized=1 AND coalesce(sha256,expected_sha256) IS NOT NULL ORDER BY remote_path",(incident,sid,scope)).fetchall()
+    known_sha=None
+    def matches(candidate,expected=None):
+        nonlocal known_sha
+        existing=client.inspect(candidate,check)
+        if existing is None:return None
+        if existing!=size:return False
+        if known_sha is None:
+            digest=hashlib.sha256()
+            while True:
+                check();chunk=reader.stream.read(256*1024)
+                if not chunk:break
+                digest.update(chunk)
+            reader.stream.seek(0);known_sha=digest.hexdigest()
+        if expected is not None and not hmac.compare_digest(expected,known_sha):return False
+        return hmac.compare_digest(client.inspect(candidate,check,digest=True),known_sha)
+    def occupied(candidate):
+        return db.execute('SELECT 1 FROM backup_segments WHERE incident_id=? AND destination_key=? AND remote_path=? AND segment_id<>? AND path_finalized=1 LIMIT 1',(incident,scope,candidate,sid)).fetchone() is not None
+    candidates=[base]+[stem+'_'+sid[:n]+ext for n in (8,16,32,64) if len(stem)+n+1+len(ext)<=180]
+    chosen=None
+    for other,sha in aliases:
+        candidate=flat_path(db,d,incident,cid,Path(other).name)
+        if not occupied(candidate) and matches(candidate,sha) is True:chosen=candidate;break
+    if chosen is None:
+        for name in candidates:
+            candidate=flat_path(db,d,incident,cid,name)
+            if occupied(candidate):continue
+            match=matches(candidate)
+            if match is False:continue
+            # A different segment already known at this physical filename is
+            # a collision even when both originals happen to have equal bytes.
+            if match is True and db.execute("""SELECT 1 FROM backup_segments WHERE incident_id=? AND camera_id=? AND destination_key<>? AND segment_id<>? AND state='completed' AND sha256=? AND substr(remote_path,-length(?))=? LIMIT 1""",(incident,cid,scope,sid,known_sha,'/'+name,'/'+name)).fetchone():continue
+            if match is None:
+                # A pending final reservation in another target may be an
+                # alias. If a partial exists, do not overwrite its staging
+                # bytes; if absent, defer a potentially conflicting active
+                # reservation until its owner resolves it.
+                pending=db.execute("""SELECT 1 FROM backup_segments s WHERE s.incident_id=? AND s.camera_id=? AND s.destination_key<>? AND s.segment_id<>? AND s.path_finalized=1 AND s.state<>'completed' AND substr(s.remote_path,-length(?))=? AND EXISTS(SELECT 1 FROM backup_jobs j WHERE j.incident_id=s.incident_id AND j.destination_key=s.destination_key AND j.status IN ('queued','running','retrying','waiting') AND j.expires>?) LIMIT 1""",(incident,cid,scope,sid,'/'+name,'/'+name,int(time.time()))).fetchone()
+                if pending:
+                    if client.inspect(candidate+'.part',check) is not None:continue
+                    raise SegmentBusy()
+            chosen=candidate;break
+    if chosen is None:raise backup_transport.TransferError('no safe remote path')
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        if occupied(chosen):raise SegmentBusy()
+        if db.execute("UPDATE backup_segments SET remote_path=?,path_finalized=1 WHERE incident_id=? AND destination_key=? AND segment_id=? AND owner=? AND path_finalized=0",(chosen,*key,owner)).rowcount!=1:raise Interrupted()
+    return chosen
+
+
 def manifest_path(d,jid,eid,incident,scope):
     if scope is None:return remote_path(d,jid,eid,'manifest.json')
     return d['directory'].rstrip('/')+'/'+incident+'/events/'+eid+'-'+jid+'/manifest.json'
@@ -292,6 +393,58 @@ def attach_completed(db,jid,start,end):
         for row in rows:link_segment(db,jid,row,True)
 
 
+def recover_remote_segments(config,db,jid,d,start,end,connect):
+    """Recover confirmed aliases or an interrupted publication after local rotation.
+
+    Never infer a common remote filesystem from configuration. A different
+    target can reuse a registered segment only after verifying its bytes there.
+    Normal local transfers and same-target completed reuse remain unchanged.
+    """
+    incident,scope=job_scope(db,jid)
+    if scope is None or layout(db,incident)!=2:return set()
+    recovered=set()
+    rows=db.execute("""SELECT s.segment_id,s.camera_id,s.slug,s.relative_path,s.start,s.end,s.size,
+       coalesce(s.sha256,s.expected_sha256),s.remote_path,s.destination_key,s.recording_id,s.mtime_ns,s.identity
+       FROM backup_segments s JOIN backup_cameras c ON c.job_id=? AND c.camera_id=s.camera_id AND c.slug=s.slug
+       LEFT JOIN recordings r ON r.relative_path=s.relative_path
+       LEFT JOIN recording_identity i ON i.relative_path=r.relative_path
+       WHERE s.incident_id=? AND s.start<? AND s.end>?
+       AND ((s.destination_key<>? AND s.path_finalized=1 AND coalesce(s.sha256,s.expected_sha256) IS NOT NULL) OR (s.destination_key=? AND s.state='pending' AND s.path_finalized=1 AND s.expected_sha256 IS NOT NULL))
+       AND NOT EXISTS(SELECT 1 FROM backup_files f WHERE f.job_id=c.job_id AND f.relative_path=s.relative_path)
+       AND (r.id IS NULL OR (r.id=s.recording_id AND r.camera=s.slug AND r.file_size=s.size AND r.mtime_ns=s.mtime_ns
+           AND (s.identity IS NULL OR (i.device=json_extract(s.identity,'$[0]') AND i.inode=json_extract(s.identity,'$[1]') AND i.ctime_ns=json_extract(s.identity,'$[2]')))))
+       ORDER BY s.destination_key<>?,s.start,s.segment_id""",(jid,incident,end.isoformat(),start.isoformat(),scope,scope,scope)).fetchall()
+    def check():
+        active=db.execute('SELECT status,expires FROM backup_jobs WHERE id=?',(jid,)).fetchone()
+        if _STOP.is_set() or not workers.writes_permitted() or not active or active[0] not in ACTIVE or active[1]<=time.time():raise Interrupted()
+        if space_for(config.archive).free_for_service<=workers.recording_minimum_free(db,config)+1_000_000_000:raise StoragePressure()
+    for sid,cid,slug,path,first,last,size,sha,old_remote,old_scope,rid,mtime,identity in rows:
+        backup_transport.components(path)
+        # If the source is still available, the ordinary upload path handles
+        # verification, collision allocation and progress under the source lock.
+        if (config.archive/path).is_file() and db.execute('SELECT 1 FROM recordings WHERE relative_path=?',(path,)).fetchone():continue
+        key=(incident,scope,sid)
+        with path_lock(incident,cid,Path(path).name):
+            if db.execute('SELECT 1 FROM backup_files WHERE job_id=? AND relative_path=?',(jid,path)).fetchone():continue
+            current=db.execute('SELECT state,remote_path,path_finalized,expected_sha256 FROM backup_segments WHERE incident_id=? AND destination_key=? AND segment_id=?',key).fetchone()
+            if current and (current[0]!='pending' or (current[3] is not None and current[3]!=sha)):continue
+            remote=current[1] if current and current[2] else flat_path(db,d,incident,cid,Path(old_remote).name)
+            if db.execute('SELECT 1 FROM backup_segments WHERE incident_id=? AND destination_key=? AND remote_path=? AND segment_id<>? AND path_finalized=1', (incident,scope,remote,sid)).fetchone():continue
+            check()
+            with connect(d) as client:
+                if client.inspect(remote,check)!=size or not hmac.compare_digest(client.inspect(remote,check,digest=True),sha):continue
+            check()
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                db.execute("""INSERT OR IGNORE INTO backup_segments(incident_id,destination_key,segment_id,camera_id,slug,recording_id,relative_path,start,end,size,mtime_ns,identity,remote_path,state,sha256,expected_sha256,path_finalized) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'completed',?,?,1)""",(*key,cid,slug,rid,path,first,last,size,mtime,identity,remote,sha,sha))
+                db.execute("UPDATE backup_segments SET remote_path=?,path_finalized=1,state='completed',sha256=?,expected_sha256=? WHERE incident_id=? AND destination_key=? AND segment_id=? AND state='pending' AND (path_finalized=0 OR remote_path=?)",(remote,sha,sha,*key,remote))
+                stored=db.execute("SELECT 1 FROM backup_segments WHERE incident_id=? AND destination_key=? AND segment_id=? AND state='completed' AND remote_path=? AND sha256=?",(*key,remote,sha)).fetchone()
+                if stored:
+                    link_segment(db,jid,(sid,cid,slug,path,first,last,size,sha,remote),old_scope!=scope)
+                    recovered.add(path)
+    return recovered
+
+
 def reserve(db,jid,d,item):
     """One atomic claim across all jobs and worker threads. No lease stealing.
 
@@ -300,14 +453,16 @@ def reserve(db,jid,d,item):
     incident,scope=job_scope(db,jid)
     if scope is None:return None,None,False
     cid,path,_,_,size,mtime,identity,rid,slug,first,last=item
-    sid=segment_key(item);remote=shared_path(d,incident,scope,sid,path);owner=secrets.token_hex(16)
+    sid=segment_key(item);owner=secrets.token_hex(16)
     key=(incident,scope,sid)
     with db:
         db.execute('BEGIN IMMEDIATE')
         active=db.execute('SELECT status,expires FROM backup_jobs WHERE id=?',(jid,)).fetchone()
         if not active or active[0] not in ACTIVE or active[1]<=time.time():raise Interrupted()
-        db.execute("""INSERT OR IGNORE INTO backup_segments(incident_id,destination_key,segment_id,camera_id,slug,recording_id,relative_path,start,end,size,mtime_ns,identity,remote_path,state)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')""",(*key,cid,slug,rid,path,first,last,size,mtime,dumps(identity) if identity else None,remote))
+        flat=layout(db,incident)==2
+        remote=flat_path(db,d,incident,cid,Path(path).name) if flat else shared_path(d,incident,scope,sid,path)
+        db.execute("""INSERT OR IGNORE INTO backup_segments(incident_id,destination_key,segment_id,camera_id,slug,recording_id,relative_path,start,end,size,mtime_ns,identity,remote_path,state,path_finalized)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?)""",(*key,cid,slug,rid,path,first,last,size,mtime,dumps(identity) if identity else None,remote,int(not flat)))
         state,attempts,sha,remote,first,last=db.execute('SELECT state,attempts,sha256,remote_path,start,end FROM backup_segments WHERE incident_id=? AND destination_key=? AND segment_id=?',key).fetchone()
         if state=='completed':
             link_segment(db,jid,(sid,cid,slug,path,first,last,size,sha,remote),True)
@@ -368,19 +523,38 @@ def upload_file(config,jid,eid,d,item, *, connect=backup_transport.connect,guard
                 try:
                     progress(0,True);reader=Reader(stream,check,progress)
                     reader.recover_existing=recovery
-                    remote=shared_path(d,*key,path) if key is not None else remote_path(d,jid,eid,path)
-                    with connect(d) as client:client.upload(remote,reader,size,lambda:check(True))
-                    if reader.size!=size or os.fstat(stream.fileno()).st_mtime_ns!=info.st_mtime_ns or os.fstat(stream.fileno()).st_ctime_ns!=info.st_ctime_ns:raise backup_transport.TransferError('source changed')
-                    sha=reader.digest.hexdigest()
-                    with db:
-                        db.execute('BEGIN IMMEDIATE')
+                    prior_sha=db.execute('SELECT expected_sha256 FROM backup_segments WHERE incident_id=? AND destination_key=? AND segment_id=?',key).fetchone()[0] if key is not None else None
+                    published=[False]
+                    def before_publish():
+                        if published[0]:return
+                        if reader.size!=size or os.fstat(stream.fileno()).st_mtime_ns!=info.st_mtime_ns or os.fstat(stream.fileno()).st_ctime_ns!=info.st_ctime_ns:raise backup_transport.TransferError('source changed')
+                        if prior_sha is not None and not hmac.compare_digest(prior_sha,reader.digest.hexdigest()):raise backup_transport.TransferError('source digest changed')
                         if key is not None:
-                            changed=db.execute("UPDATE backup_segments SET state='completed',owner=NULL,sha256=? WHERE incident_id=? AND destination_key=? AND segment_id=? AND state='uploading' AND owner=?",(sha,*key,owner)).rowcount
-                            if changed!=1:raise Interrupted()
-                            link_segment(db,jid,(key[2],cid,slug,path,first,last,size,sha,remote),False)
-                        else:
-                            if db.execute('SELECT status FROM backup_jobs WHERE id=?',(jid,)).fetchone()[0] not in ACTIVE:raise Interrupted()
-                            db.execute('INSERT OR IGNORE INTO backup_files(job_id,camera_id,relative_path,start,end,size,sha256,remote_path) VALUES(?,?,?,?,?,?,?,?)',(jid,cid,path,start,end,size,sha,remote))
+                            with db:
+                                if db.execute('UPDATE backup_segments SET expected_sha256=? WHERE incident_id=? AND destination_key=? AND segment_id=? AND owner=?',(reader.digest.hexdigest(),*key,owner)).rowcount!=1:raise Interrupted()
+                        published[0]=True
+                    reader.before_publish=before_publish
+                    flat=key is not None and layout(db,key[0])==2
+                    # Hold the same collision-family lock from probe through rename
+                    # and the completed SQLite commit, even for target aliases.
+                    lock=path_lock(key[0],cid,Path(path).name) if flat else contextlib.nullcontext()
+                    with lock:
+                        check(True)
+                        with connect(d) as client:
+                            remote=choose_path(db,d,key,owner,item,client,reader,lambda:check(True)) if flat else db.execute('SELECT remote_path FROM backup_segments WHERE incident_id=? AND destination_key=? AND segment_id=?',key).fetchone()[0] if key is not None else remote_path(d,jid,eid,path)
+                            client.upload(remote,reader,size,lambda:check(True))
+                        before_publish()
+                        if reader.size!=size or os.fstat(stream.fileno()).st_mtime_ns!=info.st_mtime_ns or os.fstat(stream.fileno()).st_ctime_ns!=info.st_ctime_ns:raise backup_transport.TransferError('source changed')
+                        sha=reader.digest.hexdigest()
+                        with db:
+                            db.execute('BEGIN IMMEDIATE')
+                            if key is not None:
+                                changed=db.execute("UPDATE backup_segments SET state='completed',owner=NULL,sha256=? WHERE incident_id=? AND destination_key=? AND segment_id=? AND state='uploading' AND owner=?",(sha,*key,owner)).rowcount
+                                if changed!=1:raise Interrupted()
+                                link_segment(db,jid,(key[2],cid,slug,path,first,last,size,sha,remote),bool(flat and not prior_sha and getattr(reader,'reused_remote',False)))
+                            else:
+                                if db.execute('SELECT status FROM backup_jobs WHERE id=?',(jid,)).fetchone()[0] not in ACTIVE:raise Interrupted()
+                                db.execute('INSERT OR IGNORE INTO backup_files(job_id,camera_id,relative_path,start,end,size,sha256,remote_path) VALUES(?,?,?,?,?,?,?,?)',(jid,cid,path,start,end,size,sha,remote))
                 finally:
                     with db:db.execute('DELETE FROM backup_progress WHERE job_id=? AND relative_path=?',(jid,path))
         finally:release_claim(db,key,owner)
@@ -456,6 +630,10 @@ def process(config,db,jid, *, connect=backup_transport.connect,send_file=upload_
                     raise backup_transport.TransferError('file upload failed')
                 set_state(db,jid,'retrying',error='one or more source files unavailable',next_attempt=int(time.time()));return
             set_state(db,jid,'running',next_attempt=int(time.time()));return
+        # Prioritize actual source uploads; remote recovery is only needed
+        # once no local transfer is ready. It must not delay recent footage.
+        recovered=recover_remote_segments(config,db,jid,d,start,end,connect)
+        if recovered:candidates=[item for item in candidates if item[1] not in recovered]
         if candidates:
             waiting_only=all(retry_rows[item[1]][1]==0 for item in candidates)
             set_state(db,jid,'waiting' if waiting_only else 'retrying',error=None if waiting_only else 'waiting for source retry',next_attempt=min(delayed[item[1]] for item in candidates));return

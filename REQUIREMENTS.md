@@ -1,5 +1,9 @@
 # Wymagania Sunhill NVR
 
+## 2.0.7 - decyzja użytkownika
+
+- Nowe incydenty: `{directory}/{incident_id}/{camera_id}_{camera_name}/{filename}.mp4`, bez katalogów technicznych i dat; oryginalna nazwa z offsetem, nazwa kamery ustalona przy pierwszym zleceniu w incydencie, transliteracja i walidacja ścieżek. Kolizje rozwiązywać deterministycznie i trwale przed transferem; nie nadpisywać dowodów. Zachować deduplikację, sumy, statystyki, obsługę aliasów, retry, restart, protokoły i diagnostykę. Stare incydenty i ścieżki bez zmian, migracja rozszerzająca. Manifesty pod `events`, kontrakt REST i integracja HA bez zmian. Bez nowego panelu WWW i bez modyfikacji `.htaccess`. Testy i ograniczenia: [STATUS](STATUS.md), [API](docs/backup-api.md). Pozostałe wymagania bez zmian.
+
 ## 2.0.6 - kandydat instalacyjny (baza 523e859)
 
 - Decyzja użytkownika: całkowicie wycofać integrację Fully Kiosk z powodu niestabilności tabletów. Przywrócono drzewo kodu i testów z v2.0.3 (a8d4ab1), z wyjątkiem numeru wersji. Brak innych zmian funkcjonalnych między 2.0.3 a 2.0.5 poza obsługą tabletów. Usunięto producenta JPEG, ochronę FPS, obsługę URI fullykiosk, formularze i API tabletów, specjalne aliasy go2rtc oraz dedykowane testy i instrukcję. Historia Git 2.0.4/2.0.5 zachowana; wcześniejsze wpisy dotyczące tabletów są historyczne i nie obowiązują.
