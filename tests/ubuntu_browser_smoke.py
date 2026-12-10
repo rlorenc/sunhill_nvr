@@ -39,11 +39,15 @@ def main():
                     expect(page.locator('#cameras .camera')).to_have_count(1)
                     for control in ('#own-password-form','#exports-list','#layout-form','#delete-layout'):
                         expect(page.locator(control)).to_be_hidden()
+                    page.locator('#signed-in-user').click();expect(page.locator('#account-options')).to_be_visible()
                     page.locator('#show-settings').click();expect(page.locator('#settings-view')).to_be_visible();layout(page)
                     expect(page.locator('#own-password-form')).to_be_visible();expect(page.locator('#layout-form')).to_be_visible()
                     expect(page.locator('#cameras video-stream')).to_have_count(0)
                     page.locator('#show-cameras').click();expect(card).to_be_visible(timeout=30000)
-                    card.locator('select').select_option('compatible')
+                    card.locator('.live-options-trigger').click()
+                    expect(card.locator('.live-options')).to_be_visible()
+                    card.locator('.live-diagnostics summary').click()
+                    card.get_by_role('button',name='Tryb zgodności H.264',exact=True).click()
                     # The custom element must supply a real decoded video, not
                     # merely establish a WebSocket or populate the DOM.
                     player=card.locator('video-stream')
@@ -64,9 +68,11 @@ def main():
                             const samples=new Float32Array(a.fftSize);a.getFloatTimeDomainData(samples);
                             return samples.some(x=>Math.abs(x)>0.005)}''',arg=camera_id,timeout=30000)
                         sound.click();expect(sound).to_have_attribute('aria-pressed','false')
-                    card.get_by_role('button',name='Archiwum').click()
+                    if card.locator('.live-options').is_hidden():card.locator('.live-options-trigger').click()
+                    card.get_by_role('button',name='Archiwum',exact=True).click()
                     expect(page.locator('#archive-view')).to_be_visible(timeout=30000);layout(page)
                     page.locator('#show-cameras').click();expect(card).to_be_visible(timeout=30000)
+                    page.locator('#signed-in-user').click();expect(page.locator('#account-options')).to_be_visible()
                     page.locator('#logout').click();expect(page.locator('#login-form')).to_be_visible(timeout=30000)
                 finally:context.close()
                 print(f'Browser viewport {width}x{height}: OK',flush=True)
