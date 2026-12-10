@@ -20,7 +20,7 @@ class PortPreflightTests(unittest.TestCase):
     def test_systemd_must_be_operational_before_installation(self):
         def status(state,code):
             def run(args,**kwargs):
-                self.assertEqual(args,['/usr/bin/systemctl','is-system-running']);self.assertEqual(kwargs['timeout'],10)
+                self.assertEqual(args,['/usr/bin/systemctl','is-system-running','--wait']);self.assertEqual(kwargs['timeout'],60)
                 return subprocess.CompletedProcess(args,code,stdout=state)
             return run
         self.assertEqual(require_systemd_operational(run=status(b'running\n',0)),'running')
@@ -28,7 +28,7 @@ class PortPreflightTests(unittest.TestCase):
         for state,code in ((b'offline',1),(b'starting',1),(b'maintenance',1),(b'stopping',1),(b'unknown',1),(b'running',1),(b'\xff',1)):
             with self.subTest(state=state,code=code):
                 with self.assertRaises(ValueError):require_systemd_operational(run=status(state,code))
-        def stalled(*args,**kwargs):raise subprocess.TimeoutExpired('systemctl',10)
+        def stalled(*args,**kwargs):raise subprocess.TimeoutExpired('systemctl',60)
         with self.assertRaises(ValueError):require_systemd_operational(run=stalled)
     def test_only_listening_ports_are_collected(self):
         self.assertEqual(listening_ports(HEADER + row(21) + row(8080, '01')), {21})

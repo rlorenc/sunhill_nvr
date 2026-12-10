@@ -194,8 +194,8 @@ class RealRuntimeTests(unittest.TestCase):
                 self.assertEqual(protection.unprotect(db,[str(path.relative_to(root))]),1)
                 with db:
                     sql.begin_write(db,'authorization')
-                    for source in ('reolink','camera-object'):
-                        db.execute('INSERT INTO event_markers(camera_id,started_at,ended_at,last_seen,event_type,source) VALUES(?,?,?,?,?,?)',(1,now-30,now-20,now-20,'vehicle',source))
+                    for event_source in ('reolink','camera-object'):
+                        db.execute('INSERT INTO event_markers(camera_id,started_at,ended_at,last_seen,event_type,source) VALUES(?,?,?,?,?,?)',(1,now-30,now-20,now-20,'vehicle',event_source))
                 query=camera_events.day_events_sql(mariadb=True)+"SELECT e.source FROM day_events e WHERE e.event_type='vehicle' AND "+camera_events.DAY_VISIBLE_EVENT_SQL
                 self.assertEqual(sql.select_day_events(db,query,(now-60,now+1,now-60,now-60)).fetchall(),[('reolink',)])
                 health_service.update_storage(db,50,100,now=now)

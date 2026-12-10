@@ -18,13 +18,13 @@ def require_systemd_operational(*, run=subprocess.run) -> str:
     is running; do not confuse an unrelated failed unit with an offline manager.
     """
     try:
-        result=run(['/usr/bin/systemctl','is-system-running'],stdin=subprocess.DEVNULL,
-                   stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=10)
+        result=run(['/usr/bin/systemctl','is-system-running','--wait'],stdin=subprocess.DEVNULL,
+                   stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=60)
         state=result.stdout.decode('ascii').strip()
     except (OSError,UnicodeError,AttributeError,subprocess.SubprocessError) as exc:
         raise ValueError('Cannot verify that systemd is operational') from exc
     if state not in ('running','degraded') or (state=='running' and result.returncode!=0):
-        raise ValueError('Systemd must be running before installation')
+        raise ValueError(f'Systemd must be running before installation (state={state!r}, exit={result.returncode})')
     return state
 
 
