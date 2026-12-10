@@ -22,3 +22,18 @@ jobs:
         run: |
           df -h "$RUNNER_TEMP" /var/lib/mysql
           sudo /usr/bin/python3 scripts/mariadb_scale_acceptance.py --confirm-isolated-vm --size-gib 3 --work-dir "$RUNNER_TEMP/sunhill-scale-3g"
+  scale-10g:
+    if: ${{ github.ref == 'refs/heads/test' && github.event_name == 'push' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install disposable database and connector
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server python3-mariadb-connector python3-cryptography ffmpeg
+          sudo systemctl start mariadb
+      - name: Verify migration and retention with 10 GiB of synthetic source data
+        run: |
+          df -h "$RUNNER_TEMP" /var/lib/mysql
+          sudo /usr/bin/python3 scripts/mariadb_scale_acceptance.py --confirm-isolated-vm --size-gib 10 --work-dir "$RUNNER_TEMP/sunhill-scale-10g"

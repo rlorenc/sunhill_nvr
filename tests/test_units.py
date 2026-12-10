@@ -22,6 +22,15 @@ class UnitTests(unittest.TestCase):
     self.assertIn('After=sunhill-upgrade-recover.service',units['sunhill-controller.timer'])
     self.assertIn('upgrade_admin finalize',units['sunhill-upgrade-ready.service'])
     self.assertIn('upgrade_admin process-inbox',units['sunhill-upgrade-apply.service']);self.assertIn('OnUnitActiveSec=15s',units['sunhill-upgrade-apply.timer'])
+ def test_web_can_delete_exports_but_not_write_archive_or_staging(self):
+    config=self.config();units=render(config)
+    def writable(name):
+        return next(line for line in units['sunhill-'+name+'.service'].splitlines() if line.startswith('ReadWritePaths='))
+    self.assertIn(systemd_path(config.exports),writable('web'))
+    for path in (config.archive,config.staging,config.archive.parent):
+        self.assertNotIn(systemd_path(path),writable('web'))
+    self.assertNotIn(systemd_path(config.exports),writable('media'))
+    self.assertIn('ProtectSystem=strict',units['sunhill-web.service'])
  def test_sqlite_wal_paths_for_controller(self):
     from dataclasses import replace
     for directory in ('/opt/sunhill-nvr/data','/var/lib/custom database'):

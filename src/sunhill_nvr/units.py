@@ -62,7 +62,7 @@ def render(config: Config, *, rtsp_only: bool=True) -> dict[str,str]:
     if recorder_root==Path('/'):raise ValueError('archive and staging need a common non-root directory')
     units={}
     for name,command,paths in [
-        ('web','/usr/bin/gunicorn --config /opt/sunhill-nvr/current/app/sunhill_nvr/gunicorn_settings.py sunhill_nvr.wsgi:application',(state,lock)),
+        ('web','/usr/bin/gunicorn --config /opt/sunhill-nvr/current/app/sunhill_nvr/gunicorn_settings.py sunhill_nvr.wsgi:application',(state,lock,config.exports)),
         ('media','/usr/bin/gunicorn --config /opt/sunhill-nvr/current/app/sunhill_nvr/gunicorn_settings.py sunhill_nvr.wsgi:application',(state,lock)),
         ('live-proxy','/usr/bin/python3 -m sunhill_nvr.live_proxy',(state,)),
         ('export',py+' export-worker',(state,lock,config.exports)),

@@ -166,9 +166,14 @@ with tempfile.TemporaryDirectory() as name:
     if protected_record is None:raise RuntimeError('protected recording missing from index')
     subprocess.run(['sudo','systemctl','stop','sunhill-retention.service','sunhill-index.service'],check=True,timeout=30)
     try:
-        request('/api/recordings/'+str(protected_record['id'])+'/protection','POST',{})
         old=time.time()-7200
         for file in paths:subprocess.run(['sudo','touch','-m','-d','@'+str(int(old)),'--',str(file)],check=True,timeout=10)
+        # Changing mtime also changes the verified file identity. Refresh the
+        # test fixtures through the real indexer, never bypass the rotation guard.
+        subprocess.run(['sudo','-u','sunhill','env','PYTHONPATH=/opt/sunhill-nvr/current/app',
+                        '/usr/bin/python3','-m','sunhill_nvr.cli','index-worker','--once'],check=True,timeout=180)
+        protected_record=next(item for item in request('/api/cameras/'+str(camera)+'/recordings?date='+quote(stamp.date().isoformat()))['recordings'] if item['local_time']==stamp.replace(tzinfo=None).isoformat())
+        request('/api/recordings/'+str(protected_record['id'])+'/protection','POST',{})
         code='import os,sys; s=os.statvfs(sys.argv[1]); print(s.f_bavail*(s.f_frsize or s.f_bsize))'
         available=int(subprocess.run(['sudo','/usr/bin/python3','-c',code,str(archive)],check=True,stdout=subprocess.PIPE,text=True,timeout=10).stdout)
         request('/api/settings/storage','PATCH',{'minimum_free':available+1_000_000_000,'free_buffer':0})
