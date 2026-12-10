@@ -56,6 +56,18 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           fetch-depth: 0
+      - name: Wait for hosted VM boot and report systemd jobs
+        run: |
+          systemctl list-jobs --no-pager
+          systemctl --failed --no-pager
+          state=$(timeout 300s systemctl is-system-running --wait) || rc=$?
+          printf 'systemd state: %s (exit %s)\n' "$state" "${rc:-0}"
+          if [[ "$state" != running && "$state" != degraded ]]; then
+            systemctl list-jobs --no-pager
+            systemctl --failed --no-pager
+            systemctl status mnt.mount multi-user.target --no-pager || true
+            exit 1
+          fi
       - name: Prepare real Chrome integration tools
         run: |
           sudo apt-get update
@@ -79,6 +91,18 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           fetch-depth: 0
+      - name: Wait for hosted VM boot and report systemd jobs
+        run: |
+          systemctl list-jobs --no-pager
+          systemctl --failed --no-pager
+          state=$(timeout 300s systemctl is-system-running --wait) || rc=$?
+          printf 'systemd state: %s (exit %s)\n' "$state" "${rc:-0}"
+          if [[ "$state" != running && "$state" != degraded ]]; then
+            systemctl list-jobs --no-pager
+            systemctl --failed --no-pager
+            systemctl status mnt.mount multi-user.target --no-pager || true
+            exit 1
+          fi
       - name: Verify default RTSP-only installation
         run: |
           git checkout -B main "$GITHUB_SHA"

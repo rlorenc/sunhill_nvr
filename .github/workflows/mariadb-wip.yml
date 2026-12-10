@@ -7,7 +7,7 @@ permissions:
 jobs:
   innodb:
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Install disposable database and connector
@@ -18,3 +18,7 @@ jobs:
           sudo /usr/bin/python3 -c 'import mariadb; print(mariadb.__version__)'
       - name: Run real schema, import and InnoDB runtime tests (no skips)
         run: sudo /usr/bin/python3 scripts/mariadb_acceptance.py --confirm-isolated-vm
+      - name: Verify migration and retention with 3 GiB of synthetic source data
+        run: |
+          df -h "$RUNNER_TEMP" /var/lib/mysql
+          sudo /usr/bin/python3 scripts/mariadb_scale_acceptance.py --confirm-isolated-vm --size-gib 3 --work-dir "$RUNNER_TEMP/sunhill-scale-3g"
