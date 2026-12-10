@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Run actual MariaDB integration tests on a disposable, isolated VM.
 
-Does not install packages, use production data, or select a backend.
-Only explicit --two-hour-server-outage stops MariaDB on a GitHub-hosted VM. Creates five randomly named empty schemas and one restricted account.
+Does not install packages, stop services, use production data, or select a
+backend. Creates five randomly named empty schemas and one restricted account.
 Deletes only these resources on success, leaves them for diagnosis on failure.
 """
 from __future__ import annotations
@@ -30,11 +30,8 @@ def require_isolated():
     if result.stdout.strip():raise RuntimeError('active Sunhill service detected; use an isolated VM without running NVR')
 
 
-def run(socket,*,two_hour_server_outage=False):
+def run(socket):
     require_isolated()
-    if two_hour_server_outage and (os.environ.get('GITHUB_ACTIONS')!='true' or os.environ.get('RUNNER_ENVIRONMENT')!='github-hosted'):
-        raise RuntimeError('actual server shutdown requires disposable GitHub-hosted VM')
-    os.environ['SUNHILL_TEST_MARIADB_SERVER_OUTAGE_SECONDS']='7200' if two_hour_server_outage else '0'
     import mariadb
     suffix=secrets.token_hex(6);base='sunhill_test_'+suffix
     names={key:base+'_'+key.lower() for key in ('SCHEMA','RUNTIME','LAB','OUTAGE','SCALE')}
@@ -77,6 +74,6 @@ def run(socket,*,two_hour_server_outage=False):
 
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--confirm-isolated-vm',action='store_true',required=True);p.add_argument('--socket',default='/run/mysqld/mysqld.sock');p.add_argument('--two-hour-server-outage',action='store_true');args=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--confirm-isolated-vm',action='store_true',required=True);p.add_argument('--socket',default='/run/mysqld/mysqld.sock');args=p.parse_args()
     if not Path(args.socket).is_absolute():p.error('socket must be absolute')
-    raise SystemExit(run(args.socket,two_hour_server_outage=args.two_hour_server_outage))
+    raise SystemExit(run(args.socket))

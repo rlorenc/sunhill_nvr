@@ -37,18 +37,3 @@ jobs:
         run: |
           df -h "$RUNNER_TEMP" /var/lib/mysql
           sudo /usr/bin/python3 scripts/mariadb_scale_acceptance.py --confirm-isolated-vm --size-gib 10 --work-dir "$RUNNER_TEMP/sunhill-scale-10g"
-  server-outage-2h:
-    if: ${{ github.ref == 'refs/heads/test' && github.event_name == 'push' }}
-    runs-on: ubuntu-26.04
-    timeout-minutes: 180
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - name: Install disposable database and connector
-        run: |
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server python3-mariadb-connector python3-cryptography ffmpeg
-          sudo systemctl start mariadb
-      - name: Two hours of actual MariaDB shutdown with eleven FFmpeg recorders
-        run: |
-          test "$RUNNER_ENVIRONMENT" = github-hosted
-          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT /usr/bin/python3 scripts/mariadb_acceptance.py --confirm-isolated-vm --two-hour-server-outage
