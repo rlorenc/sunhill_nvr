@@ -68,6 +68,14 @@ jobs:
             systemctl status mnt.mount multi-user.target --no-pager || true
             exit 1
           fi
+      - name: Prepare trusted installation parent on disposable VM
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test -d /opt && test ! -L /opt
+          stat -c '%A %a %U:%G %n' /opt
+          sudo chown root:root /opt
+          sudo chmod go-w /opt
+          stat -c '%A %a %U:%G %n' /opt
       - name: Prepare real Chrome integration tools
         run: |
           sudo apt-get update
@@ -103,6 +111,14 @@ jobs:
             systemctl status mnt.mount multi-user.target --no-pager || true
             exit 1
           fi
+      - name: Prepare trusted installation parent on disposable VM
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test -d /opt && test ! -L /opt
+          stat -c '%A %a %U:%G %n' /opt
+          sudo chown root:root /opt
+          sudo chmod go-w /opt
+          stat -c '%A %a %U:%G %n' /opt
       - name: Verify default RTSP-only installation
         run: |
           git checkout -B main "$GITHUB_SHA"

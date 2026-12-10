@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import subprocess
+import stat
 
 # Internal services listen on loopback,
 # but rejecting a port used on a specific interface also avoids IPv6/dual-stack
@@ -26,6 +27,17 @@ def require_systemd_operational(*, run=subprocess.run) -> str:
     if state not in ('running','degraded') or (state=='running' and result.returncode!=0):
         raise ValueError(f'Systemd must be running before installation (state={state!r}, exit={result.returncode})')
     return state
+
+
+def require_trusted_install_parent(*, lstat=Path.lstat) -> None:
+    """Check the existing privileged installation parent before changing the host."""
+    parent=Path('/opt')
+    try:
+        info=lstat(parent)
+    except OSError as exc:
+        raise ValueError('Cannot inspect installation parent: /opt') from exc
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022:
+        raise ValueError('Installation parent /opt must be a real root-owned directory without group/world write permission')
 
 
 def listening_ports(contents: str) -> set[int]:
