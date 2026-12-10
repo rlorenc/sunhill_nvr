@@ -227,7 +227,8 @@ class SystemAdapter:
         try:
             before=os.fstat(fd)
             if (not stat.S_ISREG(before.st_mode) or before.st_uid!=os.geteuid() or before.st_nlink!=1
-                or before.st_mode&0o022 or before.st_size>limit):raise ReleaseError('untrusted system configuration')
+                or before.st_mode&0o022 or before.st_size>limit):
+                raise ReleaseError(f'untrusted system configuration: {path.name} (mode={stat.S_IMODE(before.st_mode):04o}, uid={before.st_uid}, links={before.st_nlink}, size={before.st_size})')
             chunks=[];total=0
             while True:
                 chunk=os.read(fd,min(65536,limit-total+1))

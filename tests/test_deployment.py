@@ -1,4 +1,4 @@
-import tempfile,unittest
+import os,stat,tempfile,unittest
 from pathlib import Path
 from sys import path
 path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
@@ -17,6 +17,18 @@ class DeploymentTests(unittest.TestCase):
     with tempfile.TemporaryDirectory() as t:
         root=Path(t);generate(cfg,root,tls_certificate=Path('/opt/sunhill-nvr/config/tls/fullchain.pem'),tls_key=Path('/opt/sunhill-nvr/config/tls/key.pem'))
         self.assertIn('listen 443 ssl;',(root/'nginx.conf').read_text())
+ def test_generated_files_remain_trusted_with_permissive_umask(self):
+    from sunhill_nvr.upgrade_system import SystemAdapter
+    cfg=parse({'hostname':'nvr.example.com','database':'/var/lib/sunhill/db.sqlite','archive':'/home/store/kamery','staging':'/home/store/staging','exports':'/home/store/exports','archive_lock':'/var/lib/sunhill/archive.lock','activity_socket':'/run/sunhill/activity.sock','control_state':'/opt/sunhill-nvr/control','timezone':'Europe/Warsaw','minimum_free':10_000_000_000,'free_buffer':5_000_000_000})
+    with tempfile.TemporaryDirectory() as t:
+        root=Path(t)
+        previous=os.umask(0)
+        try:generate(cfg,root)
+        finally:os.umask(previous)
+        for file in [* (root/'units').iterdir(),root/'nginx.conf',root/'lifecycle.json']:
+            with self.subTest(file=file.name):
+                self.assertEqual(stat.S_IMODE(file.stat().st_mode),0o600)
+                self.assertEqual(SystemAdapter._read_trusted(file),file.read_bytes())
  def test_preflight_rejects_existing_and_dangling_unit_without_changes(self):
     with tempfile.TemporaryDirectory() as t:
         root=Path(t);generated=root/'generated';generated.mkdir();system=root/'system';system.mkdir()
