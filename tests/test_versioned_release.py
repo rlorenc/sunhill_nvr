@@ -72,6 +72,14 @@ class ReleaseGateTests(unittest.TestCase):
  def test_requires_ci_gate_for_exact_commit(self):
     with patch('package_release.git',return_value=b'abc123\n'):
         for env in ({},{'GITHUB_ACTIONS':'true','GITHUB_JOB':'verify','GITHUB_SHA':'abc123'},{'GITHUB_ACTIONS':'true','GITHUB_JOB':'package-verified','GITHUB_SHA':'different'}):
-            with self.assertRaisesRegex(ValueError,'requires successful Ubuntu'):require_release_gate(Path('.'),candidate=False,environ=env)
-        require_release_gate(Path('.'),candidate=False,environ={'GITHUB_ACTIONS':'true','GITHUB_JOB':'package-verified','GITHUB_SHA':'abc123'})
-        require_release_gate(Path('.'),candidate=True,environ={})
+            with self.assertRaisesRegex(ValueError,'requires successful Ubuntu'):require_release_gate(Path('/nonexistent/legacy-test-repo'),candidate=False,environ=env)
+        require_release_gate(Path('/nonexistent/legacy-test-repo'),candidate=False,environ={'GITHUB_ACTIONS':'true','GITHUB_JOB':'package-verified','GITHUB_SHA':'abc123'})
+        require_release_gate(Path('/nonexistent/legacy-test-repo'),candidate=True,environ={})
+
+ def test_mariadb_candidate_cannot_be_packaged_as_verified(self):
+    with tempfile.TemporaryDirectory() as temp:
+        repo=Path(temp);init=repo/'src/sunhill_nvr/__init__.py';init.parent.mkdir(parents=True);init.write_text('__version__ = "2.1.0"\n')
+        with patch('package_release.git',return_value=b'abc123\n'):
+            with self.assertRaisesRegex(ValueError,'not an accepted release'):
+                require_release_gate(repo,candidate=False,environ={'GITHUB_ACTIONS':'true','GITHUB_JOB':'package-verified','GITHUB_SHA':'abc123'})
+            require_release_gate(repo,candidate=True,environ={})

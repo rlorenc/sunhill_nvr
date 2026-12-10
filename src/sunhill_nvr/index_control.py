@@ -6,17 +6,18 @@ import logging
 import secrets
 import time
 from dataclasses import asdict
+from . import sql_dialect as sql
 
 KEY='archive_index_status'
 
 
 def read(db):
-    row=db.execute('SELECT value FROM system_settings WHERE key=?',(KEY,)).fetchone()
+    row=db.execute('SELECT value FROM system_settings WHERE `key`=?',(KEY,)).fetchone()
     return json.loads(row[0]) if row else {'state':'idle'}
 
 
 def save(db,value):
-    db.execute('INSERT INTO system_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(KEY,json.dumps(value,separators=(',',':'))))
+    sql.settings_set(db,KEY,json.dumps(value,separators=(',',':')))
 
 
 def scope(db,camera,start,end):
@@ -47,7 +48,7 @@ def pause(db):
 
 def update(db,job_id,**fields):
     with db:
-        db.execute('BEGIN IMMEDIATE')
+        sql.begin_write(db,'authorization')
         value=read(db)
         if value.get('id')!=job_id or value['state'] not in ('queued','running'):return False
         value.update(fields,updated=int(time.time()))
@@ -58,7 +59,7 @@ def update(db,job_id,**fields):
 def run(config,db,*,automatic,should_stop):
     from . import workers
     with db:
-        db.execute('BEGIN IMMEDIATE')
+        sql.begin_write(db,'authorization')
         job=read(db)
         if job['state'] not in ('queued','running'):
             if not automatic or job['state']=='paused':return None

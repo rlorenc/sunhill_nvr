@@ -1,6 +1,7 @@
 """Per-account live workspace, using the existing SQLite database and ACL."""
 import json
 from .security import may_access
+from . import sql_dialect as sql
 
 LIMIT = 1000
 
@@ -59,5 +60,5 @@ def write(db, user, data):
         previous = read(db, user) or {}
         if 'detection_boxes' in previous:
             data = {**data, 'detection_boxes': previous['detection_boxes']}
-    db.execute('INSERT INTO live_workspaces(user_id,state_json) VALUES (?,?) ON CONFLICT(user_id) DO UPDATE SET state_json=excluded.state_json',
+    sql.upsert(db,'live_workspaces',('user_id','state_json'),('user_id',),('state_json',),
                (user[0], json.dumps(data, separators=(',', ':'))))

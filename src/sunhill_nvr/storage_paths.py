@@ -9,7 +9,7 @@ import os
 import re
 import stat
 from pathlib import Path
-from . import fd_mount, mount
+from . import fd_mount, mount, sql_dialect as sql
 
 
 def mounted(path: Path):
@@ -36,11 +36,11 @@ def mounted(path: Path):
 def required_location(db, root: Path) -> Path | None:
     # Old versions may have stored the system disk or a different archive.
     # Use only a non-root ancestor as a location hint, never its identity.
-    row=db.execute("SELECT value FROM system_settings WHERE key='archive_mountpoint'").fetchone()
+    row=db.execute("SELECT value FROM system_settings WHERE `key`='archive_mountpoint'").fetchone()
     if row is not None:
         value=row[0]
     else:
-        row=db.execute("SELECT value FROM system_settings WHERE key='archive_mount'").fetchone()
+        row=db.execute("SELECT value FROM system_settings WHERE `key`='archive_mount'").fetchone()
         try:value=json.loads(row[0]).get('target') if row else None
         except (ValueError,TypeError,AttributeError):value=None
     if not isinstance(value,str):return None
@@ -60,7 +60,10 @@ def check_location(path: Path, required: Path | None):
 
 
 def guard(db,root: Path):
-    location=required_location(db,root)
+    return guard_for_location(root,required_location(db,root))
+
+
+def guard_for_location(root: Path,location: Path | None):
     initial=check_location(root,location)
     def valid():
         try:return check_location(root,location)==initial
@@ -72,7 +75,7 @@ def remember_location(db,root: Path, *, allow_rootfs=True):
     target,dev,_,_=mounted(root)
     if target==Path('/') and not allow_rootfs:raise ValueError('refusing system root filesystem')
     with db:
-        db.execute("INSERT INTO system_settings(key,value) VALUES('archive_mountpoint',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(str(target),))
+        sql.settings_set(db,'archive_mountpoint',str(target))
 
 
 def open_directory(path: Path):

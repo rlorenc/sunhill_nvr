@@ -5,6 +5,7 @@ import fcntl
 import tempfile
 import secrets
 import sqlite3
+from . import database
 import stat
 import re
 import time
@@ -12,7 +13,7 @@ import math
 from datetime import datetime,timezone,timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
-from . import jobs,security,fd_mount
+from . import jobs,security,fd_mount,sql_dialect as sql
 from .export_plan import Clip,Gap,Slice,create_plan
 from .files import acquire_shared,open_confined,recorded_identity
 from .media import Cut,export,export_many,probe,MediaError
@@ -73,7 +74,7 @@ def cleanup_stale_temporary(db: sqlite3.Connection, export_root: Path, *, active
     try:
         mount=fd_mount.identity(rootfd)
         device=mount[0]
-        db.execute('BEGIN IMMEDIATE')
+        sql.begin_write(db,'export')
         try:
             # Serialize against job claims; a running job might still be writing.
             if db.execute("SELECT 1 FROM export_jobs WHERE status='running' LIMIT 1").fetchone():
@@ -343,6 +344,11 @@ def run_one(db: sqlite3.Connection, archive_root: Path, export_root: Path, *,
             output.unlink(missing_ok=True);published=False;raise ExportError('job lease expired')
         return job.id
     except Exception as error:
+        if sql.is_mariadb(db) and database.is_transient(error):
+            # Completion commit may have succeeded before disconnect. Never
+            # delete a published file on an unknown database outcome. The
+            # durable job/lease and ordinary cleanup reconcile it later.
+            raise
         if output is not None and published:output.unlink(missing_ok=True)
         if failure_reason[0]=='generic':
             if isinstance(error,AmbiguousRecordingError):failure_reason[0]='ambiguous_time'
@@ -350,7 +356,7 @@ def run_one(db: sqlite3.Connection, archive_root: Path, export_root: Path, *,
             elif isinstance(error,MediaError):failure_reason[0]='media'
             try:
                 if jobs.cancel_requested(db,job.id):failure_reason[0]='cancelled'
-            except sqlite3.Error:
+            except database.DB_ERRORS:
                 pass
         jobs.fail(db,job,reason=failure_reason[0])
         return job.id

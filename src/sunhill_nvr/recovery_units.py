@@ -71,6 +71,16 @@ def require_ready(adapter) -> None:
     directory=adapter.state/JOURNAL
     if directory.exists() or directory.is_symlink():
         if _read(adapter)['phase']=='prepared':raise ReleaseError('incomplete offline recovery unit migration')
+    # The database cutover is separate from ordinary release updates. A reboot
+    # midway through switching code/units must never start writers on either
+    # side until the offline operator resolves the durable commit point.
+    cutover=adapter.state/'mariadb-cutover'
+    if cutover.exists() or cutover.is_symlink():
+        adapter._trusted_backup_directory(cutover)
+        try:state=json.loads(adapter._read_trusted(cutover/'state.json',limit=16384))
+        except (OSError,ValueError,TypeError) as exc:raise ReleaseError('incomplete MariaDB cutover') from exc
+        if not isinstance(state,dict) or state.get('phase') not in ('selected','aborted'):
+            raise ReleaseError('incomplete MariaDB cutover; use offline recovery')
 
 
 def _save(adapter, journal: dict) -> None:

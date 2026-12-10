@@ -91,7 +91,7 @@ class SystemAdapter:
             raise ValueError('invalid upgrade operation')
         self._command(['/usr/sbin/runuser','-u','sunhill','--','/usr/bin/env','-i',
                        'PATH=/usr/bin:/bin',f'PYTHONPATH={package / "app"}',
-                       '/usr/bin/python3','-m',module,*args],timeout=300)
+                       '/usr/bin/python3','-m',module,*args],timeout=3600 if module=='sunhill_nvr.upgrade_database' else 300)
 
     def fence(self) -> None:
         try:

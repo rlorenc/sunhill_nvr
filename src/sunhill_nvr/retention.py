@@ -46,10 +46,32 @@ def shared_archive_lock(lock_file: Path):
         yield
     finally:os.close(fd)
 
+@contextlib.contextmanager
+def index_mutation_lock(lock_file: Path, *, reconciliation=False):
+    """Keep the index stable during metadata planning without blocking MP4 publication.
+
+    Callers acquire the archive lock first. Rotation/storage changes already
+    require exclusive archive access or maintenance, respectively.
+    """
+    path=lock_file.with_name(lock_file.name+'.index-mutations')
+    lock=exclusive_worker_lock if reconciliation else shared_archive_lock
+    with lock(path):yield
+
+
+@contextlib.contextmanager
+def index_write_guard(lock_file: Path):
+    with shared_archive_lock(lock_file),index_mutation_lock(lock_file):yield
+
+
+@contextlib.contextmanager
+def metadata_reconcile_guard(lock_file: Path):
+    with shared_archive_lock(lock_file),index_mutation_lock(lock_file,reconciliation=True):yield
+
 def run(root: Path, identity: MountIdentity | DirectoryIdentity, *, minimum: int, target: int, lock_file: Path,
         protected: Callable[[str], bool], active: Callable[[Path], bool], preview: bool = True,
         free: Callable[[Path],int] | None = None, mount_guard: Callable[[],bool] | None = None,
-        on_remove: Callable[[str],None] | None = None, timezone_name: str = 'Europe/Warsaw') -> RetentionResult:
+        on_remove: Callable[[str],None] | None = None, timezone_name: str = 'Europe/Warsaw',
+        verified_index: Callable[[str,os.stat_result],bool] | None = None) -> RetentionResult:
     """Remove oldest completed recordings, failing closed on uncertain conditions.
 
     active must detect any process holding a file open and raise on uncertainty.
@@ -103,6 +125,7 @@ def run(root: Path, identity: MountIdentity | DirectoryIdentity, *, minimum: int
                     def current(info):return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
                     if current(info)!=snapshot:continue
                     if not try_exclusive(fd) or active(recording.path) or protected(relative):continue
+                    if verified_index is not None and not verified_index(relative,info):continue
                     if not matches(root,identity) or not mount_guard():raise RuntimeError('archive identity changed')
                     if current(os.fstat(fd))!=snapshot:continue
                     if not preview:

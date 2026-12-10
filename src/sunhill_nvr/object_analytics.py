@@ -13,7 +13,7 @@ import secrets
 import logging
 import http.client
 import xml.etree.ElementTree as ET
-from . import database, workers, onvif_metadata, native_capabilities, baichuan_metadata, device_diagnosis
+from . import database, workers, onvif_metadata, native_capabilities, baichuan_metadata, device_diagnosis, sql_dialect as sql
 
 from .observation_rate import ObservationRate, signature as observation_signature
 
@@ -38,13 +38,15 @@ def options(db,cid):
 def save_options(db,cid,data):
     validate(data)
     mode='auto'
-    db.execute('INSERT INTO camera_metadata_options(camera_id,enabled,retention_days,rules_json,source_mode) VALUES(?,?,?,?,?) ON CONFLICT(camera_id) DO UPDATE SET enabled=excluded.enabled,retention_days=excluded.retention_days,rules_json=excluded.rules_json,source_mode=excluded.source_mode',(cid,int(data['enabled']),7,json.dumps(data['rules'],separators=(',',':')),mode))
+    if not sql.lock_camera(db,cid):raise ValueError('unknown camera')
+    sql.upsert(db,'camera_metadata_options',('camera_id', 'enabled', 'retention_days', 'rules_json', 'source_mode'),('camera_id',),('enabled', 'retention_days', 'rules_json', 'source_mode'),(cid,int(data['enabled']),7,json.dumps(data['rules'],separators=(',',':')),mode))
     if not data['enabled']:
         db.execute('DELETE FROM camera_metadata_latest WHERE camera_id=?',(cid,));db.execute('DELETE FROM camera_metadata_status WHERE camera_id=?',(cid,))
 
 
 def clear_current(db,cid):
     """Invalidate current observations atomically with a changed camera target."""
+    sql.lock_camera(db,cid)
     db.execute('DELETE FROM camera_metadata_latest WHERE camera_id=?',(cid,))
     db.execute('DELETE FROM camera_metadata_status WHERE camera_id=?',(cid,))
 
@@ -52,10 +54,10 @@ def clear_current(db,cid):
 def status(db,cid,url,state,*,expected_fingerprint=None):
     if not workers.writes_permitted():return False
     with db:
-        db.execute('BEGIN IMMEDIATE')
+        if not sql.begin_camera_write(db,cid):return False
         if expected_fingerprint is not None and native_capabilities.key(db,cid)!=expected_fingerprint:return False
         if db.execute('SELECT d.main_url,c.enabled,COALESCE(o.enabled,1) FROM camera_details d JOIN cameras c ON c.id=d.camera_id LEFT JOIN camera_metadata_options o ON o.camera_id=c.id WHERE c.id=?',(cid,)).fetchone()!=(url,1,1):return False
-        db.execute('INSERT INTO camera_metadata_status VALUES(?,?,?) ON CONFLICT(camera_id) DO UPDATE SET state=excluded.state,checked_ms=excluded.checked_ms',(cid,state,int(time.time()*1000)))
+        sql.upsert(db,'camera_metadata_status',('camera_id', 'state', 'checked_ms'),('camera_id',),('state', 'checked_ms'),(cid,state,int(time.time()*1000)))
         if state!='active':db.execute('DELETE FROM camera_metadata_latest WHERE camera_id=?',(cid,))
     return True
 
@@ -69,7 +71,7 @@ def snapshot(db,cid,url,stamp,objects,session,received=None, *, source="active",
     if abs(stamp-received)>30000:return False
     if not workers.writes_permitted():raise InterruptedError()
     with db:
-        db.execute('BEGIN IMMEDIATE')
+        if not sql.begin_camera_write(db,cid):raise InterruptedError()
         fingerprint=native_capabilities.key(db,cid)
         if expected_fingerprint is not None and fingerprint!=expected_fingerprint:raise InterruptedError()
         if db.execute('SELECT d.main_url,c.enabled,COALESCE(o.enabled,1) FROM camera_details d JOIN cameras c ON c.id=d.camera_id LEFT JOIN camera_metadata_options o ON o.camera_id=c.id WHERE c.id=?',(cid,)).fetchone()!=(url,1,1):raise InterruptedError()
@@ -80,17 +82,17 @@ def snapshot(db,cid,url,stamp,objects,session,received=None, *, source="active",
         elif objects:
             native_capabilities.record(db,cid,({'baichuan_boxes','baichuan_'+session.split(':')[2]+'_boxes'} if session.startswith(('native:baichuan:sub:','native:baichuan:main:')) else set())|{'boxes'}|{o['kind'] for o in objects if o['kind'] not in ('object','plate')}|({'plate'} if any(o.get('plate_number') for o in objects) else set()),fingerprint=fingerprint)
         raw=json.dumps(objects,separators=(',',':'))
-        db.execute('INSERT INTO camera_metadata_latest VALUES(?,?,?,?,?) ON CONFLICT(camera_id) DO UPDATE SET stamp_ms=excluded.stamp_ms,received_ms=excluded.received_ms,objects_json=excluded.objects_json,session=excluded.session',(cid,stamp,received,raw,session))
-        db.execute('INSERT INTO camera_metadata_status VALUES(?,?,?) ON CONFLICT(camera_id) DO UPDATE SET state=excluded.state,checked_ms=excluded.checked_ms',(cid,source,received))
+        sql.upsert(db,'camera_metadata_latest',('camera_id', 'stamp_ms', 'received_ms', 'objects_json', 'session'),('camera_id',),('stamp_ms', 'received_ms', 'objects_json', 'session'),(cid,stamp,received,raw,session))
+        sql.upsert(db,'camera_metadata_status',('camera_id', 'state', 'checked_ms'),('camera_id',),('state', 'checked_ms'),(cid,source,received))
         # At most one historical nonempty observation per second, plus the first empty observation.
         last=db.execute('SELECT stamp_ms,objects_json,session FROM camera_metadata_history WHERE camera_id=? ORDER BY stamp_ms DESC LIMIT 1',(cid,)).fetchone()
         def signature(items):
             return {(o['id'],o['kind'],o.get('plate_number'),o.get('label'),o.get('identity')) for o in items}
         if (last is None and objects) or (last and stamp>=last[0] and (last[2]!=session or signature(objects)!=signature(json.loads(last[1])) or (objects and stamp-last[0]>=1000))):
             if evidence is None:
-                db.execute('INSERT OR IGNORE INTO camera_metadata_history VALUES(?,?,?,?)',(cid,stamp,raw,session))
+                sql.insert_once(db,'camera_metadata_history',('camera_id', 'stamp_ms', 'objects_json', 'session'),('camera_id', 'stamp_ms'),(cid,stamp,raw,session))
             else:
-                db.execute('INSERT INTO camera_metadata_history VALUES(?,?,?,?) ON CONFLICT(camera_id,stamp_ms) DO UPDATE SET objects_json=excluded.objects_json,session=excluded.session',(cid,stamp,raw,session))
+                sql.upsert(db,'camera_metadata_history',('camera_id', 'stamp_ms', 'objects_json', 'session'),('camera_id', 'stamp_ms'),('objects_json', 'session'),(cid,stamp,raw,session))
             # Class markers are observations from the device, not local AI.
             # Collapse consecutive samples only within the same native session.
             # Alarm-derived events remain independent: one transport cannot
@@ -105,9 +107,9 @@ def snapshot(db,cid,url,stamp,objects,session,received=None, *, source="active",
                     if kind in prior and previous and 0<=seconds-previous[1]<=2:
                         db.execute('UPDATE event_markers SET ended_at=?,last_seen=? WHERE id=?',(seconds,seconds,previous[0]))
                     else:
-                        db.execute('INSERT OR IGNORE INTO event_markers(camera_id,started_at,ended_at,event_type,source,last_seen) VALUES(?,?,?,?,?,?)',(cid,seconds,seconds,kind,'camera-object',seconds))
+                        sql.insert_once(db,'event_markers',('camera_id', 'started_at', 'ended_at', 'event_type', 'source', 'last_seen'),('camera_id', 'started_at', 'event_type', 'source'),(cid,seconds,seconds,kind,'camera-object',seconds))
                 if any(o.get('plate_number') for o in objects):
-                    db.execute('INSERT OR IGNORE INTO event_markers(camera_id,started_at,ended_at,event_type,source,last_seen) VALUES(?,?,?,?,?,?)',(cid,seconds,seconds,'plate','camera-plate',seconds))
+                    sql.insert_once(db,'event_markers',('camera_id', 'started_at', 'ended_at', 'event_type', 'source', 'last_seen'),('camera_id', 'started_at', 'event_type', 'source'),(cid,seconds,seconds,'plate','camera-plate',seconds))
     return True
 
 
@@ -219,7 +221,7 @@ def run_camera(config,cid,url,stop,fingerprint=None):
                 if stopped():raise InterruptedError()
                 with lock:
                     if not connected and not fusion.frames:
-                        with contextlib.closing(database.open_db(config.database)) as db:
+                        with contextlib.closing(database.open_db(database.target(config))) as db:
                             if not status(db,cid,url,'streaming',expected_fingerprint=fingerprint):raise InterruptedError()
                     connected.add(source)
             def emit(stamp,objects):
@@ -237,23 +239,23 @@ def run_camera(config,cid,url,stop,fingerprint=None):
                         signature=(sid,observation_signature(items),frozenset(evidence))
                         tick=time.monotonic()
                         if published and signature==published[0] and tick-published[1]<(.2 if items else 1):return
-                        with contextlib.closing(database.open_db(config.database)) as db:
+                        with contextlib.closing(database.open_db(database.target(config))) as db:
                             if snapshot(db,cid,url,t,items,sid,received=now,expected_fingerprint=fingerprint,evidence=evidence):published=(signature,tick)
             session=''
             try:attempt(reset,emit,ready)
             except InterruptedError:
                 stop.set();break
-            except (OSError,ValueError,sqlite3.Error,ET.ParseError,http.client.HTTPException):pass
+            except (OSError,ValueError,*database.DB_ERRORS,ET.ParseError,http.client.HTTPException):pass
             finally:
                 with lock:
                     fusion.forget(source);connected.discard(source)
                     if session and not connected and not fusion.frames and not stopped():
                         try:
-                            with contextlib.closing(database.open_db(config.database)) as db:status(db,cid,url,'unavailable',expected_fingerprint=fingerprint)
-                        except (OSError,ValueError,sqlite3.Error):pass
+                            with contextlib.closing(database.open_db(database.target(config))) as db:status(db,cid,url,'unavailable',expected_fingerprint=fingerprint)
+                        except (OSError,ValueError,*database.DB_ERRORS):pass
             if not stopped():stop.wait(delay)
     def native(reset,emit,ready):
-        with contextlib.closing(database.open_db(config.database)) as db:
+        with contextlib.closing(database.open_db(database.target(config))) as db:
             caps=native_capabilities.supported(db,cid)
             row=db.execute(device_diagnosis.TARGET_SQL,(cid,)).fetchone()
             diagnosis=device_diagnosis.cached(db,cid,row) if row else None
@@ -276,7 +278,7 @@ def run_camera(config,cid,url,stop,fingerprint=None):
         except (OSError,ValueError):pass
         if stopped():raise InterruptedError()
         from . import onvif_capabilities
-        with contextlib.closing(database.open_db(config.database)) as db:
+        with contextlib.closing(database.open_db(database.target(config))) as db:
             target=db.execute('SELECT main_url,onvif_url,onvif_username,onvif_password,onvif_auth FROM camera_details WHERE camera_id=? AND main_url=?',(cid,url)).fetchone()
         if target and target[1]:
             for metadata_url in onvif_capabilities.metadata_streams(target):
@@ -295,15 +297,15 @@ def run_camera(config,cid,url,stop,fingerprint=None):
     finally:
         stop.set();child.join()
         try:
-            with contextlib.closing(database.open_db(config.database)) as db:status(db,cid,url,'unavailable',expected_fingerprint=fingerprint)
-        except (OSError,ValueError,sqlite3.Error):pass
+            with contextlib.closing(database.open_db(database.target(config))) as db:status(db,cid,url,'unavailable',expected_fingerprint=fingerprint)
+        except (OSError,ValueError,*database.DB_ERRORS):pass
 
 def supervise(config,stop):
     children={};last_started=0
     try:
         while not stop.is_set():
             try:
-                with contextlib.closing(database.open_db(config.database)) as db:
+                with contextlib.closing(database.open_db(database.target(config))) as db:
                     wanted={cid:(url,native_capabilities.key(db,cid)) for cid,url in db.execute("SELECT c.id,d.main_url FROM cameras c JOIN camera_details d ON d.camera_id=c.id LEFT JOIN camera_metadata_options o ON o.camera_id=c.id WHERE c.enabled=1 AND COALESCE(o.enabled,1)=1 ORDER BY c.id")} if workers.writes_permitted() else {}
                 for cid,(spec,cancel,thread) in list(children.items()):
                     if wanted.get(cid)!=spec:cancel.set()
@@ -319,7 +321,7 @@ def supervise(config,stop):
                     except RuntimeError:
                         logging.warning('Native metadata worker: thread capacity unavailable');break
                     children[cid]=((url,fingerprint),cancel,thread)
-            except (OSError,ValueError,sqlite3.Error) as exc:logging.warning('ONVIF metadata worker: %s',type(exc).__name__)
+            except (OSError,ValueError,*database.DB_ERRORS) as exc:logging.warning('ONVIF metadata worker: %s',type(exc).__name__)
             stop.wait(5)
     finally:
         for _,cancel,_ in children.values():cancel.set()

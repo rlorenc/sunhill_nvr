@@ -1,6 +1,7 @@
 """Persist positive native capability evidence for the exact camera configuration."""
 import hashlib
 import json
+from . import sql_dialect as sql
 
 def key(db,cid):
     row=db.execute('SELECT main_url,sub_url,onvif_url,onvif_username,onvif_password,onvif_auth FROM camera_details WHERE camera_id=?',(cid,)).fetchone()
@@ -17,7 +18,8 @@ def record(db,cid,kinds,*,fingerprint=None):
         db.execute('DELETE FROM camera_native_capabilities WHERE camera_id=? AND fingerprint<>?',(cid,fingerprint))
     missing=wanted-{k for f,k in rows if f==fingerprint}
     if missing:
-        db.executemany('INSERT OR IGNORE INTO camera_native_capabilities VALUES(?,?,?)',((cid,fingerprint,k) for k in sorted(missing)))
+        for k in sorted(missing):
+            sql.insert_once(db,'camera_native_capabilities',('camera_id','fingerprint','kind'),('camera_id','fingerprint','kind'),(cid,fingerprint,k))
 
 def supported(db,cid):
     fingerprint=key(db,cid)

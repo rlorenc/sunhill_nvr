@@ -7,7 +7,7 @@ import subprocess
 import time
 
 from .cameras import SLUG
-from . import monitor
+from . import monitor,sql_dialect as sql
 
 def max_sample_age(camera_count: int) -> int:
     """Account for the interval and a bounded sequential probe per camera."""
@@ -37,9 +37,9 @@ def probe(slug: str, *, run=subprocess.run, timeout: int=12, port: int=8554) -> 
 def _gateway_state(db: sqlite3.Connection, available: bool, now: int) -> None:
     state='stream_service_ok' if available else 'stream_service_error'
     with db:
-        db.execute('BEGIN IMMEDIATE')
+        sql.begin_write(db,'authorization')
         previous=db.execute("SELECT state FROM system_health WHERE name='stream_service'").fetchone()
-        db.execute("INSERT INTO system_health(name,state,changed_at) VALUES('stream_service',?,?) ON CONFLICT(name) DO UPDATE SET changed_at=CASE WHEN state<>excluded.state OR changed_at>excluded.changed_at+30 THEN excluded.changed_at ELSE changed_at END,state=excluded.state",(state,now))
+        sql.system_health_set(db,'stream_service',state,now,clock_reset=True)
         if (not previous and not available) or (previous and previous[0]!=state):
             db.execute("INSERT INTO pending_notifications(camera_id,source,state,created_at) VALUES(NULL,'go2rtc',?,?)",(state,now))
 
@@ -57,7 +57,7 @@ def check(db: sqlite3.Connection, *, now: int | None=None, gateway=gateway_avail
         if not success and not gateway():
             _gateway_state(db,False,checked_at);return
         with db:
-            db.execute('BEGIN IMMEDIATE')
+            sql.begin_write(db,'authorization')
             current=db.execute('SELECT cameras.slug,camera_details.main_url FROM cameras JOIN camera_details ON cameras.id=camera_details.camera_id WHERE cameras.id=? AND cameras.enabled=1',(cid,)).fetchone()
             if current!=(slug,main_url):continue
             old=db.execute('SELECT state,failures,checked_at FROM stream_health WHERE camera_id=?',(cid,)).fetchone()
@@ -68,7 +68,7 @@ def check(db: sqlite3.Connection, *, now: int | None=None, gateway=gateway_avail
             # A single failed probe normally gets a grace period. It must not
             # renew a pre-outage or stale positive sample as current, though.
             state='available' if success else 'unavailable' if failures>=2 else 'unknown' if rechecked_after_outage or stale else previous
-            db.execute('INSERT INTO stream_health(camera_id,state,failures,checked_at,changed_at) VALUES(?,?,?,?,?) ON CONFLICT(camera_id) DO UPDATE SET state=excluded.state,failures=excluded.failures,checked_at=excluded.checked_at,changed_at=CASE WHEN state<>excluded.state THEN excluded.changed_at ELSE changed_at END',(cid,state,failures,checked_at,checked_at))
+            sql.health_upsert(db,'stream_health',('camera_id','state','failures','checked_at','changed_at'),'camera_id',(cid,state,failures,checked_at,checked_at))
             reconfirmed=bool(old and not monitor.sample_fresh(old[2],checked_at,max_sample_age(len(cameras))))
             if (state=='unavailable' and (state!=previous or rechecked_after_outage or reconfirmed)) or (state=='available' and previous=='unavailable'):
                 db.execute('INSERT INTO pending_notifications(camera_id,source,state,created_at) VALUES (?,?,?,?)',(cid,slug,'online' if state=='available' else 'offline',checked_at))

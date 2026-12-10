@@ -275,7 +275,7 @@ with tempfile.TemporaryDirectory() as temporary:
     cli=broken/'sunhill_nvr/cli.py';body=cli.read_text()
     anchor='    """Migrate an existing database; the caller must first stop all writers."""\n'
     if body.count(anchor)!=1:raise RuntimeError('cannot prepare migration failure fixture')
-    injected=("    with contextlib.closing(database.open_db(config.database)) as db:\n"
+    injected=("    with contextlib.closing(database.open_db(database.target(config))) as db:\n"
               "        with db:db.execute(\"UPDATE cameras SET name='CI rollback marker'\")\n"
               "    raise RuntimeError('intentional migration failure')\n")
     cli.write_text(body.replace(anchor,anchor+injected))

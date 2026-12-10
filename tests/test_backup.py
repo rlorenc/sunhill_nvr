@@ -57,6 +57,16 @@ class BackupTests(unittest.TestCase):
     delivered=[]
     def sender(url,token,**kwargs):delivered.append(json.loads(home_assistant.build_request(url,token,**kwargs).data))
     self.assertEqual(health_service.deliver(self.db,send=sender),2);self.assertEqual([x['state'] for x in delivered],['backup_started','backup_completed']);self.assertEqual(delivered[-1]['job_id'],jid);self.assertNotIn('VERY-SECRET-PASSWORD',json.dumps(delivered))
+ def test_protection_exact_utc_boundaries_and_second_candidate(self):
+    rel=self.add(offset=-60,duration=60);self.enqueue()
+    self.assertFalse(backup.protected(self.db,rel))
+    with self.db:
+        self.db.execute('UPDATE recordings SET utc_second=? WHERE relative_path=?',((self.start-timedelta(seconds=59,microseconds=999999)).isoformat(),rel))
+    self.assertTrue(backup.protected(self.db,rel))
+    with self.db:self.db.execute('UPDATE recordings SET utc_second=NULL,utc_first=? WHERE relative_path=?',((self.start+timedelta(seconds=60)).isoformat(),rel))
+    self.assertFalse(backup.protected(self.db,rel))
+    with self.db:self.db.execute('UPDATE recordings SET utc_first=? WHERE relative_path=?',('invalid',rel))
+    self.assertTrue(backup.protected(self.db,rel))
  def test_future_segment_and_incomplete(self):
     # The first available file is sent without waiting for later recordings.
     self.start=datetime.fromtimestamp(self.now-30,timezone.utc);self.data['start']=self.start.isoformat();self.data['end']=(self.start+timedelta(seconds=90)).isoformat()
@@ -86,6 +96,17 @@ class BackupTests(unittest.TestCase):
     state=backup.status(self.db,jid);self.assertEqual(state['status'],'retrying');self.assertNotIn('secret in error',json.dumps(state));self.assertTrue(backup.protected(self.db,rel))
     with self.db:self.db.execute('UPDATE backup_attempts SET next_attempt=0')
     self.process(jid);self.process(jid);self.assertEqual(backup.status(self.db,jid)['status'],'completed')
+ def test_mariadb_transient_upload_error_does_not_count_as_missing_source(self):
+    from unittest.mock import Mock
+    from sunhill_nvr import mariadb_runtime,sql_dialect
+    self.add();jid=self.enqueue()
+    dialect=Mock(wraps=sql_dialect);dialect.is_mariadb.return_value=True
+    # Keep SQLite as the local stand-in for the application data. Only the
+    # exception classifier follows the MariaDB path; no real InnoDB claim.
+    with patch.object(backup,'sql',dialect),patch.object(backup,'attach_completed'),patch.object(backup,'set_state'),patch.object(backup,'discover',return_value=[(1,'cam/segment.mp4')]):
+        def fail(*args,**kw):raise mariadb_runtime.ConnectionUnusable('lost connection')
+        with self.assertRaises(mariadb_runtime.ConnectionUnusable):backup.process(self.config,self.db,jid,connect=self.connect,send_file=fail)
+    self.assertEqual(self.db.execute('SELECT COUNT(*) FROM backup_attempts').fetchone()[0],0)
  def incident(self,event,**changes):
     self.data.update(incident_id='incident-1',event_id=event,**changes)
     return self.enqueue()

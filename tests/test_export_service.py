@@ -380,6 +380,25 @@ class ExportServiceTests(unittest.TestCase):
         self.assertEqual(db.execute('SELECT status FROM export_jobs WHERE id=?',(jid,)).fetchone()[0],'failed')
         self.assertEqual(cleanup_stale_temporary(db,exports,active=lambda p:False,now=future+86401),1)
         self.assertFalse((exports/name).exists());self.assertIsNone(db.execute('SELECT result_name FROM export_jobs WHERE id=?',(jid,)).fetchone()[0]);db.close()
+ def test_unknown_mariadb_completion_commit_keeps_published_export(self):
+    from unittest.mock import Mock,patch
+    from sunhill_nvr import export_service,sql_dialect,mariadb_runtime
+    with tempfile.TemporaryDirectory() as tmp:
+        root=Path(tmp);storage=root/'archive';storage.mkdir();exports=root/'exports';exports.mkdir()
+        with closing(database.open_db(root/'db.sqlite',create=True)) as db:
+            security.initialize(db);database.migrate(db);archive.initialize(db);jobs.initialize(db)
+            uid=security.create_user(db,'admin','password-for-tests','admin');db.execute("INSERT INTO cameras VALUES(1,'cam','Cam',1)")
+            source=storage/'cam/2026/11/21/190900.mp4';source.parent.mkdir(parents=True);source.write_bytes(b'clip');info=source.stat()
+            db.execute('INSERT INTO recordings(relative_path,camera,local_time,utc_first,duration,file_size,mtime_ns,generation) VALUES (?,?,?,?,?,?,?,?)',('cam/2026/11/21/190900.mp4','cam','2026-11-21T19:09:00','2026-11-21T18:09:00+00:00',1,info.st_size,info.st_mtime_ns,1));db.commit()
+            jid=jobs.enqueue(db,uid,1,{'start':'2026-11-21T18:09:00Z','end':'2026-11-21T18:09:01Z','gaps':'skip'})
+            complete=jobs.complete
+            def uncertain(*args,**kw):
+                self.assertTrue(complete(*args,**kw));raise mariadb_runtime.ConnectionUnusable('lost response')
+            dialect=Mock(wraps=sql_dialect);dialect.is_mariadb.return_value=True
+            with patch.object(export_service,'sql',dialect),patch.object(export_service,'export',side_effect=lambda cuts,destination,**kw:destination.write_bytes(b'output')),patch.object(jobs,'complete',side_effect=uncertain):
+                with self.assertRaises(mariadb_runtime.ConnectionUnusable):run_one(db,storage,exports,archive_lock=root/'archive.lock',free=lambda p:10**12)
+            state,name=db.execute('SELECT status,result_name FROM export_jobs WHERE id=?',(jid,)).fetchone()
+            self.assertEqual(state,'done');self.assertEqual((exports/name).read_bytes(),b'output')
  def test_revoked_access_fails_job(self):
     with tempfile.TemporaryDirectory() as tmp:
         root=Path(tmp);db=database.open_db(root/'db.sqlite',create=True);security.initialize(db);database.migrate(db);archive.initialize(db);jobs.initialize(db)

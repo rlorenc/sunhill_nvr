@@ -8,6 +8,7 @@ import secrets
 import sqlite3
 import time
 from dataclasses import dataclass
+from . import sql_dialect as sql
 
 # SHA-256 PBKDF2 work factor; each password has an independently generated salt.
 PBKDF2_ITERATIONS = 600_000
@@ -91,26 +92,28 @@ def create_user(db: sqlite3.Connection, username: str, password: str, role: str)
         raise ValueError('invalid username or role')
     digest = password_hash(password)
     if db.in_transaction:
+        sql.lock_existing(db,'authorization')
         return int(db.execute('INSERT INTO users(username,password_hash,role) VALUES (?,?,?)', (username,digest,role)).lastrowid)
     with db:
+        sql.ensure_write(db,'authorization')
         return int(db.execute('INSERT INTO users(username,password_hash,role) VALUES (?,?,?)', (username,digest,role)).lastrowid)
 
 def issue_setup_token(db: sqlite3.Connection, *, now: int | None = None) -> str:
     """Issue a console-only one-time token, only while no user exists."""
     now=int(time.time()) if now is None else now
     token=secrets.token_urlsafe(32)
-    db.execute('BEGIN IMMEDIATE')
+    sql.begin_write(db,'authorization')
     try:
         if db.execute('SELECT 1 FROM users LIMIT 1').fetchone():raise ValueError('setup is already complete')
-        db.executemany('INSERT INTO system_settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                       [('setup_token_hash',token_hash(token)),('setup_expires',str(now+SETUP_LIFETIME))])
+        sql.settings_set(db,'setup_token_hash',token_hash(token))
+        sql.settings_set(db,'setup_expires',str(now+SETUP_LIFETIME))
         db.commit();return token
     except BaseException:db.rollback();raise
 
 def setup_available(db: sqlite3.Connection, *, now: int | None = None) -> bool:
     now=int(time.time()) if now is None else now
     if db.execute('SELECT 1 FROM users LIMIT 1').fetchone():return False
-    values=dict(db.execute("SELECT key,value FROM system_settings WHERE key IN ('setup_token_hash','setup_expires')"))
+    values=dict(db.execute("SELECT `key`,value FROM system_settings WHERE `key` IN ('setup_token_hash','setup_expires')"))
     try:return bool(re.fullmatch(r'[0-9a-f]{64}',values.get('setup_token_hash','')) and int(values.get('setup_expires','0'))>now)
     except (TypeError,ValueError):return False
 
@@ -118,14 +121,14 @@ def reserve_setup_attempt(db: sqlite3.Connection, client: str, *, now: int | Non
     now=int(time.time()) if now is None else now
     if not isinstance(client,str) or len(client)>255:raise AuthError('invalid client')
     key=hashlib.sha256(('setup:'+client).encode('utf-8')).hexdigest()
-    db.execute('BEGIN IMMEDIATE')
+    sql.begin_write(db,'authorization')
     try:
         db.execute('DELETE FROM auth_attempts WHERE last_attempt<?',(now-86400,))
         row=db.execute('SELECT failures,next_allowed FROM auth_attempts WHERE key_hash=?',(key,)).fetchone()
         if row and row[1]>now:raise AuthError('try again later')
         failures=min((row[0] if row else 0)+1,15)
         delay=min(300,2**min(failures-1,8))
-        db.execute('INSERT INTO auth_attempts VALUES (?,?,?,?) ON CONFLICT(key_hash) DO UPDATE SET failures=excluded.failures,next_allowed=excluded.next_allowed,last_attempt=excluded.last_attempt',
+        sql.upsert(db,'auth_attempts',('key_hash','failures','next_allowed','last_attempt'),('key_hash',),('failures','next_allowed','last_attempt'),
                    (key,failures,now+delay,now))
         db.commit()
     except BaseException:db.rollback();raise
@@ -135,9 +138,9 @@ def complete_setup(db: sqlite3.Connection, token: str, username: str, password: 
     now=int(time.time()) if now is None else now
     if not isinstance(token,str) or not token.isascii() or not 1<=len(token)<=128:
         raise AuthError('invalid setup token')
-    db.execute('BEGIN IMMEDIATE')
+    sql.begin_write(db,'authorization')
     try:
-        values=dict(db.execute("SELECT key,value FROM system_settings WHERE key IN ('setup_token_hash','setup_expires')"))
+        values=dict(db.execute("SELECT `key`,value FROM system_settings WHERE `key` IN ('setup_token_hash','setup_expires')"))
         if (db.execute('SELECT 1 FROM users LIMIT 1').fetchone() or
             not re.fullmatch(r'[0-9a-f]{64}',values.get('setup_token_hash','')) or
             int(values.get('setup_expires','0'))<=now or
@@ -150,13 +153,13 @@ def complete_setup(db: sqlite3.Connection, token: str, username: str, password: 
     except BaseException:db.rollback();raise
 
 def _finish_setup(db: sqlite3.Connection, uid: int, now: int) -> None:
-    db.execute("DELETE FROM system_settings WHERE key IN ('setup_token_hash','setup_expires')")
+    db.execute("DELETE FROM system_settings WHERE `key` IN ('setup_token_hash','setup_expires')")
     db.execute('INSERT INTO audit_log(created_at,user_id,action,object_type,object_id) VALUES (?,?,?,?,?)',
                (now,uid,'setup.complete','user',str(uid)))
 
 def complete_console_setup(db: sqlite3.Connection, username: str, password: str) -> int:
     """Finish an existing empty installation from its trusted local console."""
-    db.execute('BEGIN IMMEDIATE')
+    sql.begin_write(db,'authorization')
     try:
         if db.execute('SELECT 1 FROM users LIMIT 1').fetchone():raise ValueError('setup is already complete')
         uid=create_user(db,username,password,'admin')
@@ -180,7 +183,7 @@ def authenticate(db: sqlite3.Connection, username: str, password: str, client: s
     # Reserve an attempt transactionally before expensive password hashing.
     # Otherwise parallel requests could all pass the rate limit before any
     # failed attempt is recorded.
-    db.execute('BEGIN IMMEDIATE')
+    sql.begin_write(db,'authorization')
     try:
         db.execute('DELETE FROM auth_attempts WHERE last_attempt<?',(now-86400,))
         row = db.execute('SELECT failures,next_allowed FROM auth_attempts WHERE key_hash=?',(key,)).fetchone()
@@ -189,7 +192,7 @@ def authenticate(db: sqlite3.Connection, username: str, password: str, client: s
             raise AuthError('Try again later')
         failures = min((row[0] if row else 0) + 1, 15)
         delay = min(300, 2 ** min(failures - 1, 8))
-        db.execute('INSERT INTO auth_attempts VALUES (?,?,?,?) ON CONFLICT(key_hash) DO UPDATE SET failures=excluded.failures,next_allowed=excluded.next_allowed,last_attempt=excluded.last_attempt', (key,failures,now+delay,now))
+        sql.upsert(db,'auth_attempts',('key_hash','failures','next_allowed','last_attempt'),('key_hash',),('failures','next_allowed','last_attempt'), (key,failures,now+delay,now))
         db.commit()
     except BaseException:
         db.rollback();raise
@@ -203,7 +206,7 @@ def authenticate(db: sqlite3.Connection, username: str, password: str, client: s
     token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
     # An administrator can disable the account or change its password while
     # PBKDF2 is running. Serialize and revalidate before issuing a session.
-    db.execute('BEGIN IMMEDIATE')
+    sql.begin_write(db,'authorization')
     try:
         current=db.execute('SELECT password_hash,enabled FROM users WHERE id=?',(user[0],)).fetchone()
         if not current or not current[1] or current[0]!=user[1]:raise AuthError('Invalid credentials')
@@ -232,18 +235,18 @@ def change_own_password(db: sqlite3.Connection, user_id: int, session_token: str
         raise AuthError('invalid credentials')
     validate_password(new)
     attempt=hashlib.sha256(('password-change:'+str(user_id)).encode('ascii')).hexdigest()
-    db.execute('BEGIN IMMEDIATE')
+    sql.begin_write(db,'authorization')
     try:
         row=db.execute('SELECT failures,next_allowed FROM auth_attempts WHERE key_hash=?',(attempt,)).fetchone()
         if row and row[1]>now:raise AuthError('try again later')
         failures=min((row[0] if row else 0)+1,15);delay=min(300,2**min(failures-1,8))
-        db.execute('INSERT INTO auth_attempts VALUES (?,?,?,?) ON CONFLICT(key_hash) DO UPDATE SET failures=excluded.failures,next_allowed=excluded.next_allowed,last_attempt=excluded.last_attempt',(attempt,failures,now+delay,now))
+        sql.upsert(db,'auth_attempts',('key_hash','failures','next_allowed','last_attempt'),('key_hash',),('failures','next_allowed','last_attempt'),(attempt,failures,now+delay,now))
         db.commit()
     except BaseException:db.rollback();raise
     row=db.execute('SELECT password_hash,enabled FROM users WHERE id=?',(user_id,)).fetchone()
     if not row or not row[1] or not password_verify(current,row[0]):raise AuthError('invalid credentials')
     new_hash=password_hash(new)
-    db.execute('BEGIN IMMEDIATE')
+    sql.begin_write(db,'authorization')
     try:
         checked_at=now if fixed_now else int(time.time())
         session=db.execute('SELECT 1 FROM sessions WHERE user_id=? AND token_hash=? AND expires>?',(user_id,token_hash(session_token),checked_at)).fetchone()
@@ -273,7 +276,7 @@ def may_access(db: sqlite3.Connection, user, camera_id: int, *, download: bool =
 def logout(db: sqlite3.Connection, token: str, *, audit: bool = False) -> None:
     if isinstance(token,str) and token.isascii() and len(token)<=128:
         with db:
-            db.execute('BEGIN IMMEDIATE')
+            sql.begin_write(db,'authorization')
             row=db.execute('SELECT user_id FROM sessions WHERE token_hash=?',(token_hash(token),)).fetchone()
             db.execute('DELETE FROM sessions WHERE token_hash=?',(token_hash(token),))
             if row and audit:db.execute("INSERT INTO audit_log(created_at,user_id,action,object_type,object_id) VALUES (?,?,'session.logout','user',?)",(int(time.time()),row[0],str(row[0])))

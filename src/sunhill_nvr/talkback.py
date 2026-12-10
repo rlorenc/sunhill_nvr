@@ -109,7 +109,7 @@ def authorize(path,token,slug):
             saved=device_diagnosis.cached(db,row[0],target) if target else None
             url=target[5] if saved and saved.get('talkback_stream')==1 and target[5] else row[1]
             rtsp.endpoint(url);return row[0],url,(saved or {}).get('talkback_transport','onvif')
-    except (OSError,ValueError):return None
+    except (OSError,ValueError,*database.DB_ERRORS):return None
 
 
 async def frame(reader):

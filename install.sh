@@ -6,6 +6,13 @@ export PYTHONDONTWRITEBYTECODE=1
 if [[ ${EUID} -ne 0 ]]; then printf '%s\n' 'Run as root.' >&2; exit 1; fi
 check_only=0
 retry_incomplete=0
+mariadb_candidate=${SUNHILL_MARIADB_CANDIDATE:-0}
+if [[ "$mariadb_candidate" != 0 && "$mariadb_candidate" != 1 ]]; then echo "Invalid SUNHILL_MARIADB_CANDIDATE" >&2; exit 1; fi
+if [[ "${1:-}" == --mariadb-cutover ]]; then
+    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+    shift
+    exec /usr/bin/env PYTHONPATH="$source_dir/src" /usr/bin/python3 -u "$source_dir/scripts/mariadb_cutover.py" "$@"
+fi
 if [[ "${1:-}" == --check ]]; then check_only=1; shift; fi
 if [[ "${1:-}" == --retry-incomplete ]]; then retry_incomplete=1; shift; fi
 if [[ "${1:-}" == --rollback || "${1:-}" == --downgrade || "${1:-}" == --rollback-history ]]; then
@@ -18,11 +25,19 @@ if [[ "${1:-}" == --update ]]; then
     if (( check_only || retry_incomplete )) || [[ $# -gt 2 ]]; then printf 'Usage: %s --update [RELEASE.tar.gz]\n' "$0" >&2; exit 1; fi
     source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
     shift
-    if ! /usr/bin/python3 -c "import cryptography, paramiko"; then
-        printf "%s\n" "Install backup dependencies first: apt-get install -y python3-cryptography python3-paramiko" >&2
+    if ! PYTHONPATH="$source_dir/src" /usr/bin/python3 -c 'from pathlib import Path; from sunhill_nvr.config import load; raise SystemExit(0 if load(Path("/opt/sunhill-nvr/config/config.json")).mariadb is not None else 1)' 2>/dev/null; then
+        echo "2.1.0 candidate: use the documented offline MariaDB cutover, not --update." >&2
+        exit 1
+    fi
+    if ! /usr/bin/python3 -c "import cryptography, paramiko, mariadb"; then
+        printf '%s\n' 'Install python3-cryptography python3-paramiko python3-mariadb-connector first.' >&2
         exit 1
     fi
     exec /usr/bin/python3 -u "$source_dir/scripts/update_cli.py" "$@"
+fi
+if (( ! check_only && ! mariadb_candidate )); then
+    echo "2.1.0 candidate: fresh lab installation requires SUNHILL_MARIADB_CANDIDATE=1; do not install on production." >&2
+    exit 1
 fi
 host=${1:-}
 if [[ -z "$host" ]]; then
@@ -242,7 +257,12 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update
 package_install_started=1
 packages=(python3 python3-cryptography python3-paramiko gunicorn ffmpeg openssl nginx curl util-linux tzdata ca-certificates liblz4-1)
+if (( mariadb_candidate )); then packages+=(mariadb-server python3-mariadb-connector); fi
 apt-get install -y "${packages[@]}"
+if (( mariadb_candidate )); then
+    /usr/bin/python3 -c "import mariadb"
+    systemctl enable --now mariadb.service
+fi
 validate_executable_dependencies /usr/bin/python3 /usr/bin/gunicorn /usr/bin/ffmpeg /usr/bin/ffprobe \
     /usr/bin/openssl /usr/sbin/nginx /usr/bin/findmnt /usr/bin/systemctl \
     /usr/bin/systemd-analyze /usr/sbin/runuser
@@ -321,6 +341,19 @@ else
 fi
 runuser -u sunhill -- env PYTHONPATH=/opt/sunhill-nvr/current/app /usr/bin/python3 -m sunhill_nvr.cli migrate --rtsp-only
 runuser -u sunhill -- env PYTHONPATH=/opt/sunhill-nvr/current/app /usr/bin/python3 -m sunhill_nvr.cli enroll-storage "${enroll_options[@]}"
+if (( mariadb_candidate )); then
+    # The fresh SQLite file is a seed for the verified import only. Do not start
+    # services until the new backend has been provisioned and selected.
+    PYTHONPATH="$source_dir/src" /usr/bin/python3 -u "$source_dir/scripts/mariadb_cutover.py" --fresh --confirm-unverified-offline-candidate
+    PYTHONPATH="$source_dir/src" /usr/bin/python3 - "$tmp/generated/units" <<'PYCODE'
+from pathlib import Path
+import sys
+from sunhill_nvr.config import load
+from sunhill_nvr.units import render
+for name,body in render(load(Path('/opt/sunhill-nvr/config/config.json'))).items():
+    (Path(sys.argv[1])/name).write_text(body,encoding='utf-8')
+PYCODE
+fi
 for file in "$tmp"/generated/units/*; do
     target="/etc/systemd/system/$(basename "$file")"
     if [[ -e "$target" || -L "$target" ]]; then printf 'Refusing existing unit: %s\n' "$target" >&2; exit 1; fi

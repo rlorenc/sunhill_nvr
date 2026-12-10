@@ -1,5 +1,6 @@
 """Bounded local stream sampling and read-only indexed recording statistics."""
 from __future__ import annotations
+from . import sql_dialect as sql
 import json
 import math
 import subprocess
@@ -77,7 +78,7 @@ def sample(alias, *, run=subprocess.run, monotonic=time.monotonic):
 
 
 def _cached(db,cid):
-    row=db.execute('SELECT value FROM system_settings WHERE key=?',(PREFIX+str(cid),)).fetchone()
+    row=db.execute('SELECT value FROM system_settings WHERE `key`=?',(PREFIX+str(cid),)).fetchone()
     try:
         value=json.loads(row[0]) if row else {}
         return value if isinstance(value,dict) else {}
@@ -85,7 +86,7 @@ def _cached(db,cid):
 
 
 def clear(db,cid):
-    db.execute('DELETE FROM system_settings WHERE key=?',(PREFIX+str(cid),))
+    db.execute('DELETE FROM system_settings WHERE `key`=?',(PREFIX+str(cid),))
 
 
 def _stamp(value):
@@ -112,7 +113,7 @@ def refresh(db, *, inspect=sample, should_stop=lambda:False, clock=time.time, mo
         if should_stop():return
         stamp=int(clock())
         with db:
-            db.execute('BEGIN IMMEDIATE')
+            if not sql.begin_camera_write(db,cid):continue
             current=db.execute('SELECT c.slug,d.main_url,d.sub_url FROM cameras c JOIN camera_details d ON d.camera_id=c.id WHERE c.id=? AND c.enabled=1',(cid,)).fetchone()
             if current is None or tuple(current)!=(slug,main,sub):continue
             value=_cached(db,cid)
@@ -129,7 +130,7 @@ def refresh(db, *, inspect=sample, should_stop=lambda:False, clock=time.time, mo
             value['sub_configured']=bool(sub);value['checked_at']=stamp
             if not sub:
                 for name in ('sub','sub_attempt_at','sub_checked_at','sub_failed'):value.pop(name,None)
-            db.execute('INSERT INTO system_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(PREFIX+str(cid),json.dumps(value,separators=(',',':'))))
+            sql.settings_set(db,PREFIX+str(cid),json.dumps(value,separators=(',',':')))
 
 
 def _profile_status(profile,key,now,max_age,configured=True):

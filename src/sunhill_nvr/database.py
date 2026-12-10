@@ -1,9 +1,56 @@
 """Database creation, migrations and connection policy for Sunhill services."""
 from __future__ import annotations
 import os
+import contextlib
+from urllib.parse import quote
 import sqlite3
 import stat
 from pathlib import Path
+from . import sql_dialect as sql, mariadb_runtime
+from .config import MariaDBTarget
+
+try:
+    import mariadb as _driver
+except ImportError:
+    _driver=None
+_driver_error=getattr(_driver,'Error',None)
+DB_ERRORS=(sqlite3.Error,mariadb_runtime.ConnectionUnusable) + ((_driver_error,) if isinstance(_driver_error,type) and issubclass(_driver_error,Exception) else ())
+
+def target(config):
+    return getattr(config,'mariadb',None) or config.database
+
+def is_mariadb_target(value):
+    return isinstance(value,MariaDBTarget)
+
+def require_sqlite(config):
+    if is_mariadb_target(target(config)):
+        raise RuntimeError('operation not yet supported for MariaDB; refusing to access old SQLite database')
+
+def _password(path):
+    # Never follow a final-component symlink or accept public/writeable secrets.
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'rb') as handle:
+        info=os.fstat(handle.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_uid not in (0,os.geteuid())
+            or info.st_mode & 0o137):raise ValueError('MariaDB password file must be private')
+        raw=handle.read(4097)
+    if len(raw)>4096:raise ValueError('MariaDB password too long')
+    if raw.endswith(b'\n'):raw=raw[:-1]
+    if b'\n' in raw or b'\r' in raw or b'\0' in raw or not raw:raise ValueError('invalid MariaDB password')
+    return raw.decode('utf-8')
+
+def _open_mariadb(value,busy_ms,*,read_only=False):
+    return mariadb_runtime.connect(unix_socket=value.unix_socket,user=value.user,
+        password=_password(value.password_file),database=value.database,
+        lock_wait_seconds=max(1,min(5,(busy_ms+999)//1000)),read_only=read_only)
+
+def open_readonly(path,*,timeout=10):
+    if is_mariadb_target(path):return _open_mariadb(path,min(10000,max(1,int(timeout*1000))),read_only=True)
+    return sqlite3.connect('file:'+quote(str(path),safe='/')+'?mode=ro',uri=True,timeout=timeout)
+
+def is_transient(error):
+    return is_busy(error) or isinstance(error,mariadb_runtime.ConnectionUnusable) or mariadb_runtime.error_number(error) in (1040,1053,1205,1213,1927,2002,2003,2006,2013,2055,3024)
+
 
 MIGRATIONS = {
 1: '''
@@ -206,7 +253,12 @@ CREATE INDEX idx_backup_segment_alias ON backup_segments(incident_id,segment_id,
 '''
 }
 
-def open_db(path: Path, *, create: bool = False) -> sqlite3.Connection:
+def open_db(path: Path, busy_ms: int = 10000, *, create: bool = False) -> sqlite3.Connection:
+    if type(busy_ms) is not int or not 1<=busy_ms<=10000:
+        raise ValueError('invalid database busy timeout')
+    if is_mariadb_target(path):
+        if create:raise ValueError('MariaDB schema must be provisioned explicitly')
+        return _open_mariadb(path,busy_ms)
     if not path.is_absolute() or path.is_symlink():
         raise ValueError('database path must be absolute and not a symlink')
     if create:
@@ -217,15 +269,21 @@ def open_db(path: Path, *, create: bool = False) -> sqlite3.Connection:
     info=path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o077:
         raise ValueError('database must be a private regular file')
-    db=sqlite3.connect(str(path),timeout=10)
+    db=sqlite3.connect(str(path),timeout=busy_ms/1000)
     try:
         db.execute('PRAGMA foreign_keys=ON')
-        db.execute('PRAGMA busy_timeout=10000')
+        db.execute(f'PRAGMA busy_timeout={busy_ms}')
         if db.execute('PRAGMA journal_mode=WAL').fetchone()!=('wal',):
             raise RuntimeError('database does not support WAL journal mode')
         return db
     except BaseException:
         db.close();raise
+
+def is_busy(error: sqlite3.Error) -> bool:
+    code=getattr(error,'sqlite_errorcode',None)
+    if code is not None:return (code & 255) in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED)
+    return isinstance(error,sqlite3.OperationalError) and str(error).lower() in ('database is locked','database table is locked','database is busy')
+
 
 def migrate(db: sqlite3.Connection) -> None:
     """Apply ordered idempotent migrations transactionally.
@@ -257,16 +315,17 @@ def allocate_camera_id(db: sqlite3.Connection) -> int:
     Call under a write transaction so concurrent creation is serialized.
     """
     if not db.in_transaction:raise RuntimeError('camera allocation requires a transaction')
-    previous=db.execute("SELECT value FROM system_settings WHERE key='camera_id_highwater'").fetchone()
+    sql.lock_existing(db,'authorization')
+    previous=db.execute("SELECT value FROM system_settings WHERE `key`='camera_id_highwater'").fetchone()
     try:highwater=int(previous[0]) if previous else 0
     except (TypeError,ValueError) as exc:raise RuntimeError('invalid camera identity counter') from exc
     if not 0<=highwater<=9_999_999_999:raise RuntimeError('invalid camera identity counter')
     camera_max=db.execute('SELECT COALESCE(MAX(id),0) FROM cameras').fetchone()[0]
     export_max=db.execute('SELECT COALESCE(MAX(camera_id),0) FROM export_jobs').fetchone()[0]
-    audit_max=db.execute("SELECT COALESCE(MAX(CAST(object_id AS INTEGER)),0) FROM audit_log WHERE object_type='camera' AND action IN ('camera.create','camera.delete')").fetchone()[0]
+    audit_max=db.execute(sql.choose(db,"SELECT COALESCE(MAX(CAST(object_id AS INTEGER)),0) FROM audit_log WHERE object_type='camera' AND action IN ('camera.create','camera.delete')","SELECT COALESCE(MAX(CAST(object_id AS SIGNED)),0) FROM audit_log WHERE object_type='camera' AND action IN ('camera.create','camera.delete')")).fetchone()[0]
     result=max(highwater,camera_max,export_max,audit_max)+1
     if result>9_999_999_999:raise RuntimeError('camera identity space exhausted')
-    db.execute("INSERT INTO system_settings(key,value) VALUES('camera_id_highwater',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(str(result),))
+    sql.settings_set(db,'camera_id_highwater',str(result))
     return result
 
 def backup(db: sqlite3.Connection, target: Path) -> None:
@@ -291,7 +350,7 @@ def backup(db: sqlite3.Connection, target: Path) -> None:
 
 
 def rtsp_only(db: sqlite3.Connection) -> bool:
-    row=db.execute("SELECT value FROM system_settings WHERE key='recording_transport'").fetchone()
+    row=db.execute("SELECT value FROM system_settings WHERE `key`='recording_transport'").fetchone()
     return row is not None and row[0]=='rtsp-only'
 
 
@@ -304,4 +363,4 @@ def require_recording_modes(db: sqlite3.Connection) -> None:
 def mark_rtsp(db: sqlite3.Connection) -> None:
     require_recording_modes(db)
     with db:
-        db.execute("INSERT INTO system_settings(key,value) VALUES('recording_transport','rtsp-only') ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        sql.settings_set(db,'recording_transport','rtsp-only')

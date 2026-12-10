@@ -252,6 +252,11 @@ class Supervisor:
                         has_audio=any(item.get('codec_type')=='audio' for item in streams)
                         prior=self.audio_observations.get(slug)
                         if prior is None or info.st_mtime_ns>=prior[0]:self.audio_observations[slug]=(info.st_mtime_ns,has_audio)
+                except BlockingIOError:
+                    # Rotation may briefly own the archive lock. Defer this
+                    # segment and do not restart a recorder for publication lag.
+                    blocked.add(slug)
+                    continue
                 except (OSError,ValueError,MediaError):
                     # Invalid/incomplete files are retained for diagnosis/recovery.
                     continue
@@ -315,6 +320,6 @@ class Supervisor:
             return
         fd=os.open(self.archive_lock,os.O_CREAT|os.O_RDWR|getattr(os,'O_NOFOLLOW',0),0o600)
         try:
-            fcntl.flock(fd,fcntl.LOCK_SH)
+            fcntl.flock(fd,fcntl.LOCK_SH|fcntl.LOCK_NB)
             yield
         finally:os.close(fd)

@@ -1,5 +1,22 @@
 # Macierz zgodności: założenia a kod
 
+**2.1.0-RC3 (kandydat laboratoryjny, NIE INSTALOWAĆ PRODUKCYJNIE):** walidacja źródła migracji jednym zapytaniem na tabelę, bez pomijania kontroli typów i długości. Retencja zdarzeń ogranicza teraz oba końce przedziału, pobiera klucze w kolejności indeksu `(camera_id,started_at,id)` i zachowuje uszkodzone odwrócone przedziały do diagnostyki. Test SQLite potwierdza ograniczony zakres indeksu i brak dodatkowego sortowania. Nowy `scripts/mariadb_scale_acceptance.py` generuje syntetyczne 3/10/50 GiB, przygotowuje zweryfikowaną migrację i mierzy niezależne zapisy oraz retencję na izolowanym InnoDB. W szybkim odbiorze obowiązkowy piąty test InnoDB na 16 MiB. Lokalnie rzeczywiście wygenerowano 3 226 710 016 B SQLite (3 497 984 metadane, 11 638 wpisów nagrań, 4 675 667 rekordów łącznie); walidacja 47 tabel i spójna kopia z SHA256 zaliczone. Retencja na tym zbiorze przed ostatnią optymalizacją usunęła oczekiwane 6600 metadanych i 2200 zdarzeń, zachowała HA oraz granice nagrań. Końcowa regresja 186 passed, 5 skipped, 30 subtests; 4 JS. Brak rzeczywistego odbioru MariaDB, powtórnego pełnego pomiaru 3 GiB po optymalizacji, testów 10/50 GiB i dwugodzinnej próby. Bez zmian API/HA, bez publikacji zdalnej i bez zmiany 80 statusów K/C/N. Zob. docs/mariadb-port.md.
+
+**2.1.0-RC2 (kandydat laboratoryjny, NIE INSTALOWAĆ PRODUKCYJNIE):** test 11 rzeczywistych procesów FFmpeg ze źródłem syntetycznym, wymuszonym błędem połączenia, trwałą kolejką i odtworzeniem indeksu w testowym SQLite przeszedł. Przygotowano osobny wariant rzeczywistego błędu socketu MariaDB i replay InnoDB. Wspólny runner `scripts/mariadb_acceptance.py --confirm-isolated-vm` odrzuca pominięte testy, używa losowych schematów i konta DML. CI wymaga jobu MariaDB i pakuje wyłącznie kandydata; scenariusze instalacyjne Ubuntu wybierają jawnie MariaDB, sprawdzają backend oraz PID recordera przy zatrzymaniu usługi MariaDB (bez kamer w tym scenariuszu). Nie uruchomiono rzeczywistej MariaDB, CI Ubuntu, pełnej migracji bazy użytkownika ani dwugodzinnej próby. Regresja celowana 122 passed, 4 skipped, 30 subtests; JS 4/4; składnia, macierz 80 punktów OK. Bez zmiany kodu runtime, API, retencji, statusów 80 wymagań i bez publikacji.
+
+
+**2.1.0-RC1 (kandydat laboratoryjny, NIE INSTALOWAĆ PRODUKCYJNIE):** kod migracji MariaDB, trwałe indeksowanie, kopie logiczne i offline cutover są przygotowane; brak odbioru InnoDB. Pełna instrukcja, ograniczenia i wyniki w [docs/mariadb-port.md](docs/mariadb-port.md). Poniższe wpisy o starszych wersjach są historyczne.
+
+## 2.1.0 - prace w toku (nie wydanie)
+
+WIP3: eksperymentalny adapter MariaDB, jawne operacje SQL indeksu nagrań, eksportu, backupu, uwierzytelnienia i zapisów analityki; blokady domenowe oraz per kamera. Testy offline i przygotowany osobny scenariusz InnoDB CI. Runtime produkcyjny nadal SQLite; nie instalować, brak odbioru MariaDB. Zob. docs/mariadb-port.md.
+
+
+2.1.0 WIP: żadna z 80 pozycji nie ma podniesionego statusu K/C/N. Zmiany stabilizacyjne w cli.py, supervisor.py, database.py i deferred_index.py oraz prototyp źródła i kopiowania migracji; 233 testy, 1 pominięty, 29 subtestów. Brak odbioru MariaDB; szczegóły w docs/mariadb-port.md.
+
+WIP2: wszystkie 80 statusów K/C/N zachowane; nowe dowody lokalne w tests/test_mariadb_schema.py, tests/test_metadata_retention.py, tests/test_backup.py i docs/mariadb-port.md. Brak odbioru docelowego.
+
+
 ## 2.0.8 - kandydat instalacyjny (baza f08e909)
 
 - Decyzja użytkownika: klasyfikacja kopii według pokrycia niezależnie dla każdej wymaganej kamery; pojedyncza luka wewnętrzna do 3 s i suma wszystkich luk do 1% żądanego zakresu (oba limity włącznie), bez tolerancji luk brzegowych lub nierozwiązanych transferów. Dla 240 s efektywny limit to 2,4 s. Zatwierdzono 3 s jako nadrzędny limit wobec niespójnych przykładów 1 i 2 s. Zachować pełne gaps, unikalne pokrycie, manifest, statusy REST/HA, wybór i oczekiwanie na segmenty, deduplikację i oryginalne MP4. Bez migracji bazy i zmian konfiguracji HA.

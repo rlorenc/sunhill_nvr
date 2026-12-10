@@ -87,8 +87,10 @@ jobs:
           tar -xzf "$RUNNER_TEMP/sunhill-nvr-$version.tar.gz" -C "$RUNNER_TEMP"
           cd "$RUNNER_TEMP/sunhill-nvr-$version"
           bash tests/ubuntu_default_resume_smoke.sh clean
-  package-verified:
-    needs: [verify, install-smoke, default-install]
+  mariadb-runtime:
+    uses: ./.github/workflows/mariadb-wip.yml
+  package-candidate:
+    needs: [verify, install-smoke, default-install, mariadb-runtime]
     if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && success() }}
     runs-on: ubuntu-26.04
     steps:
@@ -96,15 +98,15 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.sha }}
-      - name: Package only the tested commit
+      - name: Package only the tested laboratory candidate
         run: |
           git checkout -B main "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           version=$(PYTHONPATH=src python3 -c 'from sunhill_nvr import __version__; print(__version__)')
           test "$version" != 1.0.2 # Do not publish work-in-progress over the existing release.
-          python3 scripts/package_release.py "$RUNNER_TEMP/sunhill-nvr-$version.tar.gz"
+          python3 scripts/package_release.py --candidate "$RUNNER_TEMP/sunhill-nvr-$version.tar.gz"
       - uses: actions/upload-artifact@v4
         with:
-          name: verified-sunhill-nvr
+          name: laboratory-candidate-sunhill-nvr
           path: ${{ runner.temp }}/sunhill-nvr-*.tar.gz
           if-no-files-found: error

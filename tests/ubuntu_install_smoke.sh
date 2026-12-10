@@ -62,7 +62,7 @@ printf 'existing marker\n' | sudo tee /mnt/sunhill-ci/kamery/.sunhill-volume-id 
 sudo bash ./install.sh --check nvr.example.com /mnt/sunhill-ci >"$test_dir/marker.log" 2>&1
 [[ "$(sudo cat /mnt/sunhill-ci/kamery/.sunhill-volume-id)" == 'existing marker' ]]
 sudo rm /mnt/sunhill-ci/kamery/.sunhill-volume-id
-if sudo bash ./install.sh nvr.example.com /mnt/sunhill-ci >"$test_dir/refused.log" 2>&1; then
+if sudo env SUNHILL_MARIADB_CANDIDATE=1 bash ./install.sh nvr.example.com /mnt/sunhill-ci >"$test_dir/refused.log" 2>&1; then
     printf '%s\n' 'Installation unexpectedly accepted an inaccessible archive.' >&2
     exit 1
 fi
@@ -82,7 +82,7 @@ sudo chmod 0770 /mnt/sunhill-ci/kamery/brama /mnt/sunhill-ci/kamery/brama/2020 /
 printf 'existing recording fixture\n' | sudo tee /mnt/sunhill-ci/kamery/brama/2020/01/01/190900.mp4 >/dev/null
 sudo chgrp sunhill-ci-archive /mnt/sunhill-ci/kamery/brama/2020/01/01/190900.mp4
 sudo chmod 0640 /mnt/sunhill-ci/kamery/brama/2020/01/01/190900.mp4
-if ! sudo env SUNHILL_STORAGE_GROUP=sunhill-ci-archive bash ./install.sh nvr.example.com /mnt/sunhill-ci >"$test_dir/install.log" 2>&1; then
+if ! sudo env SUNHILL_MARIADB_CANDIDATE=1 SUNHILL_STORAGE_GROUP=sunhill-ci-archive bash ./install.sh nvr.example.com /mnt/sunhill-ci >"$test_dir/install.log" 2>&1; then
     sudo namei -l /mnt/sunhill-ci/kamery >&2
     getent group sunhill-ci-archive >&2
     sed '/One-time setup code/c\One-time setup code: [redacted]' "$test_dir/install.log" >&2

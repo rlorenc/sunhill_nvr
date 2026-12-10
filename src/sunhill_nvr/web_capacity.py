@@ -10,6 +10,7 @@ import subprocess
 import logging
 from pathlib import Path
 from urllib.parse import quote
+from . import database
 
 MARKER = Path('/run/sunhill-web/capacity.json')
 DEFAULT_MAX = 32
@@ -25,7 +26,7 @@ def thread_count(cameras: int, maximum: int = DEFAULT_MAX, *, media: bool = Fals
 
 def inventory(path: Path) -> int:
     uri = 'file:' + quote(str(path), safe='/') + '?mode=ro'
-    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+    with contextlib.closing(database.open_readonly(path,timeout=5)) as db:
         return db.execute('SELECT count(*) FROM cameras').fetchone()[0]
 
 
@@ -58,6 +59,6 @@ def reconcile(db, *, marker: Path = MARKER, run=subprocess.run, media: bool = Fa
         if type(state['threads']) is not int or desired == state['threads']:return False
         result = run(['/usr/bin/systemctl', 'reload', 'sunhill-media.service' if media else 'sunhill-web.service'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=10)
         return result.returncode == 0
-    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError):
+    except (OSError, ValueError, KeyError, TypeError, *database.DB_ERRORS, subprocess.SubprocessError):
         logging.debug('Web capacity reconciliation unavailable')
         return False

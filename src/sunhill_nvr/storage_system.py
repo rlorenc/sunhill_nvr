@@ -42,6 +42,7 @@ class StorageSystem:
         if actual.target=='/' or not mount.same(actual,staging):
             raise ReleaseError('archive must be on the same data filesystem as recording staging')
         raw=asdict(old)
+        if raw.get('mariadb') is None:raw.pop('mariadb',None)
         for key,value in raw.items():
             if isinstance(value,Path):raw[key]=str(value)
         raw['archive']=str(path)
@@ -56,6 +57,7 @@ class StorageSystem:
         staging=selection.staging or (old.staging if archive==old.archive else archive.parent/'.sunhill-staging')
         if (archive,exports,staging)==(old.archive,old.exports,old.staging):return old
         raw=asdict(old)
+        if raw.get('mariadb') is None:raw.pop('mariadb',None)
         for key,value in raw.items():
             if isinstance(value,Path):raw[key]=str(value)
         raw.update(archive=str(archive),exports=str(exports),staging=str(staging))
@@ -146,6 +148,7 @@ class StorageSystem:
         else:
             a._as_service(a.current.resolve(strict=True),'sunhill_nvr.storage_database','--config',str(a.config_file),str(path))
         raw=asdict(cfg)
+        if raw.get('mariadb') is None:raw.pop('mariadb',None)
         for key,value in raw.items():
             if isinstance(value,Path):raw[key]=str(value)
         self._replace_config((json.dumps(raw,indent=2)+'\n').encode())

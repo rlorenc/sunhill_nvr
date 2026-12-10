@@ -4,6 +4,7 @@ import contextlib
 import time
 from pathlib import PurePosixPath
 import sqlite3
+from . import sql_dialect as sql
 
 MAX_BATCH = 5000
 
@@ -24,12 +25,12 @@ def protect(db: sqlite3.Connection, paths: list[str], user_id: int, reason: str 
     unique=tuple(dict.fromkeys(paths))
     count=0
     with contextlib.nullcontext() if db.in_transaction else db:
+        sql.ensure_write(db,'archive')
         for p in unique:
             # Only files already indexed as recordings may be protected.
             if not db.execute('SELECT 1 FROM recordings WHERE relative_path=?',(p,)).fetchone():
                 raise ValueError('unknown recording')
-            c=db.execute('INSERT OR IGNORE INTO protected_files(relative_path,reason,created_by,created_at) VALUES (?,?,?,?)',(p,reason,user_id,now))
-            count+=c.rowcount
+            count+=sql.insert_once(db,'protected_files',('relative_path','reason','created_by','created_at'),('relative_path',),(p,reason,user_id,now))
     return count
 
 def is_protected(db: sqlite3.Connection, relative: str) -> bool:
@@ -40,6 +41,7 @@ def unprotect(db: sqlite3.Connection, paths: list[str]) -> int:
     if len(paths)>MAX_BATCH:raise ValueError('too many recordings')
     for p in paths:validate_relative(p)
     with contextlib.nullcontext() if db.in_transaction else db:
+        sql.ensure_write(db,'archive')
         count=0
         for p in set(paths):count+=db.execute('DELETE FROM protected_files WHERE relative_path=?',(p,)).rowcount
         return count
