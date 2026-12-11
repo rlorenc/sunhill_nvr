@@ -1,5 +1,11 @@
 # Status projektu Sunhill NVR
 
+## 3.0.3 - jedno sześciogodzinne okno archiwum (kandydat)
+
+Decyzja użytkownika zastępuje dwa paski desktopowe z 3.0.2: pojedynczy pasek, wybór zakresu 00:00-06:00, 06:00-12:00, 12:00-18:00 lub 18:00-24:00 jak na urządzeniach mobilnych. Zakres podąża za odtwarzaniem oraz skokiem do zdarzenia. Zachowane desktopowe znaczniki AI (w tym warunkowa widoczność twarzy/tablic), ochrona, przerwy, miniatury, wybór eksportu i DST. Mobilna obsługa dotyku i ograniczenie opcjonalnych analiz bez zmian. Nie zmieniono API, schematu MariaDB (rewizja 1), zapisu, indeksacji, go2rtc, backupu ani HA. Aktualizacja 3.x bez migracji i reinstalacji. Bez publikacji zdalnej.
+
+Odbiór lokalny: `node --check` i 4/4 testy JavaScript; Chromium `archive_window_browser.py` (cztery zakresy, trzy granice, przycięcie nagrań i ochrony, filtry AI, wybór zakresu, kliknięcia i klawiatura), `archive_mobile_browser.py` (dotyk, rzeczywiste MP4), `archive_buffer_browser.py` (rzeczywiste MP4, bufor, seek, pełny ekran, ochrona) zaliczone. Test okna zastępuje test dwóch pasków w CI. Nie uruchomiono pełnej regresji Python, pełnego CI Ubuntu/InnoDB ani Safari i odbioru docelowego 3.0.3. Statusy 80 pozycji bez zmian. Brak pomiaru poprawy wydajności. Po aktualizacji sprawdzić selektor zakresu i przejście między zakresami na rzeczywistym archiwum.
+
 ## 3.0.2 - dwie osie archiwum i możliwości AI kamery (kandydat)
 
 Decyzja użytkownika: pojedyncze archiwum na desktopie pokazuje dwa pełnej szerokości paski 00:00-12:00 i 12:00-24:00 z jednym aktywnym kursorem czasu; mobilne cztery okna po 6 h pozostają bez zmian. Zachowane przedziały nagrań, luki, ochrona, zdarzenia, miniatury, wybór zakresu eksportu i obsługa powtórzonej godziny. Legenda i filtry twarzy/tablic wyłącznie po potwierdzeniu per kamera przez istniejące API `native-capabilities` lub gdy załadowane zdarzenia archiwalne zawierają ten typ; brak dowodu oznacza ukrycie opcji, nie dowód braku funkcji w sprzęcie. Brak wnioskowania po modelu, brak dodatkowego odpytywania kamer. Zdarzenia historyczne nie są usuwane. Spóźniona odpowiedź o możliwościach poprzedniej kamery nie nadpisuje bieżącej. Nie zmieniono backendu, schematu MariaDB (rewizja 1), nagrywania, go2rtc, indeksowania, HA ani backupu. Aktualizacja 3.0.1 -> 3.0.2, bez migracji i reinstalacji; nie przeprowadzono aktualizacji na produkcji.

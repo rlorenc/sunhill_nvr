@@ -916,7 +916,7 @@ $('archive-calendar-panel').addEventListener('keydown',event=>{if(event.key==='E
 function resetArchiveContents(){
   clearArchiveBuffers();archiveAutoRecovery=null;setArchiveNote('');
   records=[];eventMarkers=[];recordPosition=0;archiveRecordId=null;archiveRequestedDate=null;archiveScrubbing=false;
-  $('timeline-track').replaceChildren();$('timeline-track-pm').replaceChildren();syncArchiveEventKinds();$('events').replaceChildren();if($('archive-detection-overlay'))$('archive-detection-overlay').hidden=true;
+  $('timeline-track').replaceChildren();syncArchiveEventKinds();$('events').replaceChildren();if($('archive-detection-overlay'))$('archive-detection-overlay').hidden=true;
   setArchiveTimelinePosition(0);$('timeline-time').textContent='00:00:00';$('archive-status').textContent='';$('archive-events-status').textContent='';
   updateArchiveControls();
 }
@@ -1366,7 +1366,7 @@ function timelineSpans(record){
   }
   return spans;
 }
-function archiveWindow(position){return mobileArchive()?Math.min(64800,Math.max(0,Math.floor(Number(position)/21600)*21600)):0;}
+function archiveWindow(position){return Math.min(64800,Math.max(0,Math.floor(Number(position)/21600)*21600));}
 let archiveWindowStart=0,archiveTimelineValue=0,archiveNativeKinds=new Set(),archiveCapabilityGeneration=0;
 function syncArchiveEventKinds(){
   // Positive capability evidence is tied to the current camera configuration.
@@ -1380,35 +1380,28 @@ function syncArchiveEventKinds(){
   }
 }
 function syncArchivePlayhead(position){
-  const value=Math.max(0,Math.min(86399,Math.floor(Number(position)||0))),mobile=mobileArchive();
+  const value=Math.max(0,Math.min(86399,Math.floor(Number(position)||0)));
   archiveTimelineValue=value;
-  const am=$('timeline-position'),pm=$('timeline-position-pm');
-  const start=mobile?archiveWindow(value):0,end=mobile?start+21599:43199;
-  const changed=Number(am.min)!==start||Number(am.max)!==end;
-  archiveWindowStart=start;am.min=String(start);am.max=String(end);am.value=String(Math.min(end,Math.max(start,value)));
-  pm.min='43200';pm.max='86399';pm.value=String(Math.max(43200,value));
-  am.classList.toggle('inactive-playhead',!mobile&&value>=43200);pm.classList.toggle('inactive-playhead',value<43200);
-  am.setAttribute('aria-label',mobile?'Oś czasu nagrań '+clock(start).slice(0,5)+' - '+(start+21600===86400?'24:00':clock(start+21600).slice(0,5)):'Oś czasu nagrań 00:00 - 12:00');
-  $('archive-afternoon').hidden=mobile;
+  const range=$('timeline-position'),start=archiveWindow(value),end=start+21599;
+  const changed=Number(range.min)!==start||Number(range.max)!==end;
+  archiveWindowStart=start;range.min=String(start);range.max=String(end);range.value=String(value);
+  range.setAttribute('aria-label','Oś czasu nagrań '+clock(start).slice(0,5)+' - '+(start+21600===86400?'24:00':clock(start+21600).slice(0,5)));
   return changed;
 }
 function setArchiveTimelinePosition(position){if(syncArchivePlayhead(position))renderTimeline();}
 function renderTimeline(){
-  const mobile=mobileArchive(),windows=mobile?[[archiveWindowStart,21600,'timeline-track','archive-ruler']]:[[0,43200,'timeline-track','archive-ruler'],[43200,43200,'timeline-track-pm','archive-ruler-pm']];
-  $('archive-afternoon').hidden=mobile;
+  const mobile=mobileArchive(),start=archiveWindowStart,width=21600,end=start+width,track=$('timeline-track');
   syncArchiveEventKinds();
   const spans=records.flatMap(timelineSpans).sort((a,b)=>a[0]-b[0]);const merged=[];for(const span of spans){const last=merged[merged.length-1];if(last&&span[0]<=last[1]+0.01)last[1]=Math.max(last[1],span[1]);else merged.push(span.slice());}
   const protectedSpans=mobile?[]:records.filter(r=>r.protected).flatMap(timelineSpans);
   const selected=$('event-filter').value;
   const markers=mobile?[]:eventMarkers.filter(item=>selected==='all'||item.type===selected).map(event=>({event,position:eventSeconds(event.day_timestamp??event.timestamp)}));
-  for(const [start,width,trackId,rulerId] of windows){
-    const track=$(trackId),end=start+width;track.replaceChildren();
-    Array.from($(rulerId).children).forEach((node,i)=>{const sec=start+i*width/4;node.textContent=sec===86400?'24:00':clock(sec).slice(0,5);});
-    function blockSpan(kind,a,b){a=Math.max(a,start);b=Math.min(b,end);if(b<=a)return;const block=element('span',null,kind);block.style.left=((a-start)/width*100)+'%';block.style.width=((b-a)/width*100)+'%';track.append(block);}
-    for(const [a,b] of merged)blockSpan('timeline-segment',a,b);
-    for(const [a,b] of protectedSpans)blockSpan('timeline-protected',a,b);
-    for(const {event,position} of markers){if(position<start||position>=end)continue;const marker=element('span',null,'timeline-event');marker.style.left=((position-start)/width*100)+'%';marker.title=event.type;marker.dataset.kind=event.type;track.append(marker);}
-  }
+  track.replaceChildren();
+  Array.from($('archive-ruler').children).forEach((node,i)=>{const sec=start+i*width/4;node.textContent=sec===86400?'24:00':clock(sec).slice(0,5);});
+  function blockSpan(kind,a,b){a=Math.max(a,start);b=Math.min(b,end);if(b<=a)return;const block=element('span',null,kind);block.style.left=((a-start)/width*100)+'%';block.style.width=((b-a)/width*100)+'%';track.append(block);}
+  for(const [a,b] of merged)blockSpan('timeline-segment',a,b);
+  for(const [a,b] of protectedSpans)blockSpan('timeline-protected',a,b);
+  for(const {event,position} of markers){if(position<start||position>=end)continue;const marker=element('span',null,'timeline-event');marker.style.left=((position-start)/width*100)+'%';marker.title=event.type;marker.dataset.kind=event.type;track.append(marker);}
   $('archive-window').value=String(archiveWindowStart);
   if(records.some(r=>r.utc_second))notify('Uwaga: część nagrań ma niejednoznaczną godzinę po zmianie czasu.');
 }
@@ -1568,7 +1561,7 @@ $('event-token-revoke').addEventListener('click',async()=>{if(!window.confirm('U
 let previewTimer=null;
 function archiveTimelineInput(event){
   const position=Number(event.target.value),camera=activeCamera,generation=archiveLoadGeneration,request=++timelineRequestGeneration;
-  archiveScrubbing=true;syncArchivePlayhead(position);rememberTimelineSelection(position);
+  archiveScrubbing=true;setArchiveTimelinePosition(position);rememberTimelineSelection(position);
   $('timeline-time').textContent=clock(position);clearTimeout(previewTimer);$('timeline-preview').hidden=true;
   if(mobileArchive())return;
   previewTimer=setTimeout(async()=>{
@@ -1581,7 +1574,7 @@ function archiveTimelineInput(event){
 }
 async function archiveTimelineChange(event){
   const position=Number(event.target.value),camera=activeCamera,generation=archiveLoadGeneration,request=++timelineRequestGeneration;
-  archiveScrubbing=true;syncArchivePlayhead(position);rememberTimelineSelection(position);$('timeline-time').textContent=clock(position);
+  archiveScrubbing=true;setArchiveTimelinePosition(position);rememberTimelineSelection(position);$('timeline-time').textContent=clock(position);
   clearTimeout(previewTimer);$('timeline-preview').hidden=true;
   try{
     const match=await timelineMatch(position,true);
@@ -1591,9 +1584,9 @@ async function archiveTimelineChange(event){
   }catch(error){if(request===timelineRequestGeneration&&camera===activeCamera&&generation===archiveLoadGeneration)notify(error.message,'error');}
   finally{if(request===timelineRequestGeneration)archiveScrubbing=false;}
 }
-for(const id of ['timeline-position','timeline-position-pm']){const range=$(id);range.addEventListener('input',archiveTimelineInput);range.addEventListener('change',archiveTimelineChange);}
 const archiveRange=$('timeline-position'),archiveTouchTarget=$('archive-touch-target');
-$('archive-window')?.addEventListener('change',event=>{if(!mobileArchive())return;const position=Number(event.target.value);if(![0,21600,43200,64800].includes(position))return;$('archive-player').pause();if(archivePlaybackIntent?.pending)archivePlaybackIntent.keepPaused=true;setArchiveTimelinePosition(position);$('timeline-time').textContent=clock(position);archiveRange.dispatchEvent(new Event('change',{bubbles:true}));});
+archiveRange.addEventListener('input',archiveTimelineInput);archiveRange.addEventListener('change',archiveTimelineChange);
+$('archive-window')?.addEventListener('change',event=>{const position=Number(event.target.value);if(![0,21600,43200,64800].includes(position))return;$('archive-player').pause();if(archivePlaybackIntent?.pending)archivePlaybackIntent.keepPaused=true;setArchiveTimelinePosition(position);$('timeline-time').textContent=clock(position);archiveRange.dispatchEvent(new Event('change',{bubbles:true}));});
 let archiveTouchSeek=null;
 function touchArchivePosition(event){
   const rect=archiveRange.getBoundingClientRect();if(!rect.width)return;
@@ -1612,8 +1605,8 @@ archiveTouchTarget.addEventListener('pointerup',event=>{
 });
 function cancelArchiveTouch(event){if(archiveTouchSeek?.id!==event.pointerId)return;syncArchivePlayhead(Number(archiveTouchSeek.value));timelineSelection=archiveTouchSeek.selection;archiveTouchSeek=null;archiveScrubbing=false;timelineRequestGeneration++;clearTimeout(previewTimer);$('timeline-preview').hidden=true;$('timeline-time').textContent=clock(Number(archiveRange.value));if(timelineSelection)rememberTimelineSelection(timelineSelection.position);else clearTimelineSelection();}
 archiveTouchTarget.addEventListener('pointercancel',cancelArchiveTouch);archiveTouchTarget.addEventListener('lostpointercapture',cancelArchiveTouch);
-for(const [rangeId,trackId] of [['timeline-position','timeline-track'],['timeline-position-pm','timeline-track-pm']]){
-  const range=$(rangeId),track=$(trackId);
+{
+  const range=archiveRange,track=$('timeline-track');
   range.addEventListener('pointercancel',()=>{archiveScrubbing=false;});
   range.addEventListener('blur',()=>{archiveScrubbing=false;});
   track.addEventListener('click',event=>{const rect=track.getBoundingClientRect();if(!rect.width)return;const lo=Number(range.min)||0,hi=Number(range.max)||86399;const position=Math.max(lo,Math.min(hi,Math.round(lo+(event.clientX-rect.left)/rect.width*(hi-lo))));range.value=String(position);$('timeline-time').textContent=clock(position);range.dispatchEvent(new Event('change'));});
