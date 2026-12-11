@@ -4,11 +4,11 @@ The caller is a narrowly scoped privileged service. The state directory and its
 parents must be administrator-owned and inaccessible for writing by web workers.
 """
 from __future__ import annotations
+from .mariadb_runtime import Connection
 import json
 import os
 import secrets
 import shutil
-import sqlite3
 import stat
 import tempfile
 from pathlib import Path
@@ -16,7 +16,7 @@ from .cameras import Camera,go2rtc_config
 
 class ReconcileError(RuntimeError):pass
 
-def desired_gateway(db: sqlite3.Connection) -> dict[str,str]:
+def desired_gateway(db: Connection) -> dict[str,str]:
     """Render the RTSP gateway without querying storage."""
     rows=db.execute('SELECT cameras.slug,cameras.name,camera_details.main_url,camera_details.sub_url,camera_details.record_mode,cameras.enabled FROM cameras JOIN camera_details ON cameras.id=camera_details.camera_id ORDER BY cameras.slug').fetchall()
     return {'go2rtc.json':go2rtc_config([Camera(slug,name,main,sub,mode,bool(enabled)) for slug,name,main,sub,mode,enabled in rows])}

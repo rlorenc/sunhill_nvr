@@ -85,12 +85,6 @@ def index_duration(relative, first, second, mtime_ns, inspection):
     return raw
 
 
-def register(db, as_of):
-    db.create_function('sunhill_coverage', 5,
-                       lambda path, first, second, duration, mtime: coverage_duration(path, first, second, duration, mtime, as_of),
-                       deterministic=True)
-
-
 def audit(db, day, zone, as_of, camera=None):
     """Read-only diagnostics for suspect index entries around the selected day."""
     from datetime import timedelta, timezone
@@ -129,7 +123,7 @@ def inspect_anomaly(db, config, anomaly, *, apply=False):
     No MP4 is opened for writing.
     """
     import os
-    from . import workers, retention, media
+    from . import workers, retention, media, sql_dialect as sql
     from .files import open_confined, recorded_identity, acquire_shared
     result=dict(anomaly)
     try:
@@ -152,8 +146,8 @@ def inspect_anomaly(db, config, anomaly, *, apply=False):
                 result['verified_duration_s']=corrected
                 result['repair_status']='unresolved' if corrected is None else 'candidate'
                 if apply and corrected is not None:
-                    with db:
-                        db.execute('BEGIN IMMEDIATE')
+                    with retention.index_mutation_lock(config.archive_lock),db:
+                        sql.begin_write(db,'archive')
                         if not guard() or not workers.writes_permitted():raise RuntimeError('archive unavailable or maintenance')
                         current=db.execute('''SELECT r.relative_path,r.utc_first,r.utc_second,r.duration,r.file_size,r.mtime_ns,i.device,i.inode,i.ctime_ns
                             FROM recordings r LEFT JOIN recording_identity i ON i.relative_path=r.relative_path WHERE r.id=?''',(anomaly['id'],)).fetchone()
@@ -174,7 +168,6 @@ def main():
     import argparse
     import contextlib
     import json
-    import sqlite3
     from datetime import date
     from pathlib import Path
     from urllib.parse import quote
@@ -192,11 +185,11 @@ def main():
     if not 1<=args.limit<=1000:parser.error('--limit must be 1-1000')
     if args.repair_index and not args.camera:parser.error('--repair-index requires --camera')
     config=load(args.config);zone=ZoneInfo(config.timezone);as_of=now()
-    uri='file:'+quote(str(config.database),safe='/')+'?mode=ro'
+
     from . import database, retention
     lock=retention.exclusive_worker_lock(config.archive_lock.with_name('index-worker.lock')) if args.repair_index else contextlib.nullcontext()
-    with lock, contextlib.closing(database.open_db(config.database) if args.repair_index else sqlite3.connect(uri,uri=True,timeout=10)) as db:
-        if not args.repair_index:db.execute('PRAGMA query_only=ON')
+    with lock, contextlib.closing(database.open_db(database.target(config)) if args.repair_index else database.open_readonly(database.target(config))) as db:
+
         anomalies=list(audit(db,args.date,zone,as_of,args.camera))
         total=len(anomalies)
         if args.probe or args.repair_index:

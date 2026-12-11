@@ -10,7 +10,7 @@ import secrets
 import stat
 import time
 from pathlib import Path
-from . import database,mount
+from . import database,mount,sql_dialect as sql
 from .config import load
 from .media_layout import validate_media_layout
 
@@ -22,7 +22,7 @@ def switch(db, archive: Path, staging: Path, *, inspect=mount.inspect, allow_roo
     if (actual.target=='/' and not allow_rootfs) or not mount.same(actual,stage):
         raise ValueError('archive and recording staging must be on the same data filesystem')
     with db:
-        db.execute("INSERT INTO system_settings(key,value) VALUES('archive_mountpoint',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(actual.target,))
+        sql.settings_set(db,'archive_mountpoint',actual.target)
         db.execute('DELETE FROM recordings')
         db.execute('UPDATE camera_details SET last_file_at=NULL')
         db.execute("UPDATE export_jobs SET status='failed',error='Zmieniono katalog nagrań',worker=NULL,lease_until=NULL,updated=? WHERE status IN ('queued','running')",(int(time.time()),))
@@ -81,7 +81,7 @@ def switch_media(db,cfg,archive: Path,staging: Path,exports: Path) -> None:
 def main(argv=None) -> int:
     parser=argparse.ArgumentParser();parser.add_argument('--config',type=Path,required=True);parser.add_argument('archive',type=Path);parser.add_argument('--staging',type=Path);parser.add_argument('--exports',type=Path)
     args=parser.parse_args(argv);cfg=load(args.config)
-    with contextlib.closing(database.open_db(cfg.database)) as db:
+    with contextlib.closing(database.open_db(database.target(cfg))) as db:
         if args.staging is not None or args.exports is not None:switch_media(db,cfg,args.archive,args.staging or cfg.staging,args.exports or cfg.exports)
         else:switch(db,args.archive,cfg.staging)
     return 0

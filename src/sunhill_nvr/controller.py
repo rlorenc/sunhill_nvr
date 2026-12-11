@@ -5,7 +5,6 @@ import logging
 import os
 import stat
 import socket
-import sqlite3
 import time
 import tempfile
 import subprocess

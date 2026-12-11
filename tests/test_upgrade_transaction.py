@@ -1,5 +1,4 @@
 from contextlib import closing
-import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,8 +16,8 @@ class UpgradeTransactionTests(unittest.TestCase):
         for version in ('1.0.0','1.1.0'):
             release=self.versions/version;release.mkdir();(release/'manifest.json').write_text('{}')
         self.current=self.root/'current';self.current.symlink_to('releases/1.0.0')
-        self.db=self.root/'data.sqlite'
-        with closing(sqlite3.connect(self.db)) as db, db:db.execute('CREATE TABLE data (value INTEGER)');db.execute('INSERT INTO data VALUES(1)')
+        self.db=self.root/'state-value'
+        self.db.write_text('1')
         self.running=True;self.fenced=False;self.fail_unfence=False;self.fail_health=False;self.fail_restore=False;self.crash=False;self.fail_migrate=False
         self.with_system=False;self.system_value='old';self.fail_system=False;self.crash_system=False
 
@@ -35,13 +34,13 @@ class UpgradeTransactionTests(unittest.TestCase):
         def start():self.running=True
         def healthy():self.assertTrue(self.fenced);return not self.fail_health
         def backup(destination):
-            with closing(sqlite3.connect(self.db)) as src, src,closing(sqlite3.connect(destination)) as dst, dst:src.backup(dst)
+            destination.write_bytes(self.db.read_bytes());destination.chmod(0o600)
         def restore(source):
             if self.fail_restore:raise RuntimeError('restore failed')
-            with closing(sqlite3.connect(source)) as src, src,closing(sqlite3.connect(self.db)) as dst, dst:src.backup(dst)
+            self.db.write_bytes(source.read_bytes())
         def migrate(candidate):
             self.assertFalse(self.running);self.assertTrue(self.fenced)
-            with closing(sqlite3.connect(self.db)) as db, db:db.execute('UPDATE data SET value=2')
+            self.db.write_text('2')
             if self.crash:raise KeyboardInterrupt()
             if self.fail_migrate:raise RuntimeError('migration failed')
         def backup_system(candidate,destination):
@@ -55,7 +54,7 @@ class UpgradeTransactionTests(unittest.TestCase):
         return Operations(fence,unfence,stop,assert_stopped,start,healthy,backup,restore,migrate,*extra)
 
     def value(self):
-        with closing(sqlite3.connect(self.db)) as db, db:return db.execute('SELECT value FROM data').fetchone()[0]
+        return int(self.db.read_text())
 
     def test_successful_update_and_backup_cleanup(self):
         activate(self.versions,self.current,self.state,'1.1.0',self.operations())
@@ -66,11 +65,11 @@ class UpgradeTransactionTests(unittest.TestCase):
     def test_repair_supersedes_rolled_back_without_starting_old_release(self):
         import json
         from sunhill_nvr.upgrade_transaction import _write_journal
-        prior=self.state/('backup-'+'1'*32+'.sqlite');prior.write_bytes(b'old backup')
+        prior=self.state/('backup-'+'1'*32+'.innodb.gz');prior.write_bytes(b'old backup')
         sysbackup=self.state/('config-'+'2'*32);sysbackup.mkdir();(sysbackup/'complete').touch()
         _write_journal(self.state,{'old':'1.0.0','new':'1.1.0','phase':'rolled_back','backup':prior.name,'system_backup':sysbackup.name})
         self.fenced=True;self.running=False
-        with closing(sqlite3.connect(self.db)) as db,db:db.execute('UPDATE data SET value=99')
+        self.db.write_text('99')
         ops=self.operations();from dataclasses import replace
         def migrate(candidate):
             self.assertEqual(self.value(),99);self.assertFalse(self.running);ops.migrate(candidate)
@@ -83,7 +82,7 @@ class UpgradeTransactionTests(unittest.TestCase):
         self.assertEqual(prior.read_bytes(),b'old backup');self.assertTrue(sysbackup.is_dir());self.assertFalse((self.state/'transaction.json').exists())
     def test_repair_refuses_nonterminal_journal(self):
         from sunhill_nvr.upgrade_transaction import _write_journal
-        _write_journal(self.state,{'old':'1.0.0','new':'1.1.0','phase':'migrating','backup':'backup-'+'1'*32+'.sqlite'})
+        _write_journal(self.state,{'old':'1.0.0','new':'1.1.0','phase':'migrating','backup':'backup-'+'1'*32+'.innodb.gz'})
         with self.assertRaisesRegex(ReleaseError,'requires recovery'):
             activate(self.versions,self.current,self.state,'1.1.0',self.operations(),supersede_rollback=True)
         self.assertTrue((self.state/'transaction.json').exists());self.assertFalse(list(self.state.glob('superseded-*.json')))
@@ -127,7 +126,7 @@ class UpgradeTransactionTests(unittest.TestCase):
         self.assertEqual(self.current.resolve().name,'1.0.0');self.assertEqual(self.value(),1)
         self.assertTrue(self.fenced);self.assertTrue(self.running)
         # Model an older release whose background writer does not honor maintenance.
-        with closing(sqlite3.connect(self.db)) as db, db:db.execute('UPDATE data SET value=77')
+        self.db.write_text('77')
         self.fail_health=False
         self.assertTrue(recover(self.versions,self.current,self.state,self.operations()))
         self.assertEqual(self.value(),77);self.assertFalse(self.fenced)

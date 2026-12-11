@@ -49,7 +49,7 @@ def retain(adapter,journal):
     import shutil
     from .upgrade_admin import trusted_file
     state=adapter.state
-    token=journal['backup'][7:-7]
+    token=journal['backup'].removeprefix('backup-').removesuffix('.innodb.gz')
     if not TOKEN.fullmatch(token) or not journal.get('system_backup'):raise ReleaseError('rollback requires complete system backup')
     system=state/journal['system_backup'];adapter._trusted_backup_directory(system)
     trusted_file(state/journal['backup'])
@@ -72,7 +72,7 @@ def retain(adapter,journal):
     for expired in all_rows[LIMIT:]:
         try:
             _,folder=paths(adapter,expired)
-            (state/('backup-'+expired['id']+'.sqlite')).unlink(missing_ok=True)
+            (state/('backup-'+expired['id']+'.innodb.gz')).unlink(missing_ok=True)
             shutil.rmtree(folder)
             (state/('rollback-'+expired['id']+'.json')).unlink(missing_ok=True)
             _sync_dir(state)
@@ -83,7 +83,7 @@ def retain(adapter,journal):
 def paths(adapter,row):
     from .upgrade_admin import trusted_file
     if not valid(row):raise ReleaseError('invalid rollback point')
-    token=row['id'];state=adapter.state;db=state/('backup-'+token+'.sqlite')
+    token=row['id'];state=adapter.state;db=state/('backup-'+token+'.innodb.gz')
     trusted_file(db)
     value=json.loads(adapter._read_trusted(state/('rollback-'+token+'.json'),limit=4096))
     if not isinstance(value,dict) or set(value)!={'system'} or not isinstance(value['system'],str) or not re.fullmatch(r'config-[0-9a-f]{32}',value['system']):raise ReleaseError('invalid rollback pointer')

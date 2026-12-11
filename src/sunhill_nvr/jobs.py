@@ -1,29 +1,12 @@
 """Persistent, single-worker export queue (storage layer only)."""
 from __future__ import annotations
+from .mariadb_runtime import Connection
 import json
 import math
 import secrets
-import sqlite3
 import time
 from dataclasses import dataclass
-
-SCHEMA = '''
-CREATE TABLE IF NOT EXISTS export_jobs (
- id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, camera_id INTEGER NOT NULL,
- request_json TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('queued','running','done','failed')),
- created INTEGER NOT NULL, updated INTEGER NOT NULL, worker TEXT, lease_until INTEGER,
- progress REAL NOT NULL DEFAULT 0, result_name TEXT, error TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_export_jobs_status ON export_jobs(status,created,id);
-CREATE TABLE IF NOT EXISTS export_cancel_requests (
- job_id INTEGER PRIMARY KEY REFERENCES export_jobs(id) ON DELETE CASCADE,
- requested_at INTEGER NOT NULL
-);
-'''
-
-def initialize(db: sqlite3.Connection):
-    db.executescript(SCHEMA)
-    db.commit()
+from . import sql_dialect as sql
 
 def camera_ids(camera_id: int, request: dict) -> tuple[int, ...]:
     # Zero is reserved for montage jobs: older releases cannot authorize them
@@ -49,7 +32,7 @@ def may_download(db, user, camera_id, request):
     return all(security.may_access(db,user,cid,download=True) for cid in ids)
 
 
-def enqueue(db: sqlite3.Connection, user_id: int, camera_id: int, request: dict, *, now: int | None = None) -> int:
+def enqueue(db: Connection, user_id: int, camera_id: int, request: dict, *, now: int | None = None) -> int:
     if user_id <= 0 or camera_id < 0 or not isinstance(request, dict):
         raise ValueError('invalid job')
     camera_ids(camera_id,request)
@@ -58,6 +41,7 @@ def enqueue(db: sqlite3.Connection, user_id: int, camera_id: int, request: dict,
         raise ValueError('request too large')
     now = int(time.time()) if now is None else now
     with db:
+        sql.ensure_write(db,'export')
         c=db.execute('INSERT INTO export_jobs(user_id,camera_id,request_json,status,created,updated) VALUES (?,?,?,\'queued\',?,?)',
                      (user_id,camera_id,encoded,now,now))
         return int(c.lastrowid)
@@ -70,12 +54,12 @@ class Job:
     request: dict
     lease_token: str
 
-def claim(db: sqlite3.Connection, *, now: int | None = None, lease_seconds: int = 120) -> Job | None:
-    """Claim one job. BEGIN IMMEDIATE serializes competing workers."""
+def claim(db: Connection, *, now: int | None = None, lease_seconds: int = 120) -> Job | None:
+    """Claim one job. A dedicated transactional lock serializes competing workers."""
     now = int(time.time()) if now is None else now
     if not 10 <= lease_seconds <= 3600:
         raise ValueError('invalid lease')
-    db.execute('BEGIN IMMEDIATE')
+    sql.begin_write(db,'export')
     try:
         db.execute("""UPDATE export_jobs SET status='failed',error=CASE WHEN EXISTS
           (SELECT 1 FROM export_cancel_requests c WHERE c.job_id=export_jobs.id)
@@ -93,30 +77,34 @@ def claim(db: sqlite3.Connection, *, now: int | None = None, lease_seconds: int 
     except BaseException:
         db.rollback();raise
 
-def heartbeat(db: sqlite3.Connection, job: Job, progress: float, *, now: int | None = None, lease_seconds: int = 120) -> bool:
+def heartbeat(db: Connection, job: Job, progress: float, *, now: int | None = None, lease_seconds: int = 120) -> bool:
     if not math.isfinite(progress) or not 0 <= progress <= 1 or not 10 <= lease_seconds <= 3600:
         raise ValueError('invalid progress or lease')
     now = int(time.time()) if now is None else now
     with db:
+        sql.ensure_write(db,'export')
         c=db.execute("""UPDATE export_jobs SET progress=?,updated=?,lease_until=? WHERE id=? AND status='running' AND worker=? AND lease_until>?
           AND NOT EXISTS (SELECT 1 FROM export_cancel_requests c WHERE c.job_id=export_jobs.id)""",(progress,now,now+lease_seconds,job.id,job.lease_token,now))
         return c.rowcount == 1
 
-def reserve_result(db: sqlite3.Connection, job: Job, result_name: str, *, now: int | None = None) -> bool:
+def reserve_result(db: Connection, job: Job, result_name: str, *, now: int | None = None) -> bool:
     """Record the output name before writing, so interrupted output is identifiable."""
     import re
     if not re.fullmatch(r'export-'+str(job.id)+r'-[a-f0-9]{16}\.mp4',result_name):raise ValueError('invalid result name')
     now=int(time.time()) if now is None else now
     with db:
+        sql.ensure_write(db,'export')
         result=db.execute("UPDATE export_jobs SET result_name=?,updated=? WHERE id=? AND status='running' AND worker=? AND lease_until>? AND result_name IS NULL",(result_name,now,job.id,job.lease_token,now))
         return result.rowcount==1
 
-def complete(db: sqlite3.Connection, job: Job, result_name: str, *, now: int | None = None, require_access: bool = False, require_reserved: bool = False) -> bool:
+def complete(db: Connection, job: Job, result_name: str, *, now: int | None = None, require_access: bool = False, require_reserved: bool = False) -> bool:
     import re
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,100}\.mp4',result_name):
         raise ValueError('unsafe result name')
     now = int(time.time()) if now is None else now
     with db:
+        if require_access:sql.ensure_write(db,'authorization')
+        sql.ensure_write(db,'export')
         access=""" AND EXISTS (SELECT 1 FROM users u JOIN cameras c ON c.id=export_jobs.camera_id
             WHERE u.id=export_jobs.user_id AND u.enabled=1 AND (u.role='admin' OR EXISTS
             (SELECT 1 FROM camera_permissions p WHERE p.user_id=u.id AND p.camera_id=c.id AND p.may_download=1)))""" if require_access else ''
@@ -144,28 +132,30 @@ FAILURE_MESSAGES={
     'cancelled':'Anulowano eksport',
 }
 
-def request_cancel(db: sqlite3.Connection, job_id: int, *, now: int | None = None) -> bool:
+def request_cancel(db: Connection, job_id: int, *, now: int | None = None) -> bool:
     """Request cancellation under the caller's existing write transaction."""
     if type(job_id) is not int or job_id < 1 or not db.in_transaction:
         raise ValueError('cancellation requires a write transaction')
     now=int(time.time()) if now is None else now
+    sql.lock_existing(db,'export')
     row=db.execute('SELECT status,error FROM export_jobs WHERE id=?',(job_id,)).fetchone()
     if not row:return False
     if row[0]=='queued':
         db.execute("UPDATE export_jobs SET status='failed',error=?,updated=? WHERE id=? AND status='queued'",(FAILURE_MESSAGES['cancelled'],now,job_id))
         return True
     if row[0]=='running':
-        db.execute('INSERT OR IGNORE INTO export_cancel_requests(job_id,requested_at) VALUES (?,?)',(job_id,now))
+        sql.insert_once(db,'export_cancel_requests',('job_id','requested_at'),('job_id',),(job_id,now))
         return True
     return row[0]=='failed' and row[1]==FAILURE_MESSAGES['cancelled']
 
-def cancel_requested(db: sqlite3.Connection, job_id: int) -> bool:
+def cancel_requested(db: Connection, job_id: int) -> bool:
     return db.execute('SELECT 1 FROM export_cancel_requests WHERE job_id=?',(job_id,)).fetchone() is not None
 
-def fail(db: sqlite3.Connection, job: Job, *, now: int | None = None, reason: str = 'generic') -> bool:
+def fail(db: Connection, job: Job, *, now: int | None = None, reason: str = 'generic') -> bool:
     if reason not in FAILURE_MESSAGES:raise ValueError('invalid failure reason')
     now = int(time.time()) if now is None else now
     with db:
+        sql.ensure_write(db,'export')
         c=db.execute("""UPDATE export_jobs SET status='failed',error=CASE WHEN EXISTS
             (SELECT 1 FROM export_cancel_requests c WHERE c.job_id=export_jobs.id) THEN ? ELSE ? END,
             worker=NULL,lease_until=NULL,updated=? WHERE id=? AND status='running' AND worker=? AND lease_until>?""",

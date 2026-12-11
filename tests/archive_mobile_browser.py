@@ -35,6 +35,7 @@ with tempfile.TemporaryDirectory() as directory:
         assert page.evaluate('document.querySelector(".archive-transport").getBoundingClientRect().bottom <= document.querySelector("#archive-view .timeline").getBoundingClientRect().top')
         assert page.evaluate('document.querySelector("#archive-view .timeline").getBoundingClientRect().bottom <= document.querySelector(".archive-tools").getBoundingClientRect().top')
         assert page.evaluate('getComputedStyle(document.querySelector("#timeline-position")).touchAction')=='none'
+        assert page.locator('#archive-afternoon').is_hidden()
         assert page.evaluate('document.querySelector("#timeline-position").min')=='43200'
         assert page.evaluate('document.querySelector("#timeline-position").max')=='64799'
         assert page.evaluate('document.querySelector("#archive-ruler").textContent')=='12:0013:3015:0016:3018:00'

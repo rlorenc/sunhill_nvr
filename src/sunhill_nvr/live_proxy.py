@@ -16,7 +16,7 @@ import re
 from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import parse_qs,quote,urlsplit
-from . import database,security,workers
+from . import database,security,workers,sql_dialect as sql
 from .config import load
 from .cameras import camera_aliases
 
@@ -27,7 +27,7 @@ GUID='258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 def _resolved_alias(db, token: str, alias: str):
     """Return camera identity and expected gateway source in one DB snapshot."""
     with db:
-        db.execute('BEGIN')
+        sql.begin_read(db)
         user=security.get_user(db,token)
         if not user:return None
         candidates=(alias.removeprefix('~'),alias[:-4] if alias.endswith('_sub') else alias)
@@ -201,12 +201,12 @@ async def handle(reader,writer,*,origin: str,authorize_fn,upstream_port: int=198
 async def serve(cfg) -> None:
     semaphore=asyncio.Semaphore(64)
     async def accept(reader,writer):
-        await handle(reader,writer,origin=cfg.origin,authorize_fn=lambda token,alias:authorize_stream(cfg.database,cfg.control_state,token,alias),semaphore=semaphore)
+        await handle(reader,writer,origin=cfg.origin,authorize_fn=lambda token,alias:authorize_stream(database.target(cfg),cfg.control_state,token,alias),semaphore=semaphore)
     server=await asyncio.start_server(accept,'127.0.0.1',1985,limit=MAX_HEADER,backlog=64)
     from . import talkback
     talk_semaphore=asyncio.Semaphore(4);active_talk=set()
     async def accept_talk(reader,writer):
-        await talkback.handle(reader,writer,origin=cfg.origin,authorize_fn=lambda token,slug:talkback.authorize(cfg.database,token,slug),active=active_talk,semaphore=talk_semaphore)
+        await talkback.handle(reader,writer,origin=cfg.origin,authorize_fn=lambda token,slug:talkback.authorize(database.target(cfg),token,slug),active=active_talk,semaphore=talk_semaphore)
     talk_server=await asyncio.start_server(accept_talk,'127.0.0.1',1986,limit=MAX_HEADER,backlog=8)
     async with server,talk_server:await asyncio.gather(server.serve_forever(),talk_server.serve_forever())
 

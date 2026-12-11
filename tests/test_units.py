@@ -5,7 +5,7 @@ path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
 from sunhill_nvr.config import parse
 from sunhill_nvr.units import render,systemd_path
 class UnitTests(unittest.TestCase):
- def config(self):return parse({'hostname':'nvr.example.com','database':'/var/lib/sunhill/db.sqlite','archive':'/home/store/kamery','staging':'/home/store/staging','exports':'/home/store/exports','archive_lock':'/var/lib/sunhill/archive.lock','activity_socket':'/run/sunhill/activity.sock','control_state':'/opt/sunhill-nvr/control','timezone':'Europe/Warsaw','minimum_free':10_000_000_000,'free_buffer':5_000_000_000})
+ def config(self):return parse({'mariadb':{'unix_socket':'/run/mysqld/mysqld.sock','database':'sunhill_test_unit','user':'sunhill_unit','password_file':'/etc/sunhill/mariadb.password'},'hostname':'nvr.example.com','database':'/var/lib/sunhill/db.sqlite','archive':'/home/store/kamery','staging':'/home/store/staging','exports':'/home/store/exports','archive_lock':'/var/lib/sunhill/archive.lock','activity_socket':'/run/sunhill/activity.sock','control_state':'/opt/sunhill-nvr/control','timezone':'Europe/Warsaw','minimum_free':10_000_000_000,'free_buffer':5_000_000_000})
  def test_web_is_unprivileged_and_sensitive_services_are_distinct(self):
     units=render(self.config());self.assertIn('User=sunhill',units['sunhill-web.service']);self.assertIn('User=root',units['sunhill-activity.service'])
     self.assertIn('RuntimeDirectory=sunhill',units['sunhill-activity.service']);self.assertIn('ProtectSystem=strict',units['sunhill-web.service']);self.assertIn('retention-worker --apply',units['sunhill-retention.service'])
@@ -22,6 +22,15 @@ class UnitTests(unittest.TestCase):
     self.assertIn('After=sunhill-upgrade-recover.service',units['sunhill-controller.timer'])
     self.assertIn('upgrade_admin finalize',units['sunhill-upgrade-ready.service'])
     self.assertIn('upgrade_admin process-inbox',units['sunhill-upgrade-apply.service']);self.assertIn('OnUnitActiveSec=15s',units['sunhill-upgrade-apply.timer'])
+ def test_web_can_delete_exports_but_not_write_archive_or_staging(self):
+    config=self.config();units=render(config)
+    def writable(name):
+        return next(line for line in units['sunhill-'+name+'.service'].splitlines() if line.startswith('ReadWritePaths='))
+    self.assertIn(systemd_path(config.exports),writable('web'))
+    for path in (config.archive,config.staging,config.archive.parent):
+        self.assertNotIn(systemd_path(path),writable('web'))
+    self.assertNotIn(systemd_path(config.exports),writable('media'))
+    self.assertIn('ProtectSystem=strict',units['sunhill-web.service'])
  def test_sqlite_wal_paths_for_controller(self):
     from dataclasses import replace
     for directory in ('/opt/sunhill-nvr/data','/var/lib/custom database'):

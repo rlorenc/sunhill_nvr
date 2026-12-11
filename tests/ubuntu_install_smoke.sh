@@ -19,7 +19,12 @@ fi
 test_dir="$RUNNER_TEMP/sunhill-ci"
 mkdir -m 0700 "$test_dir"
 # Check default and explicit storage choices before changing any service.
-sudo bash ./install.sh --check nvr.example.com >"$test_dir/default-check.log" 2>&1
+if ! sudo bash ./install.sh --check nvr.example.com >"$test_dir/default-check.log" 2>&1; then
+    cat "$test_dir/default-check.log" >&2
+    systemctl is-system-running || true
+    systemctl --failed --no-pager || true
+    exit 1
+fi
 grep -q 'Preflight passed' "$test_dir/default-check.log"
 [[ ! -e /opt/sunhill-nvr ]]
 # This directory is empty and belongs only to the disposable CI machine.

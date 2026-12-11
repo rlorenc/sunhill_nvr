@@ -48,6 +48,12 @@ def package(repo: Path,output: Path):
 
 def require_release_gate(repo: Path, *, candidate: bool, environ=None):
     if candidate:return
+    # The MariaDB port still requires full runtime/installation/production
+    # acceptance. A previously accepted release is not proof of those checks.
+    if (repo/'src/sunhill_nvr/__init__.py').is_file():
+        source=(repo/'src/sunhill_nvr/__init__.py').read_text(encoding='utf-8')
+        if re.search(r'^__version__ = "(?:2\.1\.0|3\.0\.[01])"$',source,re.M):
+            raise ValueError('MariaDB laboratory candidate is not an accepted release; use --candidate')
     environ=os.environ if environ is None else environ
     head=git(repo,'rev-parse','HEAD').decode().strip()
     if not (environ.get('GITHUB_ACTIONS')=='true' and environ.get('GITHUB_JOB')=='package-verified' and environ.get('GITHUB_SHA')==head):

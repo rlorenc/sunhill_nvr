@@ -1,5 +1,4 @@
 from contextlib import closing
-import sqlite3
 import io
 import json
 import os
@@ -131,7 +130,7 @@ class UpgradeIntegrationTests(unittest.TestCase):
             subprocess.run(['openssl','pkey','-in',str(key),'-pubout','-out',str(public)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             build(source.parent,'1.1.0',key,package,signature)
             db=root/'database.sqlite'
-            with closing(sqlite3.connect(db)) as connection, connection:connection.execute('CREATE TABLE settings (value INTEGER)');connection.execute('INSERT INTO settings VALUES(1)')
+            db.write_text('1')
             flags={'fenced':False,'running':True}
             def fence():flags['fenced']=True
             def unfence():flags['fenced']=False
@@ -141,12 +140,12 @@ class UpgradeIntegrationTests(unittest.TestCase):
             def start():flags['running']=True
             def healthy():return flags['running'] and flags['fenced']
             def backup(destination):
-                with closing(sqlite3.connect(db)) as src, src,closing(sqlite3.connect(destination)) as dst, dst:src.backup(dst)
+                destination.write_bytes(db.read_bytes());destination.chmod(0o600)
             def restore(srcpath):
-                with closing(sqlite3.connect(srcpath)) as src, src,closing(sqlite3.connect(db)) as dst, dst:src.backup(dst)
+                db.write_bytes(srcpath.read_bytes())
             def migrate(candidate):
                 if not flags['fenced'] or flags['running']:raise RuntimeError('unsafe migration')
-                with closing(sqlite3.connect(db)) as connection, connection:connection.execute('UPDATE settings SET value=2')
+                db.write_text('2')
             ops=Operations(fence,unfence,stop,assert_stopped,start,healthy,backup,restore,migrate)
             adapter=SimpleNamespace(state=state,operations=lambda:ops)
             with patch.multiple(upgrade_admin,STATE=state,VERSIONS=versions,CURRENT=current,PUBLIC_KEY=public),patch.object(upgrade_admin,'context',return_value=adapter),patch.object(upgrade_admin,'trusted_file'):
@@ -154,7 +153,7 @@ class UpgradeIntegrationTests(unittest.TestCase):
                 with self.assertRaises(ReleaseError):upgrade_admin.main(['apply',str(bad),str(signature)])
                 self.assertEqual(current.resolve().name,'1.0.0');self.assertTrue(flags['running']);self.assertFalse(flags['fenced'])
                 self.assertEqual(upgrade_admin.main(['apply',str(package),str(signature)]),0)
-            with closing(sqlite3.connect(db)) as connection, connection:self.assertEqual(connection.execute('SELECT value FROM settings').fetchone()[0],2)
+            self.assertEqual(db.read_text(),'2')
             self.assertEqual(current.resolve().name,'1.1.0');self.assertTrue(flags['running']);self.assertFalse(flags['fenced'])
 
 

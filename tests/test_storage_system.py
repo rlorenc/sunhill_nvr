@@ -16,7 +16,7 @@ class StorageSystemTests(unittest.TestCase):
     self.data=base/'data';self.data.mkdir();self.old=self.data/'old';self.old.mkdir();self.new=self.data/'new';self.new.mkdir()
     self.stage=self.data/'stage';self.stage.mkdir();exports=self.data/'exports';exports.mkdir()
     dbdir=base/'db';dbdir.mkdir();runtime=base/'runtime';runtime.mkdir()
-    raw={'hostname':'nvr.example.com','database':str(dbdir/'db.sqlite'),'archive':str(self.old),'staging':str(self.stage),'exports':str(exports),'archive_lock':str(dbdir/'lock'),'activity_socket':'/run/sunhill/activity.sock','control_state':str(self.state),'timezone':'Europe/Warsaw','minimum_free':10,'free_buffer':5}
+    raw={'mariadb':{'unix_socket':'/run/mysqld/mysqld.sock','database':'sunhill_test_unit','user':'sunhill_unit','password_file':'/etc/sunhill/mariadb.password'},'hostname':'nvr.example.com','database':str(dbdir/'db.sqlite'),'archive':str(self.old),'staging':str(self.stage),'exports':str(exports),'archive_lock':str(dbdir/'lock'),'activity_socket':'/run/sunhill/activity.sock','control_state':str(self.state),'timezone':'Europe/Warsaw','minimum_free':10,'free_buffer':5}
     self.conf=base/'config.json';self.conf.write_text(json.dumps(raw));self.cfg=config.parse(raw)
     generated=units.render(self.cfg)
     for name,content in generated.items():(self.system/name).write_text(content)

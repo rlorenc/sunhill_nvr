@@ -50,7 +50,7 @@ def build(source: Path, version: str, private_key: Path, archive: Path, signatur
                 raise ValueError('source contains an unsafe file')
             if path.suffix == '.pyc':
                 continue
-            if path.suffix not in ('.py', '.js', '.css', '.html'):
+            if path.suffix not in ('.py', '.js', '.css', '.html') and path != package/'schema.sql':
                 raise ValueError('unexpected file in application source')
             files.append((path, 'app/' + str(path.relative_to(source)).replace(os.sep, '/')))
     if not files or len(files) + 1 > MAX_FILES:

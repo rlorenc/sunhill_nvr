@@ -1,38 +1,40 @@
 """Rotation history and asynchronous, non-destructive preview requests."""
 from __future__ import annotations
+from .mariadb_runtime import Connection
 
 import json
-import sqlite3
 import time
 
-from . import health_service,retention
+from . import health_service,retention,sql_dialect as sql
 
 
-def record(db: sqlite3.Connection, state: str, *, before: int | None=None, after: int | None=None,
+def record(db: Connection, state: str, *, before: int | None=None, after: int | None=None,
            files: int=0, protected_count: int=0, protected_bytes: int=0, now: int | None=None) -> None:
     if state not in ('rotation_ok','rotation_blocked','rotation_error') or min(files,protected_count,protected_bytes)<0:
         raise ValueError('invalid rotation record')
     now=int(time.time()) if now is None else now
     with db:
-        db.execute('BEGIN IMMEDIATE')
+        sql.begin_write(db,'authorization')
         last=db.execute('SELECT created,state,files_count,protected_count FROM rotation_history ORDER BY id DESC LIMIT 1').fetchone()
         # Repeated failures with no deletions get a periodic entry, not one per minute.
         if not last or files or (state,protected_count)!=(last[1],last[3]) or now<last[0] or now-last[0]>=900:
             db.execute('INSERT INTO rotation_history(created,state,before_bytes,after_bytes,files_count,protected_count,protected_bytes) VALUES(?,?,?,?,?,?,?)',
                        (now,state,before,after,files,protected_count,protected_bytes))
-            db.execute('DELETE FROM rotation_history WHERE id NOT IN (SELECT id FROM rotation_history ORDER BY id DESC LIMIT 10000)')
+            cutoff=db.execute('SELECT id FROM rotation_history ORDER BY id DESC LIMIT 1 OFFSET 9999').fetchone()
+            if cutoff:db.execute('DELETE FROM rotation_history WHERE id<?',(cutoff[0],))
         health_service.rotation_state(db,state,now=now)
 
 
-def enqueue_preview(db: sqlite3.Connection,user_id: int, *, now: int | None=None, authorize=None, on_enqueue=None) -> int:
+def enqueue_preview(db: Connection,user_id: int, *, now: int | None=None, authorize=None, on_enqueue=None) -> int:
     if type(user_id) is not int or user_id<=0:raise ValueError('invalid user')
     now=int(time.time()) if now is None else now
-    db.execute('BEGIN IMMEDIATE')
+    sql.begin_write(db,'authorization')
     try:
         if authorize is not None:authorize()
         if db.execute("SELECT 1 FROM rotation_preview_jobs WHERE status IN ('queued','running') LIMIT 1").fetchone():
             raise RuntimeError('rotation preview already running')
-        db.execute("DELETE FROM rotation_preview_jobs WHERE status IN ('done','failed') AND id NOT IN (SELECT id FROM rotation_preview_jobs ORDER BY id DESC LIMIT 1000)")
+        cutoff=db.execute('SELECT id FROM rotation_preview_jobs ORDER BY id DESC LIMIT 1 OFFSET 999').fetchone()
+        if cutoff:db.execute("DELETE FROM rotation_preview_jobs WHERE status IN ('done','failed') AND id<?",(cutoff[0],))
         result=db.execute("INSERT INTO rotation_preview_jobs(user_id,status,created,updated) VALUES(?,'queued',?,?)",(user_id,now,now))
         if on_enqueue is not None:on_enqueue()
         db.commit();return int(result.lastrowid)
@@ -40,10 +42,10 @@ def enqueue_preview(db: sqlite3.Connection,user_id: int, *, now: int | None=None
         db.rollback();raise
 
 
-def run_preview(db: sqlite3.Connection, preview, *, now: int | None=None, recover_running: bool=False) -> int | None:
+def run_preview(db: Connection, preview, *, now: int | None=None, recover_running: bool=False) -> int | None:
     """Run one queued preview. The callable must not delete files."""
     now=int(time.time()) if now is None else now
-    db.execute('BEGIN IMMEDIATE')
+    sql.begin_write(db,'authorization')
     try:
         if recover_running:
             # Only the caller holding the separate preview worker lock may use

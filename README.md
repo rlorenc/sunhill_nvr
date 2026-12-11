@@ -1,12 +1,6 @@
 # Sunhill NVR
 
-2.0.8: kompletność kopii oceniana per kamera (luki wewnętrzne do 3 s i łącznie do 1%, bez tolerancji brzegów i błędów transferu). Pełna diagnostyka gaps oraz coverage; bez zmian HA i schematu bazy. Kandydat instalacyjny: [HANDOVER](HANDOVER.md), [API](docs/backup-api.md).
-
-2.0.7: czytelna struktura kopii alarmowych nowych incydentów, trwałe ścieżki, ochrona przed kolizjami i zachowanie deduplikacji. Aktualizacja z 2.0.6 bez zmian konfiguracji HA i istniejących plików zdalnych. Kandydat instalacyjny; odbiór i ograniczenia w [HANDOVER](HANDOVER.md), [API](docs/backup-api.md).
-
-2.0.6: powrót do obsługi kamer sprzed tabletów. Przed aktualizacją usuń źródła Fully Kiosk z konfiguracji w 2.0.5 i zabezpiecz potrzebne nagrania. Szczegóły w [HANDOVER](HANDOVER.md).
-
-2.0.2: kopie alarmowe FTP/FTPS/SFTP inicjowane przez HA z trwałą deduplikacją segmentów w obrębie incydentu, bez limitu przepustowości. [API kopii](docs/backup-api.md). Kandydat instalacyjny, bez odbioru produkcyjnego. Szczegóły: [CHANGELOG](CHANGELOG.md), [HANDOVER](HANDOVER.md).
+**3.0.0 (kandydat do odbioru): wyłącznie natywna MariaDB/InnoDB.** Nowa, pusta instalacja Ubuntu 26.04, bez konwersji ani aktualizacji instalacji 2.x. Szczegóły: [instalacja 3.0.0 i podłączenie istniejących MP4](docs/instalacja-3.0.0.md). Historia poprzednich wersji jest zachowana w Git i dokumentach historycznych; ich instrukcje bazodanowe nie obowiązują w 3.0.0.
 
 **Niezależny rejestrator sieciowy IP do monitoringu wizyjnego.**
 
@@ -14,7 +8,7 @@ Sunhill NVR to samodzielnie hostowany system monitoringu dla Ubuntu Server, łą
 
 System jest używany w rzeczywistej instalacji monitoringu z 11 kamerami IP i wieloterabajtowym archiwum.
 
-**2.0.2: kandydat do odbioru.** Analiza wyłącznie z natywnych danych kamer. Nie uzyskano jeszcze wyników CI Ubuntu 26.04 i odbioru fizycznych kamer. Nie wdrażać na produkcyjne archiwum przed weryfikacją na kopii instalacji.
+**3.0.0: odbiór rzeczywistej instalacji i InnoDB nadal wymagany.** Nie stosować na produkcyjnym archiwum przed testem na izolowanej VM.
 
 ## Najważniejsze funkcje
 
@@ -42,7 +36,7 @@ Sunhill NVR
     |-- go2rtc       - dystrybucja obrazu na żywo
     |-- FFmpeg       - nagrywanie, przetwarzanie i eksport
     |-- Python       - backend, API, indeksowanie i monitoring
-    |-- SQLite       - konfiguracja, indeks nagrań i metadane zdarzeń
+    |-- MariaDB      - konfiguracja, indeks nagrań i metadane zdarzeń
     |-- Nginx        - dostęp HTTP/HTTPS
     `-- systemd      - zarządzanie usługami
     |
@@ -50,17 +44,17 @@ Sunhill NVR
 Przeglądarka WWW / opcjonalny Cloudflare Tunnel
 ```
 
-Aplikacja nie wymaga osobnego klienta ani zewnętrznego serwera bazy danych. Nagrania są przechowywane jako pliki MP4, niezależnie od bazy SQLite. Wybór jakości podglądu nie zmienia jakości zapisu RTSP.
+Instalator uruchamia lokalną MariaDB z odrębnym kontem i schematem InnoDB. Nagrania są przechowywane jako pliki MP4, niezależnie od bazy. Wybór jakości podglądu nie zmienia jakości zapisu RTSP.
 
 ## Instalacja
 
 Platforma: **Ubuntu Server 26.04 LTS**, serwer fizyczny lub maszyna wirtualna. Potrzebne są uprawnienia root, dostęp do sieci kamer, przestrzeń na nagrania i dostęp do repozytoriów zależności.
 
-Rozpakuj wybraną wersję paczki, wejdź do jej katalogu i uruchom instalator jako root. Przykład na odizolowanej maszynie testowej dla kandydata 1.3.3:
+Rozpakuj wybraną wersję paczki, wejdź do jej katalogu i uruchom instalator jako root. Przykład na odizolowanej maszynie testowej dla kandydata 3.0.0:
 
 ```bash
-tar -xzf sunhill-nvr-1.3.3.tar.gz
-cd sunhill-nvr-1.3.3
+tar -xzf sunhill-nvr-3.0.0.tar.gz
+cd sunhill-nvr-3.0.0
 bash install.sh
 ```
 
@@ -123,7 +117,7 @@ W **Administracja / Kamery / wybrana kamera / Detekcja i zdarzenia AI** wybierz 
 
 W **Zdarzenia** wybierz dzień, kamerę i typ. Odtwórz przechodzi do istniejącego segmentu; jeżeli segment nie został jeszcze zindeksowany lub został usunięty, aplikacja informuje o braku nagrania. Zdarzenia są również widoczne na osi archiwum. W 1.0.2 nie pobieramy jeszcze natywnych współrzędnych obiektu z dodatkowych metadanych strumienia Reolink. Nakładka w archiwum rysuje tylko rzeczywiście przekazane współrzędne, np. przez istniejący autoryzowany endpoint integracji zdarzeń (`box`: `[x,y,w,h]`, wartości znormalizowane do 0–1, opcjonalnie `zone`). Alarmy bez współrzędnych nie mają ramki. Nie zapisujemy miniatur, obrazów ani dodatkowych klipów zdarzeń.
 
-W **Administracja / Stan systemu** sprawdzisz rozmiar jednej dotychczasowej bazy SQLite, WAL, liczbę nagrań i zdarzeń, wolne strony oraz uruchomisz ograniczoną czasowo kontrolę integralności i optymalizację statystyk (bez VACUUM). Retencja metadanych Reolink jest oddzielna od rotacji plików wideo; historyczne zdarzenia Home Assistant nie są przez nią usuwane. Aktualizacja rozszerza istniejący schemat, czysta instalacja inicjuje ten sam schemat automatycznie.
+W **Administracja / Stan systemu** sprawdzisz szacowany rozmiar tabel i indeksów InnoDB oraz liczbę nagrań i zdarzeń. Konserwacja MariaDB jest dostępna z konsoli, nie przez WWW. Retencja metadanych Reolink jest oddzielna od rotacji plików wideo. Czysta instalacja tworzy schemat natywnie; przyszłe aktualizacje w obrębie 3.x wymagają zgodnego schematu.
 
 ## Magazyn i import nagrań
 
@@ -195,7 +189,7 @@ Od 2.0.3 zachowane punkty przywracania są dostępne wyłącznie w konsoli przez
 
 ### 1.1.4: diagnoza urządzeń i RTSP-only
 
-Menu konta otwiera się kliknięciem nazwy użytkownika. Zawiera ustawienia i wylogowanie; zdarzenia pozostają na osi archiwum. Panel sprzętowy pokazuje potwierdzone funkcje; „Ponów diagnozę kamery” wymusza aktualny odczyt. Wynik zapisuje się w SQLite (24 h, wynik częściowy 120 s, zmiana konfiguracji unieważnia). Głos wymaga potwierdzonego kanału G.711; firmware wymaga deklaracji HTTPFirmwareUpgrade. Lokalna detekcja ruchu dodaje prostokąty z różnic kolejnych klatek (2 fps, do 32 kamer, bez rekonstrukcji starego archiwum). Limity i wydajność wymagają pomiarów na docelowym serwerze.
+Menu konta otwiera się kliknięciem nazwy użytkownika. Zawiera ustawienia i wylogowanie; zdarzenia pozostają na osi archiwum. Panel sprzętowy pokazuje potwierdzone funkcje; „Ponów diagnozę kamery” wymusza aktualny odczyt. Wynik zapisuje się w MariaDB (24 h, wynik częściowy 120 s, zmiana konfiguracji unieważnia). Głos wymaga potwierdzonego kanału G.711; firmware wymaga deklaracji HTTPFirmwareUpgrade. Lokalna detekcja ruchu dodaje prostokąty z różnic kolejnych klatek (2 fps, do 32 kamer, bez rekonstrukcji starego archiwum). Limity i wydajność wymagają pomiarów na docelowym serwerze.
 
 ### 1.1.6: wyłącznie RTSP i widoczność ramek
 

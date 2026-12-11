@@ -81,7 +81,7 @@ class RecoveryMigrationTests(unittest.TestCase):
         from sunhill_nvr.config import parse
         from sunhill_nvr.units import render
         from sunhill_nvr.upgrade_system import SystemAdapter
-        raw={'hostname':'nvr.example.com','database':str(self.root/'data/db.sqlite'),
+        raw={'mariadb':{'unix_socket':'/run/mysqld/mysqld.sock','database':'sunhill_test_unit','user':'sunhill_unit','password_file':'/etc/sunhill/mariadb.password'},'hostname':'nvr.example.com','database':str(self.root/'data/db.sqlite'),
              'archive':str(self.root/'data/archive'),'staging':str(self.root/'data/staging'),
              'exports':str(self.root/'data/exports'),'archive_lock':str(self.root/'data/archive.lock'),
              'activity_socket':'/run/sunhill-activity/activity.sock','control_state':str(self.state),

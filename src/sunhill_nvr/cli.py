@@ -8,45 +8,28 @@ from .config_reconcile import ReconcileError
 import os
 import signal
 import sys
-import tempfile
 import time
 import pwd
-import sqlite3
-from urllib.parse import quote
 from pathlib import Path
 from . import archive,database,jobs,security,workers,activity_rpc,controller
-from .atomic_publish import publish_new_file
 from .config import load
 from .export_service import run_one,cleanup_stale_temporary
 
-def _publish_database(temporary: Path, destination: Path) -> None:
-    """Keep the initialization entry point; use the shared Linux primitive."""
-    publish_new_file(temporary,destination)
-
 def _initialize(config, credentials: tuple[str,str] | None) -> str | None:
-    if config.database.exists() or config.database.is_symlink():
-        raise RuntimeError('database already exists; refusing to overwrite')
-    fd,name=tempfile.mkstemp(prefix='.sunhill-init-',suffix='.sqlite',dir=config.database.parent)
-    os.close(fd);temporary=Path(name)
-    try:
-        with contextlib.closing(database.open_db(temporary)) as db:
-            security.initialize(db);database.migrate(db);archive.initialize(db);jobs.initialize(db)
-            database.mark_rtsp(db)
-            if credentials is not None:security.complete_console_setup(db,*credentials)
-            with db:
-                db.executemany('INSERT INTO system_settings(key,value) VALUES (?,?)',
-                               [('minimum_free',str(config.minimum_free)),('free_buffer',str(config.free_buffer))])
-            token=security.issue_setup_token(db) if credentials is None else None
-            if db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()!=(0,0,0):
-                raise RuntimeError('cannot finalize initial database')
-        # Atomic no-overwrite publish prevents an interrupted initialization from
-        # leaving a half-created primary database.
-        _publish_database(temporary,config.database)
-        return token
-    finally:
-        temporary.unlink(missing_ok=True)
-        for suffix in ('-wal','-shm'):
-            Path(str(temporary)+suffix).unlink(missing_ok=True)
+    from . import sql_dialect as sql
+    with contextlib.closing(database.open_db(database.target(config))) as db:
+        sql.begin_write(db,'authorization')
+        try:
+            if db.execute('SELECT 1 FROM users LIMIT 1').fetchone() or db.execute('SELECT 1 FROM system_settings LIMIT 1').fetchone():
+                raise RuntimeError('database already initialized; refusing to overwrite')
+            db.executemany('INSERT INTO system_settings(`key`,value) VALUES (?,?)',[
+                ('recording_transport','rtsp-only'),('minimum_free',str(config.minimum_free)),('free_buffer',str(config.free_buffer))])
+            db.commit()
+        except BaseException:db.rollback();raise
+        if credentials is not None:
+            security.complete_console_setup(db,*credentials);return None
+        return security.issue_setup_token(db)
+
 
 def initialize(config, username: str, password: str) -> None:
     _initialize(config,(username,password))
@@ -54,27 +37,22 @@ def initialize(config, username: str, password: str) -> None:
 def initialize_setup(config) -> str:
     return _initialize(config,None)
 
-def migrate_database(config, *, rtsp_only: bool=False) -> None:
-    """Migrate an existing database; the caller must first stop all writers."""
-    with contextlib.closing(database.open_db(config.database)) as db:
-        result=db.execute('PRAGMA integrity_check').fetchone()
-        if not result or result[0]!='ok':raise RuntimeError('database integrity check failed')
-        if db.execute('PRAGMA foreign_key_check').fetchone() is not None:raise RuntimeError('database foreign key check failed')
-        security.initialize(db);archive.initialize(db);jobs.initialize(db);database.migrate(db)
+def validate_database(config, *, rtsp_only: bool=False) -> None:
+    """Validate the existing native database before a same-schema update."""
+    # Accept only the native schema revision; never guess a DDL migration.
+    from . import mariadb_snapshot
+    with contextlib.closing(mariadb_snapshot.open_native(config)) as conn:
+        schema=mariadb_snapshot.schema_for(conn)
+        from .native_schema import statements
+        if set(schema)!={name for name,_ in statements()}:raise RuntimeError('MariaDB schema inventory mismatch')
+    with contextlib.closing(database.open_db(database.target(config))) as db:
+        from .native_schema import SCHEMA_REVISION
+        if db.execute('SELECT id,revision FROM schema_revision').fetchall()!=[(1,SCHEMA_REVISION)]:raise RuntimeError('unsupported MariaDB schema version')
+        if db.execute('SELECT name FROM sunhill_runtime_locks ORDER BY name').fetchall()!=[(name,) for name in ('archive','authorization','backup','export')]:raise RuntimeError('invalid MariaDB runtime locks')
+        row=db.execute('SELECT highwater FROM archive_recording_sequence WHERE id=1').fetchone()
+        if row is None or row[0]<db.execute('SELECT COALESCE(MAX(id),0) FROM recordings').fetchone()[0]:raise RuntimeError('invalid recording sequence')
         database.mark_rtsp(db)
-        # Preserve existing external mount location, or learn it from the
-        # currently accessible archive. Never bind the database to its UUID.
-        from .storage_paths import required_location,remember_location
-        location=required_location(db,config.archive)
-        if location is None:
-            try:remember_location(db,config.archive)
-            except (OSError,ValueError,RuntimeError):pass
-        else:
-            with db:
-                db.execute("INSERT INTO system_settings(key,value) VALUES('archive_mountpoint',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(str(location),))
-        result=db.execute('PRAGMA integrity_check').fetchone()
-        if not result or result[0]!='ok':raise RuntimeError('database integrity check failed')
-        if db.execute('PRAGMA foreign_key_check').fetchone() is not None:raise RuntimeError('database foreign key check failed')
+    return
 
 def verify_rtsp_recorders(db, *, probe):
     """Verify enabled recording cameras have video."""
@@ -106,16 +84,22 @@ def export_loop(config, *, interval: float=3.0, once: bool=False) -> None:
         if not workers.writes_permitted():
             if once:return
             sleep_interruptibly(1,stopping);continue
-        with contextlib.closing(database.open_db(config.database)) as db:
-            minimum,_=workers.storage_limits(db,config)
-            try:guard=workers.storage_guard(db,config.archive)
-            except (OSError,ValueError,RuntimeError):
-                if once:raise
-                sleep_interruptibly(interval,stopping);continue
-            result=run_one(db,config.archive,config.exports,archive_lock=config.archive_lock,minimum_free=minimum,mount_guard=guard)
-            if result is None and time.monotonic()>=next_cleanup and workers.writes_permitted():
-                cleanup_stale_temporary(db,config.exports,active=lambda path:activity_rpc.query(config.activity_socket,'exports',[str(path.relative_to(config.exports))])[0])
-                next_cleanup=time.monotonic()+3600
+        try:
+            with contextlib.closing(database.open_db(database.target(config))) as db:
+                minimum,_=workers.storage_limits(db,config)
+                try:guard=workers.storage_guard(db,config.archive)
+                except (OSError,ValueError,RuntimeError):
+                    if once:raise
+                    sleep_interruptibly(interval,stopping);continue
+                result=run_one(db,config.archive,config.exports,archive_lock=config.archive_lock,minimum_free=minimum,mount_guard=guard)
+                if result is None and time.monotonic()>=next_cleanup and workers.writes_permitted():
+                    cleanup_stale_temporary(db,config.exports,active=lambda path:activity_rpc.query(config.activity_socket,'exports',[str(path.relative_to(config.exports))])[0])
+                    next_cleanup=time.monotonic()+3600
+        except database.DB_ERRORS as error:
+            if once or not database.is_transient(error):raise
+            logging.warning('Export queue database busy; retrying: %s',error)
+            sleep_interruptibly(interval,stopping)
+            continue
         if once:return
         if result is None:sleep_interruptibly(interval,stopping)
 
@@ -131,74 +115,149 @@ def periodic(config, action, interval: float, *, once: bool=False, cancellable: 
             if once:return
             sleep_interruptibly(1,stopping);continue
         try:
-            with contextlib.closing(database.open_db(config.database)) as db:
+            with contextlib.closing(database.open_db(database.target(config))) as db:
                 if cancellable:action(config,db,should_stop=lambda:stopping[0])
                 else:action(config,db)
         except workers.retention.RetentionBusy:
             # A competing archive operation is normal; retry on the next tick.
             if once:raise
         except Exception as error:
-            logging.error('Sunhill worker error: %s',type(error).__name__)
+            logging.exception('Sunhill worker error')
             if once:raise
         if once:return
         sleep_interruptibly(interval,stopping)
 
 def recorder_loop(config, *, once: bool=False) -> None:
+    if not once:
+        return mariadb_recorder_loop(config)
     worker=workers.recorder_supervisor(config)
     restored_process_faults=False
     from .recording_settings import segment_seconds
+    from .deferred_index import DeferredIndex
     duration=300
+    snapshot=None
+    deferred=None
     stopping=[False]
     def stop(signum,frame):stopping[0]=True
     if not once:
         signal.signal(signal.SIGTERM,stop);signal.signal(signal.SIGINT,stop)
+        deferred=DeferredIndex(config)
     try:
         while not stopping[0]:
-            # Keep the service active for upgrade health checks, but do not
-            # spawn recorders, publish staging files or mutate candidate DB state
-            # before the release has committed. Staged segments remain intact.
             if not workers.writes_permitted():
+                snapshot=None
                 worker.stop_all()
                 if once:return
                 sleep_interruptibly(1,stopping);continue
             try:
-                with contextlib.closing(database.open_db(config.database)) as db:
+                with contextlib.closing(database.open_db(database.target(config),250)) as db:
+                    # Control/health operations must not wait ten seconds per
+                    # write. Immediate indexing runs on its own connection.
+
                     guard=workers.storage_guard(db,config.archive)
                     if not guard():raise workers.WorkerError('archive unavailable')
                     configured=workers.selected_recorders(db)
                     if not restored_process_faults:
                         try:
-                            worker.process_failures.update(name.split(':',1)[1] for (name,) in db.execute("SELECT name FROM system_health WHERE name GLOB 'recorder_process:*' AND state='recording_process_error'") if name.split(':',1)[1] in configured)
+                            worker.process_failures.update(name.split(':',1)[1] for (name,) in db.execute("SELECT name FROM system_health WHERE SUBSTR(name,1,17)='recorder_process:' AND state='recording_process_error'") if name.split(':',1)[1] in configured)
                             restored_process_faults=True
-                        except sqlite3.Error as error:
-                            logging.error('Sunhill recorder health restore error: %s',type(error).__name__)
+                        except database.DB_ERRORS as error:
+                            logging.warning('Sunhill recorder health restore error: %s',error)
                     cameras=configured if workers.recording_space_available(db,config) else set()
                     try:duration=segment_seconds(db)
-                    except sqlite3.Error as error:
-                        logging.error('Sunhill recording settings read error: %s',type(error).__name__)
+                    except database.DB_ERRORS as error:
+                        logging.warning('Sunhill recording settings read error: %s',error)
+                    # Cache only validated configuration and mount identity.
+                    # Old configuration is never used across maintenance.
+                    try:minimum=workers.recording_minimum_free(db,config)
+                    except (AttributeError,*database.DB_ERRORS):minimum=None
+                    snapshot=(set(configured),duration,guard,minimum)
                     worker.tick(cameras,time.time(),configured_cameras=configured,segment_seconds=duration,mount_check=guard,
-                                on_published=lambda path,signature,inspection:archive.index_published(db,config.archive,path,config.timezone,signature,inspection,mount_check=guard))
+                                on_published=deferred.submit if deferred else lambda path,signature,inspection:archive.index_published(db,config.archive,path,config.timezone,signature,inspection,mount_check=guard))
                     try:
                         workers.update_recorder_faults(db,worker.corrupt_cameras,blocked=worker.blocked_cameras,
                                                        staging=worker.preparation_failures,process=worker.process_failures if restored_process_faults else None)
                         workers.update_recorder_audio(db,worker.audio_observations)
                         worker.audio_observations.clear()
-                    except (sqlite3.Error,ValueError) as error:
-                        # A monitoring write failure must not stop healthy cameras.
-                        logging.error('Sunhill recorder health error: %s',type(error).__name__)
-            except Exception as error:
-                logging.error('Sunhill recorder error: %s',type(error).__name__)
-                worker.stop_all()
+                    except (*database.DB_ERRORS,ValueError) as error:
+                        logging.warning('Sunhill recorder health error: %s',error)
+            except database.DB_ERRORS as error:
+                logging.warning('Recorder database unavailable: %s',error)
+                if once:raise
+                if snapshot is not None:
+                    configured,duration,guard,minimum=snapshot
+                    try:
+                        if not guard():raise workers.WorkerError('archive unavailable')
+                        # Recheck real space, not a cached free-space reading.
+                        if minimum is None:raise workers.WorkerError('no validated recording limit')
+                        free=workers.space_for(config.archive).free_for_service
+                        if type(free) is not int or free<0:raise workers.WorkerError('invalid free space')
+                        worker.tick(configured if free>=minimum else set(),time.time(),configured_cameras=configured,
+                                    segment_seconds=duration,mount_check=guard,on_published=deferred.submit)
+                    except Exception:
+                        logging.exception('Recorder storage/supervisor failure during database outage')
+                        snapshot=None;worker.stop_all()
+            except Exception:
+                logging.exception('Sunhill recorder error')
+                snapshot=None;worker.stop_all()
                 if once:raise
             if once:return
             sleep_interruptibly(5,stopping)
     finally:
-        worker.stop_all()
+        try:worker.stop_all()
+        finally:
+            if deferred:deferred.close()
+
+
+def mariadb_recorder_loop(config):
+    """The supervisor ticks independently of DB connections and DB timeouts."""
+    from .recorder_control import RecorderControl
+    from .deferred_index import DeferredIndex
+    from .storage_paths import guard_for_location
+    worker=workers.recorder_supervisor(config)
+    stopping=[False]
+    def stop(signum,frame):stopping[0]=True
+    signal.signal(signal.SIGTERM,stop);signal.signal(signal.SIGINT,stop)
+    control=RecorderControl(config);deferred=DeferredIndex(config)
+    guard=None;location=None;failed_generation=-1;restored=False
+    try:
+        while not stopping[0]:
+            if not workers.writes_permitted():
+                control.pause();worker.stop_all();guard=None;restored=False
+                sleep_interruptibly(1,stopping);continue
+            control.resume()
+            snapshot,generation,faults=control.current()
+            if snapshot is None:
+                worker.stop_all();guard=None
+            else:
+                try:
+                    # A lost or changed mount invalidates this generation. Do
+                    # not enroll a new mount merely because an old cache exists.
+                    if generation<=failed_generation:raise workers.WorkerError('waiting for revalidated storage configuration')
+                    if guard is None or location!=snapshot.location:
+                        location=snapshot.location;guard=guard_for_location(config.archive,location)
+                    if not guard():raise workers.WorkerError('archive unavailable')
+                    if not restored and faults is not None:
+                        worker.process_failures.update(faults);restored=True
+                    free=workers.space_for(config.archive).free_for_service
+                    if type(free) is not int or free<0:raise workers.WorkerError('invalid free space')
+                    configured=set(snapshot.cameras)
+                    worker.tick(configured if free>=snapshot.minimum else set(),time.time(),configured_cameras=configured,
+                                segment_seconds=snapshot.duration,mount_check=guard,on_published=deferred.submit)
+                    control.observations(worker,process_known=restored)
+                except Exception:
+                    logging.exception('Recorder storage/supervisor failure')
+                    failed_generation=generation;guard=None;worker.stop_all()
+            sleep_interruptibly(5,stopping)
+    finally:
+        try:worker.stop_all()
+        finally:control.close();deferred.close()
+
 
 def control_rtsp_once(config, service_user: str='sunhill') -> None:
     account=pwd.getpwnam(service_user)
-    uri='file:'+quote(str(config.database),safe='/')+'?mode=ro'
-    with contextlib.closing(sqlite3.connect(uri,uri=True,timeout=10)) as db:
+
+    with contextlib.closing(database.open_readonly(database.target(config))) as db:
         database.require_recording_modes(db)
         from . import web_capacity
         web_capacity.reconcile(db)
@@ -214,7 +273,7 @@ def main(argv=None) -> int:
     sub.add_parser('init-setup')
     sub.add_parser('complete-setup',help='Finish initial setup on an existing empty database')
     sub.add_parser('renew-setup')
-    migration=sub.add_parser('migrate');migration.add_argument('--rtsp-only',action='store_true')
+    migration=sub.add_parser('validate-schema');migration.add_argument('--rtsp-only',action='store_true')
     worker=sub.add_parser('export-worker');worker.add_argument('--once',action='store_true')
     backup_worker=sub.add_parser('backup-worker');backup_worker.add_argument('--once',action='store_true')
     index=sub.add_parser('index-worker');index.add_argument('--once',action='store_true')
@@ -241,21 +300,21 @@ def main(argv=None) -> int:
         if password!=confirmation:raise security.PasswordValidationError('Hasła nie są identyczne.')
         if args.command=='init':initialize(config,name,password)
         else:
-            if not config.database.is_file() or config.database.is_symlink():raise ValueError('existing database required')
-            with contextlib.closing(database.open_db(config.database)) as db:security.complete_console_setup(db,name,password)
+
+            with contextlib.closing(database.open_db(database.target(config))) as db:security.complete_console_setup(db,name,password)
         return 0
     if args.command=='init-setup':
         print(initialize_setup(config));return 0
     if args.command=='renew-setup':
-        with contextlib.closing(database.open_db(config.database)) as db:print(security.issue_setup_token(db))
+        with contextlib.closing(database.open_db(database.target(config))) as db:print(security.issue_setup_token(db))
         return 0
-    if args.command=='migrate':
+    if args.command=='validate-schema':
         try:import cryptography,paramiko
-        except ImportError:raise RuntimeError('Install python3-cryptography and python3-paramiko before upgrading to 2.0.0') from None
-        migrate_database(config,rtsp_only=args.rtsp_only);return 0
+        except ImportError:raise RuntimeError('Install python3-cryptography and python3-paramiko before updating') from None
+        validate_database(config,rtsp_only=args.rtsp_only);return 0
     if args.command=='verify-rtsp-recorders':
         from . import stream_health
-        with contextlib.closing(database.open_db(config.database)) as db:
+        with contextlib.closing(database.open_db(database.target(config))) as db:
             verify_rtsp_recorders(db,probe=stream_health.probe)
         return 0
     if args.command=='camera-firmware':
@@ -266,7 +325,7 @@ def main(argv=None) -> int:
         data=camera_firmware.image(args.file,args.sha256)
         expected={'Manufacturer':args.manufacturer,'Model':args.model,'HardwareId':args.hardware}
         with limits.slot(config.archive_lock.parent,'camera-firmware',count=1):
-            with contextlib.closing(database.open_db(config.database)) as db:
+            with contextlib.closing(database.open_db(database.target(config))) as db:
                 row=db.execute('SELECT d.main_url,d.onvif_url,d.onvif_username,d.onvif_password,d.onvif_auth FROM camera_details d JOIN cameras c ON c.id=d.camera_id WHERE c.id=? AND c.enabled=1',(args.camera_id,)).fetchone()
                 if not row:raise ValueError('Kamera nieaktywna lub nie istnieje')
                 with db:db.execute('INSERT INTO audit_log(created_at,user_id,action,object_type,object_id) VALUES(?,NULL,?,?,?)',(int(time.time()),'camera.firmware.request','camera',str(args.camera_id)))
@@ -316,7 +375,7 @@ def main(argv=None) -> int:
     if args.command=='retention-preview-worker':periodic(config,workers.retention_preview_once,10,once=args.once);return 0
     if args.command=='enroll-storage':
         from .storage_paths import remember_location
-        with contextlib.closing(database.open_db(config.database)) as db:remember_location(db,config.archive,allow_rootfs=args.allow_rootfs)
+        with contextlib.closing(database.open_db(database.target(config))) as db:remember_location(db,config.archive,allow_rootfs=args.allow_rootfs)
         return 0
     if args.command=='activity-helper':
         account=pwd.getpwnam('sunhill')
@@ -327,15 +386,15 @@ def main(argv=None) -> int:
         account=pwd.getpwnam('sunhill')
         if os.geteuid()!=0:raise ValueError('storage preparation requires root')
         try:
-            with contextlib.closing(sqlite3.connect('file:'+quote(str(config.database),safe='/')+'?mode=ro',uri=True,timeout=10)) as db:
+            with contextlib.closing(database.open_readonly(database.target(config))) as db:
                 prepare(db,config,account.pw_uid,account.pw_gid)
-        except (OSError,ValueError,RuntimeError) as exc:
+        except (OSError,ValueError,RuntimeError,*database.DB_ERRORS) as exc:
             logging.warning('Storage preparation unavailable: %s',exc)
         return 0
     if args.command=='control-rtsp-once':control_rtsp_once(config);return 0
     if args.command=='check-storage':
-        uri='file:'+quote(str(config.database),safe='/')+'?mode=ro'
-        with contextlib.closing(sqlite3.connect(uri,uri=True,timeout=10)) as db:
+
+        with contextlib.closing(database.open_readonly(database.target(config))) as db:
             if not workers.storage_guard(db,config.archive)():raise workers.WorkerError('archive storage unavailable')
             if not workers.recording_space_available(db,config):raise workers.WorkerError('recording reserve reached')
         return 0

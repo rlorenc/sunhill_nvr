@@ -166,9 +166,14 @@ with tempfile.TemporaryDirectory() as name:
     if protected_record is None:raise RuntimeError('protected recording missing from index')
     subprocess.run(['sudo','systemctl','stop','sunhill-retention.service','sunhill-index.service'],check=True,timeout=30)
     try:
-        request('/api/recordings/'+str(protected_record['id'])+'/protection','POST',{})
         old=time.time()-7200
         for file in paths:subprocess.run(['sudo','touch','-m','-d','@'+str(int(old)),'--',str(file)],check=True,timeout=10)
+        # Changing mtime also changes the verified file identity. Refresh the
+        # test fixtures through the real indexer, never bypass the rotation guard.
+        subprocess.run(['sudo','-u','sunhill','env','PYTHONPATH=/opt/sunhill-nvr/current/app',
+                        '/usr/bin/python3','-m','sunhill_nvr.cli','index-worker','--once'],check=True,timeout=180)
+        protected_record=next(item for item in request('/api/cameras/'+str(camera)+'/recordings?date='+quote(stamp.date().isoformat()))['recordings'] if item['local_time']==stamp.replace(tzinfo=None).isoformat())
+        request('/api/recordings/'+str(protected_record['id'])+'/protection','POST',{})
         code='import os,sys; s=os.statvfs(sys.argv[1]); print(s.f_bavail*(s.f_frsize or s.f_bsize))'
         available=int(subprocess.run(['sudo','/usr/bin/python3','-c',code,str(archive)],check=True,stdout=subprocess.PIPE,text=True,timeout=10).stdout)
         request('/api/settings/storage','PATCH',{'minimum_free':available+1_000_000_000,'free_buffer':0})
@@ -273,9 +278,9 @@ with tempfile.TemporaryDirectory() as temporary:
     # failing. A successful rollback must restore both metadata and media.
     broken=directory/'broken';shutil.copytree('src',broken,ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
     cli=broken/'sunhill_nvr/cli.py';body=cli.read_text()
-    anchor='    """Migrate an existing database; the caller must first stop all writers."""\n'
+    anchor='    """Validate the existing native database before a same-schema update."""\n'
     if body.count(anchor)!=1:raise RuntimeError('cannot prepare migration failure fixture')
-    injected=("    with contextlib.closing(database.open_db(config.database)) as db:\n"
+    injected=("    with contextlib.closing(database.open_db(database.target(config))) as db:\n"
               "        with db:db.execute(\"UPDATE cameras SET name='CI rollback marker'\")\n"
               "    raise RuntimeError('intentional migration failure')\n")
     cli.write_text(body.replace(anchor,anchor+injected))
@@ -343,7 +348,7 @@ def lan_login(host):
 lan_login('nvr.example.com')
 # Real HTTPS/Chrome with synthetic RTSP audio. Never skip certificate checks.
 # The source serves concurrent monitor and media clients on an ephemeral port.
-from test_rtsp_integration import Camera as SyntheticCamera
+from rtsp_fixture import Camera as SyntheticCamera
 browser_python=os.environ['SUNHILL_BROWSER_PYTHON']
 with tempfile.TemporaryDirectory() as browser_fixture:
     ca_file=Path(browser_fixture)/'ca.pem';ca_file.write_text(ca)

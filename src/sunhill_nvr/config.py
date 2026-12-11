@@ -1,11 +1,36 @@
 """Strict instance settings shared by web and workers."""
 from __future__ import annotations
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from zoneinfo import ZoneInfo,ZoneInfoNotFoundError
 from .nginx_config import HOST
 from .media_layout import validate_media_layout
+
+@dataclass(frozen=True)
+class MariaDBTarget:
+    unix_socket: str
+    database: str
+    user: str
+    password_file: str
+
+
+def parse_mariadb(raw):
+    if not isinstance(raw,dict) or set(raw)!={'unix_socket','database','user','password_file'}:
+        raise ValueError('invalid MariaDB configuration fields')
+    for key in ('unix_socket','password_file'):
+        value=raw[key]
+        if (not isinstance(value,str) or not value.startswith('/') or str(Path(value))!=value
+            or value=='/' or '..' in Path(value).parts or any(ord(c)<32 for c in value)):
+            raise ValueError('invalid MariaDB path')
+    for key in ('database','user'):
+        if not isinstance(raw[key],str) or not re.fullmatch(r'[A-Za-z0-9_]{1,64}',raw[key]):
+            raise ValueError('invalid MariaDB identity')
+    if raw['database'].lower() in ('mysql','information_schema','performance_schema','sys') or raw['user'].lower()=='root':
+        raise ValueError('MariaDB application must not use a privileged identity')
+    return MariaDBTarget(**raw)
+
 
 @dataclass(frozen=True)
 class Config:
@@ -20,12 +45,13 @@ class Config:
     timezone: str
     minimum_free: int
     free_buffer: int
+    mariadb: MariaDBTarget
     @property
     def origin(self):return 'https://'+self.hostname
 
 def parse(raw: dict) -> Config:
-    required={'hostname','database','archive','staging','exports','archive_lock','activity_socket','control_state','timezone','minimum_free','free_buffer'}
-    if not isinstance(raw,dict) or set(raw)!=required:raise ValueError('invalid configuration fields')
+    required={'hostname','database','archive','staging','exports','archive_lock','activity_socket','control_state','timezone','minimum_free','free_buffer','mariadb'}
+    if not isinstance(raw,dict) or not required<=set(raw) or set(raw)-required:raise ValueError('invalid configuration fields')
     host=raw['hostname']
     if not isinstance(host,str) or not HOST.fullmatch(host):raise ValueError('invalid hostname')
     host=host.lower()
@@ -57,9 +83,14 @@ def parse(raw: dict) -> Config:
     for i,first in enumerate(private_paths):
         for second in private_paths[i+1:]:
             if overlap(first,second):raise ValueError('private state paths overlap')
-    return Config(host,*paths,zone,minimum,buffer)
+    target=parse_mariadb(raw['mariadb'])
+    secret=Path(target.password_file)
+    if any(overlap(secret,p) for p in paths):raise ValueError('MariaDB secret overlaps application paths')
+    if any(overlap(Path(target.unix_socket),p) for p in paths[1:4]):raise ValueError('MariaDB socket overlaps media paths')
+    return Config(host,*paths,zone,minimum,buffer,target)
 
 def load(path: Path) -> Config:
     if path.is_symlink() or not path.is_file():raise ValueError('invalid configuration file')
     if path.stat().st_size > 16*1024:raise ValueError('configuration file too large')
-    with path.open(encoding='utf-8') as f:return parse(json.load(f))
+    with path.open(encoding='utf-8') as f:cfg=parse(json.load(f))
+    return cfg

@@ -167,7 +167,7 @@ eval(code+`
   if(containsInstant(repeated,Date.parse('2026-10-25T02:30:10Z')/1000))throw new Error('false DST match');
   records=[];eventMarkers=[{type:'person',timestamp:1795260000},{type:'vehicle',timestamp:1795260030}];$('event-filter').value='person';
   $('event-filter').listeners.change();
-  const markers=$('timeline-track').children.filter(item=>item.className==='timeline-event');
+  const markers=[...$('timeline-track').children,...$('timeline-track-pm').children].filter(item=>item.className==='timeline-event');
   if(markers.length!==1||markers[0].title!=='person'||$('events').children.length!==1)throw new Error('event filter did not filter timeline and list');
   $('archive-date').value='2026-10-25';loadedArchiveDate='2026-10-25';
   records=[{id:56,local_time:'2026-10-25T02:30:00',utc_first:'2026-10-25T00:30:00Z',utc_second:null,duration:60},{id:57,local_time:'2026-10-25T02:30:00',utc_first:'2026-10-25T01:30:00Z',utc_second:null,duration:60}];
@@ -186,8 +186,8 @@ eval(code+`
   if($('timeline-time').textContent!=='02:00:10')throw new Error('timeline did not follow the DST clock transition');
   $('export-form').elements={start:{value:''},end:{value:''},start_fold:{value:''},end_fold:{value:''}};
   $('archive-date').value='2026-11-21';$('timeline-fold').value='';
-  $('timeline-position').listeners.input({target:{value:'68940'}});
-  $('timeline-position').value='68942'; // A delayed player update must not change the selected boundary.
+  $('timeline-position-pm').listeners.input({target:{value:'68940'}});
+  setArchiveTimelinePosition(68942); // A delayed player update must not change the selected boundary.
   $('set-export-start').listeners.click();
   if($('export-form').elements.start.value!=='2026-11-21T19:09:00')throw new Error('playback overwrote the selected export boundary');
   $('set-export-end').listeners.click();
@@ -226,14 +226,14 @@ eval(code+`
   if(!$('service-status').children.some(node=>node.textContent.includes('nie ma ścieżki audio: Brama')))throw new Error('missing audio warning missing');
   let previewCallback;globalThis.setTimeout=fn=>{previewCallback=fn;return 1;};
   $('archive-date').value='2026-11-21';records=[previous];activeCamera={id:1};
-  $('timeline-position').listeners.input({target:{value:'86398'}});
+  $('timeline-position-pm').listeners.input({target:{value:'86398'}});
   $('timeline-preview').hidden=true;records=[];previewCallback();
   if(!$('timeline-preview').hidden)throw new Error('stale timeline preview remained visible');
   activeCamera={id:1};$('archive-date').value='2026-11-21';loadedArchiveDate='2026-11-21';records=[previous];eventMarkers=[{type:'person',timestamp:1}];
   api=async()=>{throw new Error('network error');};await loadArchive();
   if(records.length!==1||eventMarkers.length!==1)throw new Error('failed same-day refresh discarded the visible data');
   $('archive-date').value='2026-11-22';await loadArchive();
-  if(records.length||eventMarkers.length||loadedArchiveDate!==null||$('timeline-track').children.length||$('events').children.length)throw new Error('failed date change retained the previous day');
+  if(records.length||eventMarkers.length||loadedArchiveDate!==null||$('timeline-track').children.length||$('timeline-track-pm').children.length||$('events').children.length)throw new Error('failed date change retained the previous day');
   const delayedArchive=[];api=()=>new Promise(resolve=>{delayedArchive.push(resolve);});
   const loadingOldDate=loadArchive();$('archive-date').value='2026-11-23';delayedArchive[0]({recordings:[previous]});
   if(await loadingOldDate||records.length)throw new Error('old archive response overwrote an edited date');
@@ -482,15 +482,15 @@ eval(code+`
   const c={...a,id:203,local_time:today+'T13:15:00',utc_first:new Date(sampleStart+900000).toISOString()};
   $('archive-date').value=today;let eventsResolve;api=async url=>url.includes('/recordings?')?{recordings:[a,b,c]}:new Promise(resolve=>{eventsResolve=resolve;});
   if(!await loadArchive(true)||!$('archive-player').src.endsWith('/203/file'))throw new Error('latest recording did not start before events finished');
-  if(!eventsResolve||$('timeline-track').children.filter(item=>item.className==='timeline-segment').length!==2)throw new Error('full day coverage or gap missing');
+  if(!eventsResolve||$('timeline-track-pm').children.filter(item=>item.className==='timeline-segment').length!==2)throw new Error('full day coverage or gap missing');
   if(!$('archive-player').muted||$('archive-file-actions').hidden||$('archive-download').href!=='/api/recordings/203/file?download=1')throw new Error('archive autoplay/current-file actions failed');
   eventsResolve({events:[]});await Promise.resolve();await Promise.resolve();
   const historical='2026-11-21';$('archive-date').value=historical;const a2={...a,local_time:historical+'T13:00:00',utc_first:historical+'T12:00:00Z'},b2={...b,local_time:historical+'T13:05:00',utc_first:historical+'T12:05:00Z'};
   api=async url=>url.includes('/recordings?')?{recordings:[a2,b2]}:Promise.reject(new Error('optional events failed'));
   if(!await loadArchive(true)||!$('archive-player').src.endsWith('/201/file'))throw new Error('historical day did not start at first recording');
   await Promise.resolve();await Promise.resolve();await Promise.resolve();
-  if(records.length!==2||$('timeline-track').children.filter(item=>item.className==='timeline-segment').length!==1)throw new Error('event failure affected recording coverage');
-  api=async(url,method,data)=>({utc:historical+'T12:05:20Z'});$('timeline-position').value='47120';await $('timeline-position').listeners.change({target:$('timeline-position')});
+  if(records.length!==2||$('timeline-track-pm').children.filter(item=>item.className==='timeline-segment').length!==1)throw new Error('event failure affected recording coverage');
+  api=async(url,method,data)=>({utc:historical+'T12:05:20Z'});$('timeline-position-pm').value='47120';await $('timeline-position-pm').listeners.change({target:$('timeline-position-pm')});
   if(!$('archive-player').src.endsWith('/202/file'))throw new Error('day scrubber did not select another segment');
   renderIndexState({state:'running',scanned:64,accepted:63,unchanged:20,skipped:1,failed:0,started:Math.floor(Date.now()/1000)-5});
   if($('archive-index-progress').hidden||!$('archive-index-counts').textContent.includes('64')||$('archive-index-pause').disabled)throw new Error('index status not rendered');

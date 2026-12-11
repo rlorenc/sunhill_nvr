@@ -91,7 +91,7 @@ class SystemAdapter:
             raise ValueError('invalid upgrade operation')
         self._command(['/usr/sbin/runuser','-u','sunhill','--','/usr/bin/env','-i',
                        'PATH=/usr/bin:/bin',f'PYTHONPATH={package / "app"}',
-                       '/usr/bin/python3','-m',module,*args],timeout=300)
+                       '/usr/bin/python3','-m',module,*args],timeout=3600 if module=='sunhill_nvr.upgrade_database' else 300)
 
     def fence(self) -> None:
         try:
@@ -187,13 +187,13 @@ class SystemAdapter:
     def backup(self,destination: Path) -> None:
         with tempfile.TemporaryDirectory(prefix='.db-backup-',dir=self.state) as name:
             temp=Path(name);os.chown(temp,self.uid,self.gid)
-            raw=temp/'backup.sqlite'
+            raw=temp/'backup.innodb.gz'
             self._as_service(self._old_release(),'sunhill_nvr.upgrade_database','--config',str(self.config_file),'backup',str(raw))
             _copy_private(raw,destination)
 
     def restore(self,source: Path) -> None:
         with tempfile.TemporaryDirectory(prefix='.db-restore-',dir=self.state) as name:
-            temp=Path(name);raw=temp/'backup.sqlite'
+            temp=Path(name);raw=temp/'backup.innodb.gz'
             _copy_private(source,raw,uid=self.uid,gid=self.gid)
             os.chown(temp,self.uid,self.gid)
             self._as_service(self._old_release(),'sunhill_nvr.upgrade_database','--config',str(self.config_file),'restore',str(raw))
@@ -202,13 +202,13 @@ class SystemAdapter:
         # Use the pinned manager, not the potentially older application, to
         # invalidate restored session tokens before any old writer starts.
         with tempfile.TemporaryDirectory(prefix='.db-restore-',dir=self.state) as name:
-            temp=Path(name);raw=temp/'backup.sqlite'
+            temp=Path(name);raw=temp/'backup.innodb.gz'
             _copy_private(source,raw,uid=self.uid,gid=self.gid)
             os.chown(temp,self.uid,self.gid)
             self._as_service(self.current.parent/'recovery','sunhill_nvr.upgrade_database','--config',str(self.config_file),'restore-retained',str(raw))
 
     def migrate(self,candidate: Path) -> None:
-        args=['--config',str(self.config_file),'migrate']
+        args=['--config',str(self.config_file),'validate-schema']
         journal=_read_journal(self.state)
         if journal and journal.get('system_backup'):
             backup=self.state/journal['system_backup']
@@ -227,7 +227,8 @@ class SystemAdapter:
         try:
             before=os.fstat(fd)
             if (not stat.S_ISREG(before.st_mode) or before.st_uid!=os.geteuid() or before.st_nlink!=1
-                or before.st_mode&0o022 or before.st_size>limit):raise ReleaseError('untrusted system configuration')
+                or before.st_mode&0o022 or before.st_size>limit):
+                raise ReleaseError(f'untrusted system configuration: {path.name} (mode={stat.S_IMODE(before.st_mode):04o}, uid={before.st_uid}, links={before.st_nlink}, size={before.st_size})')
             chunks=[];total=0
             while True:
                 chunk=os.read(fd,min(65536,limit-total+1))

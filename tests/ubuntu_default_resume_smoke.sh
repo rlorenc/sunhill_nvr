@@ -15,21 +15,29 @@ logs=$(mktemp -d "$RUNNER_TEMP/sunhill-default-${mode}.XXXXXXXX")
 root=/opt/sunhill-nvr
 # Do not print the disposable installation's setup token in CI logs.
 show_log() { sed '/One-time setup code/c\One-time setup code: [redacted]' "$1" >&2; }
-# Exercise the documented zero-argument installation, including local TLS.
+# Exercise the default-storage candidate installation, including local TLS.
 host=nvr.local
 if ! sudo bash install.sh </dev/null > "$logs/install.log" 2>&1; then show_log "$logs/install.log"; exit 1; fi
 [[ $(sudo readlink "$root/current") == "releases/$version" ]]
 [[ $(sudo stat -c %a "$root") == 755 ]]
 sudo -u sunhill test -w "$root/media/kamery"
-sudo -u sunhill test -r "$root/data/sunhill.sqlite"
+systemctl is-active --quiet mariadb.service
+systemctl is-enabled --quiet mariadb.service
     ! systemctl is-active --quiet sunhill-ftp.service
     [[ ! -e /etc/systemd/system/sunhill-ftp.service && ! -e /etc/systemd/system/sunhill-ftp-policy.service ]]
     sudo env PYTHONPATH="$root/current/app" /usr/bin/python3 -m sunhill_nvr.install_health "$host" --rtsp-only
-    sudo -u sunhill /usr/bin/python3 - "$root/data/sunhill.sqlite" <<'PYRTSP'
-import sqlite3,sys
-with sqlite3.connect(sys.argv[1]) as db:
-    assert db.execute("SELECT value FROM system_settings WHERE key='recording_transport'").fetchone()==('rtsp-only',)
-    assert not db.execute("SELECT name FROM sqlite_master WHERE name IN ('ftp_accounts','camera_ftp_accounts')").fetchall()
+    sudo -u sunhill env PYTHONPATH="$root/current/app" /usr/bin/python3 - <<'PYRTSP'
+import contextlib
+from pathlib import Path
+from sunhill_nvr import config,database
+cfg=config.load(Path('/opt/sunhill-nvr/config/config.json'))
+assert cfg.mariadb is not None, 'MariaDB was not selected'
+assert not cfg.database.exists(), 'state namespace must not contain a database file'
+assert not list(cfg.database.parent.glob('*.sqlite*')), 'unexpected legacy database file'
+with contextlib.closing(database.open_db(database.target(cfg))) as db:
+    assert db.dialect=='mariadb'
+    assert db.execute("SELECT value FROM system_settings WHERE `key`='recording_transport'").fetchone()==('rtsp-only',)
+    assert not db.execute("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('ftp_accounts','camera_ftp_accounts')").fetchall()
 PYRTSP
 # Check the port 80 vhost even when the Ubuntu welcome site is enabled.
 /usr/bin/python3 - "$host" <<'PYCODE'
@@ -82,10 +90,23 @@ assert request('/api/me')['role']=='admin'
 from datetime import datetime
 from zoneinfo import ZoneInfo
 assert request('/api/settings/database')['events']==0
+assert request('/api/settings/database')['engine']=='MariaDB'
 assert request('/api/events?date='+datetime.now(ZoneInfo('Europe/Warsaw')).date().isoformat())['events']==[]
 print('PASS: initial administrator created and authenticated via LAN')
 PYSETUP
     # Test local HTTPS with the CA installed by the default installer.
     sudo curl --fail --silent --show-error --max-time 10 --cacert "$root/config/tls/current/local-ca.pem" --resolve nvr.local:443:127.0.0.1 --noproxy '*' https://nvr.local/ >/dev/null
 fi
+# This checks real systemd dependency isolation on a fresh instance with no
+# cameras configured. The FFmpeg outage test is separate; not a 2-hour soak.
+recorder_pid=$(systemctl show -p MainPID --value sunhill-recorder.service)
+[[ "$recorder_pid" =~ ^[1-9][0-9]*$ ]]
+trap 'sudo systemctl start mariadb.service' EXIT
+sudo systemctl stop mariadb.service
+sleep 12
+systemctl is-active --quiet sunhill-recorder.service
+[[ $(systemctl show -p MainPID --value sunhill-recorder.service) == "$recorder_pid" ]]
+sudo systemctl start mariadb.service
+trap - EXIT
+sudo env PYTHONPATH="$root/current/app" /usr/bin/python3 -m sunhill_nvr.install_health "$host" --rtsp-only
 printf 'PASS: real Ubuntu default-storage %s for %s\n' "$mode" "$version"

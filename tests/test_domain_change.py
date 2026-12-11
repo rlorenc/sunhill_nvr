@@ -15,7 +15,7 @@ class DomainChangeTests(unittest.TestCase):
     self.inbox=base/'inbox';self.inbox.mkdir(mode=0o700)
     self.proxy=base/'nginx.conf';self.proxy.write_text('previous proxy\n')
     self.conf=base/'config.json'
-    self.conf.write_text(json.dumps({'hostname':'nvr.example.com','database':'/var/lib/sunhill/db.sqlite','archive':'/home/store/kamery','staging':'/home/store/staging','exports':'/home/store/exports','archive_lock':'/var/lib/sunhill/archive.lock','activity_socket':'/run/sunhill/activity.sock','control_state':'/opt/sunhill-nvr/control','timezone':'Europe/Warsaw','minimum_free':1,'free_buffer':1}))
+    self.conf.write_text(json.dumps({'mariadb':{'unix_socket':'/run/mysqld/mysqld.sock','database':'sunhill_test_unit','user':'sunhill_unit','password_file':'/etc/sunhill/mariadb.password'},'hostname':'nvr.example.com','database':'/var/lib/sunhill/db.sqlite','archive':'/home/store/kamery','staging':'/home/store/staging','exports':'/home/store/exports','archive_lock':'/var/lib/sunhill/archive.lock','activity_socket':'/run/sunhill/activity.sock','control_state':'/opt/sunhill-nvr/control','timezone':'Europe/Warsaw','minimum_free':1,'free_buffer':1}))
     self.commands=[]
     def runner(args,**kwargs):self.commands.append(args);return SimpleNamespace(returncode=0)
     self.adapter=SystemAdapter(self.conf,base/'current',self.state,base/'maintenance',os.geteuid(),os.getegid(),run=runner,nginx_file=self.proxy)

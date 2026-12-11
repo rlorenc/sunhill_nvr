@@ -1,13 +1,14 @@
 """Check configured ONVIF clocks without changing camera settings."""
 from __future__ import annotations
-import math,sqlite3,time
-from . import onvif_time,monitor
+from .mariadb_runtime import Connection
+import math,time
+from . import onvif_time,monitor,sql_dialect as sql
 
 def max_sample_age(camera_count: int) -> int:
     if type(camera_count) is not int or camera_count<0:raise ValueError('invalid camera count')
     return max(1800,1020+6*camera_count)
 
-def check(db: sqlite3.Connection, *, now: int | None=None, query=onvif_time.query, threshold: int=30, should_stop=lambda:False) -> None:
+def check(db: Connection, *, now: int | None=None, query=onvif_time.query, threshold: int=30, should_stop=lambda:False) -> None:
     fixed_now=now is not None
     now=int(time.time()) if now is None else now
     rows=db.execute('SELECT cameras.id,cameras.slug,camera_details.onvif_url,camera_details.onvif_username,camera_details.onvif_password,camera_details.onvif_auth FROM cameras JOIN camera_details ON cameras.id=camera_details.camera_id WHERE cameras.enabled=1 AND camera_details.onvif_url IS NOT NULL').fetchall()
@@ -25,7 +26,7 @@ def check(db: sqlite3.Connection, *, now: int | None=None, query=onvif_time.quer
         with db:
             # The camera can be edited, disabled or removed while the network
             # request is in flight. Do not publish stale health results.
-            db.execute('BEGIN IMMEDIATE')
+            sql.begin_write(db,'authorization')
             current=db.execute('SELECT cameras.slug,camera_details.onvif_url,camera_details.onvif_username,camera_details.onvif_password,camera_details.onvif_auth,camera_details.clock_checked FROM cameras JOIN camera_details ON cameras.id=camera_details.camera_id WHERE cameras.id=? AND cameras.enabled=1',(cid,)).fetchone()
             if not current or current[:5]!=(slug,url,username,password,auth):continue
             if failed:
@@ -33,7 +34,7 @@ def check(db: sqlite3.Connection, *, now: int | None=None, query=onvif_time.quer
             else:
                 db.execute('UPDATE camera_details SET clock_offset=?,clock_checked=?,clock_error=NULL WHERE camera_id=?',(offset,checked_at,cid))
             key='clock:'+str(cid);previous=db.execute('SELECT state FROM system_health WHERE name=?',(key,)).fetchone()
-            db.execute('INSERT INTO system_health(name,state,changed_at) VALUES (?,?,?) ON CONFLICT(name) DO UPDATE SET changed_at=CASE WHEN state<>excluded.state THEN excluded.changed_at ELSE changed_at END,state=excluded.state',(key,state,checked_at))
+            sql.system_health_set(db,key,state,checked_at)
             reconfirmed=bool(previous and previous[0]==state and state!='clock_ok' and not monitor.sample_fresh(current[5],checked_at,max_sample_age(len(rows))))
             if (not previous and state!='clock_ok') or (previous and previous[0]!=state) or reconfirmed:
                 # Recording timestamps use the public state clock_skew too.

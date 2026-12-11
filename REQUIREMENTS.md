@@ -1,5 +1,12 @@
 # Wymagania Sunhill NVR
 
+## 3.0.0 - decyzja użytkownika: wyłącznie natywna MariaDB
+
+Nowa instalacja od zera, bez migracji i bez plikowego silnika bazodanowego. 48 tabel InnoDB w `src/sunhill_nvr/schema.sql`, rewizja 1; `scripts/mariadb_install.py` tworzy pusty dedykowany schemat/konto, a `native_schema.py` kontroluje jego kompletność. Jedyny transport zapisu RTSP, zachowane MP4, indeksowanie, ochrona i rotacja, API backupu i HA, aktualizacje oraz rollback zgodnego schematu MariaDB. Nie importuje historycznej konfiguracji i metadanych 2.x. Brak zmian funkcji poza usunięciem poprzedniego backendu/konwersji i niezgodnych aktualizacji. Dotychczasowy status konserwacji WWW bez zmian (konsola). Wpisy 2.x poniżej są historią, nie instrukcją instalacji 3.0.0.
+
+Odbiór: kod kandydata, rzeczywiste CI/InnoDB 3.0.0 jeszcze nieuruchomione. Historyczny wynik 2.1.0 nie zalicza nowej wersji. Regresje zależne od usuniętego backendu zachowane w `tests/legacy_2x`, wyłączone jawnie z odbioru do czasu przeniesienia. Nie podnosimy żadnego z 80 statusów. [Instrukcja](docs/instalacja-3.0.0.md).
+
+
 ## 2.0.8 - decyzja użytkownika
 
 - Decyzja użytkownika: klasyfikacja kopii według pokrycia niezależnie dla każdej wymaganej kamery; pojedyncza luka wewnętrzna do 3 s i suma wszystkich luk do 1% żądanego zakresu (oba limity włącznie), bez tolerancji luk brzegowych lub nierozwiązanych transferów. Dla 240 s efektywny limit to 2,4 s. Zatwierdzono 3 s jako nadrzędny limit wobec niespójnych przykładów 1 i 2 s. Zachować pełne gaps, unikalne pokrycie, manifest, statusy REST/HA, wybór i oczekiwanie na segmenty, deduplikację i oryginalne MP4. Bez migracji bazy i zmian konfiguracji HA.

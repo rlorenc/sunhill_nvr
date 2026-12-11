@@ -90,7 +90,7 @@ class UpgradeSystemTests(unittest.TestCase):
             with self.subTest(crash_at=crash_at),tempfile.TemporaryDirectory() as tmp:
                 root=Path(tmp);adapter,_,units,proxy,calls,old_names,new_names=self.modern_fixture(root)
                 backup=adapter.state/('config-'+'a'*32);adapter.backup_system(root/'candidate',backup)
-                (adapter.state/'transaction.json').write_text(json.dumps({'old':'1.0.0','new':'1.1.0','phase':'migrating','backup':'backup-'+'b'*32+'.sqlite','system_backup':backup.name}))
+                (adapter.state/'transaction.json').write_text(json.dumps({'old':'1.0.0','new':'1.1.0','phase':'migrating','backup':'backup-'+'b'*32+'.innodb.gz','system_backup':backup.name}))
                 original=SystemAdapter._replace;count=[0]
                 def interrupted(path,data):
                     original(path,data);count[0]+=1
@@ -107,7 +107,7 @@ class UpgradeSystemTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);adapter,_,units,proxy,calls,old_names,new_names=self.modern_fixture(root)
             name='config-'+'a'*32;backup=adapter.state/name;backup.mkdir();(backup/'units.json').write_text('{')
-            journal={'old':'1.0.0','new':'1.1.0','phase':'stopping','backup':'backup-'+'b'*32+'.sqlite','system_backup':name}
+            journal={'old':'1.0.0','new':'1.1.0','phase':'stopping','backup':'backup-'+'b'*32+'.innodb.gz','system_backup':name}
             path=adapter.state/'transaction.json';path.write_text(json.dumps(journal))
             self.assertIn('sunhill-clock.service',adapter._runtime()['active'])
             journal['phase']='migrating';path.write_text(json.dumps(journal))
@@ -119,7 +119,7 @@ class UpgradeSystemTests(unittest.TestCase):
             with self.subTest(interruption=interruption),tempfile.TemporaryDirectory() as tmp:
                 root=Path(tmp);adapter,_,units,proxy,calls,old_names,new_names=self.modern_fixture(root)
                 backup=adapter.state/('config-'+'a'*32);adapter.backup_system(root/'candidate',backup)
-                (adapter.state/'transaction.json').write_text(json.dumps({'old':'1.0.0','new':'1.1.0','phase':'migrating','backup':'backup-'+'b'*32+'.sqlite','system_backup':backup.name}))
+                (adapter.state/'transaction.json').write_text(json.dumps({'old':'1.0.0','new':'1.1.0','phase':'migrating','backup':'backup-'+'b'*32+'.innodb.gz','system_backup':backup.name}))
                 run_original=adapter.run;unlink_original=Path.unlink;triggered=[False]
                 def run(args,**kwargs):
                     result=run_original(args,**kwargs)
@@ -234,7 +234,7 @@ class UpgradeSystemTests(unittest.TestCase):
             root=Path(tmp);state=root/'state';state.mkdir();versions=root/'releases';versions.mkdir()
             (versions/'1.0.0').mkdir();(versions/'1.1.0').mkdir()
             current=root/'current';current.symlink_to('releases/1.1.0')
-            (state/'transaction.json').write_text(json.dumps({'old':'1.0.0','new':'1.1.0','phase':'migrating','backup':'backup-'+'0'*32+'.sqlite'}))
+            (state/'transaction.json').write_text(json.dumps({'old':'1.0.0','new':'1.1.0','phase':'migrating','backup':'backup-'+'0'*32+'.innodb.gz'}))
             adapter=SystemAdapter(root/'config',current,state,root/'maintenance',1000,1000)
             self.assertEqual(adapter._old_release(),versions/'1.0.0')
     def test_backup_copy_refuses_symlinks_and_never_overwrites(self):

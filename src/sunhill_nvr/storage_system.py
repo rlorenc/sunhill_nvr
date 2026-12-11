@@ -99,7 +99,7 @@ class StorageSystem:
     def _db_copy(self, destination: Path, *, restore: bool=False) -> None:
         a=self.adapter
         with tempfile.TemporaryDirectory(prefix='.storage-db-',dir=a.state) as name:
-            temp=Path(name);raw=temp/'database.sqlite'
+            temp=Path(name);raw=temp/'database.innodb.gz'
             if restore:_copy_private(destination,raw,uid=a.uid,gid=a.gid)
             os.chown(temp,a.uid,a.gid)
             a._as_service(a.current.resolve(strict=True),'sunhill_nvr.upgrade_database','--config',str(a.config_file),'restore' if restore else 'backup',str(raw))
@@ -111,7 +111,7 @@ class StorageSystem:
         SystemAdapter._write_private(destination/'config.json',SystemAdapter._read_trusted(a.config_file))
         for name in names:SystemAdapter._write_private(directory/name,SystemAdapter._read_trusted(a.system_dir/name))
         SystemAdapter._write_private(destination/'units.json',json.dumps(names,separators=(',',':')).encode())
-        self._db_copy(destination/'database.sqlite')
+        self._db_copy(destination/'database.innodb.gz')
         SystemAdapter._write_private(destination/'complete',b'complete\n')
         for directory_path in (directory,destination):
             fd=os.open(directory_path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
@@ -162,7 +162,7 @@ class StorageSystem:
         if directory.is_symlink() or not directory.is_dir():raise ReleaseError('invalid storage backup')
         contents={name:SystemAdapter._read_trusted(directory/name) for name in names}
         previous=SystemAdapter._read_trusted(backup/'config.json')
-        self._replace_config(previous);self._db_copy(backup/'database.sqlite',restore=True)
+        self._replace_config(previous);self._db_copy(backup/'database.innodb.gz',restore=True)
         self._install_units(contents)
 
     def operations(self) -> Operations:

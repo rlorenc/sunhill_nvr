@@ -1,11 +1,11 @@
 """Monitor fixed Sunhill systemd services without running privileged commands."""
 from __future__ import annotations
+from .mariadb_runtime import Connection
 
-import sqlite3
 import subprocess
 import time
 from .upgrade_system import SERVICES
-from . import monitor
+from . import monitor,sql_dialect as sql
 
 
 class MonitorError(RuntimeError):pass
@@ -29,17 +29,17 @@ def query(*, run=subprocess.run, monotonic=time.monotonic, budget: float=15, rts
     return states
 
 
-def _monitor_status(db: sqlite3.Connection, available: bool, now: int) -> None:
+def _monitor_status(db: Connection, available: bool, now: int) -> None:
     state='monitor_ok' if available else 'monitor_error'
     with db:
-        db.execute('BEGIN IMMEDIATE')
+        sql.begin_write(db,'authorization')
         previous=db.execute("SELECT state FROM system_health WHERE name='service_monitor'").fetchone()
-        db.execute("INSERT INTO system_health(name,state,changed_at) VALUES('service_monitor',?,?) ON CONFLICT(name) DO UPDATE SET changed_at=CASE WHEN state<>excluded.state THEN excluded.changed_at ELSE changed_at END,state=excluded.state",(state,now))
+        sql.system_health_set(db,'service_monitor',state,now)
         if (not previous and not available) or (previous and previous[0]!=state):
             db.execute("INSERT INTO pending_notifications(camera_id,source,state,created_at) VALUES(NULL,'service_monitor',?,?)",(state,now))
 
 
-def check(db: sqlite3.Connection, *, now: int | None=None, inspect=None) -> None:
+def check(db: Connection, *, now: int | None=None, inspect=None) -> None:
     now=int(time.time()) if now is None else now
     expected=SERVICES
     try:
@@ -50,7 +50,7 @@ def check(db: sqlite3.Connection, *, now: int | None=None, inspect=None) -> None
         _monitor_status(db,False,now);return
     _monitor_status(db,True,now)
     with db:
-        db.execute('BEGIN IMMEDIATE')
+        sql.begin_write(db,'authorization')
         for name,raw in states.items():
             old=db.execute('SELECT state,failures,checked_at FROM service_health WHERE name=?',(name,)).fetchone()
             previous=old[0] if old else 'unknown';failures=old[1] if old else 0
@@ -64,7 +64,7 @@ def check(db: sqlite3.Connection, *, now: int | None=None, inspect=None) -> None
             # Keep its old timestamp so it eventually becomes unknown and a
             # subsequent confirmed failure can be reported again.
             checked_at=now if raw=='active' or (raw in ('inactive','failed') and state!='active') or not old else old[2]
-            db.execute('INSERT INTO service_health(name,state,failures,checked_at,changed_at) VALUES(?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET state=excluded.state,failures=excluded.failures,checked_at=excluded.checked_at,changed_at=CASE WHEN state<>excluded.state THEN excluded.changed_at ELSE changed_at END',(name,state,failures,checked_at,now))
+            sql.health_upsert(db,'service_health',('name','state','failures','checked_at','changed_at'),'name',(name,state,failures,checked_at,now))
             reconfirmed=bool(old and raw in ('inactive','failed') and state=='inactive' and previous=='inactive' and not monitor.sample_fresh(old[2],now,monitor.HEALTH_MAX_AGE))
             if (state!=previous and (state=='inactive' or (state=='active' and previous=='inactive'))) or reconfirmed:
                 db.execute('INSERT INTO pending_notifications(camera_id,source,state,created_at) VALUES(NULL,?,?,?)',(name,'service_up' if state=='active' else 'service_down',now))

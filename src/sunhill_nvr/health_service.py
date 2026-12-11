@@ -1,29 +1,29 @@
 """Persistent camera-recording health transitions and notification outbox."""
 from __future__ import annotations
+from .mariadb_runtime import Connection
 import json
-import sqlite3
 import secrets
 import time
 import math
-from . import monitor
+from . import monitor, archive_time, sql_dialect as sql
 
 DEFAULT_STALE_AFTER=900
 
-def stale_threshold(db: sqlite3.Connection) -> int:
-    row=db.execute("SELECT value FROM system_settings WHERE key='recording_stale_after'").fetchone()
+def stale_threshold(db: Connection) -> int:
+    row=db.execute("SELECT value FROM system_settings WHERE `key`='recording_stale_after'").fetchone()
     if not row:return DEFAULT_STALE_AFTER
     try:value=int(row[0])
     except (ValueError,TypeError) as exc:raise ValueError('invalid recording threshold') from exc
     if not 60<=value<=86400:raise ValueError('invalid recording threshold')
     return value
 
-def update(db: sqlite3.Connection, *, now: int | None = None, stale_after: int = 900) -> int:
+def update(db: Connection, *, now: int | None = None, stale_after: int = 900) -> int:
     now=int(time.time()) if now is None else now
     if stale_after<=0:raise ValueError('invalid stale threshold')
     changes=0
     with db:
-        db.execute('BEGIN IMMEDIATE')
-        rows=db.execute('SELECT cameras.id,cameras.slug,cameras.enabled,camera_details.record_mode,camera_details.recording_since,camera_health.state,camera_health.last_checked FROM cameras JOIN camera_details ON cameras.id=camera_details.camera_id LEFT JOIN camera_health ON cameras.id=camera_health.camera_id').fetchall()
+        sql.begin_write(db,'authorization')
+        rows=db.execute('SELECT cameras.id,cameras.slug,cameras.enabled,camera_details.record_mode,camera_details.recording_since,camera_health.state,camera_health.last_checked FROM cameras JOIN camera_details ON cameras.id=camera_details.camera_id LEFT JOIN camera_health ON cameras.id=camera_health.camera_id ORDER BY cameras.id').fetchall()
         from .recording_settings import segment_seconds
         duration_setting=segment_seconds(db)
         for cid,slug,enabled,mode,started,old,old_checked in rows:
@@ -40,22 +40,22 @@ def update(db: sqlite3.Connection, *, now: int | None = None, stale_after: int =
             # largest camera timestamp. Otherwise a single file dated in the
             # future masks recovery after the camera clock is corrected.
             # For legacy repeated hours retain the conservative later candidate.
-            row=db.execute("""SELECT CAST(strftime('%s',COALESCE(utc_second,utc_first)) AS INTEGER),duration
+            row=db.execute("""SELECT COALESCE(utc_second,utc_first),duration
                 FROM recordings WHERE camera=? AND utc_first IS NOT NULL
                 ORDER BY mtime_ns DESC,id DESC LIMIT 1""",(slug,)).fetchone()
             last=None
             if row and row[0] is not None:
                 try:
-                    duration=float(row[1]);end=float(row[0])+duration
+                    duration=float(row[1]);end=math.floor(archive_time.epoch(row[0]))+duration
                     if not math.isfinite(duration) or not 0<duration<=86400 or not math.isfinite(end) or not -62135596800<=end<=253402300799:
                         raise ValueError('invalid recording timestamp')
                     last=int(end)
-                except (ValueError,TypeError,OverflowError):pass
+                except (ValueError,TypeError,OverflowError,OSError):pass
             status=monitor.camera_status(enabled=bool(enabled) and mode!='none',reachable=None,last_recording=last,now=now,stale_after=effective_stale,started=started)
             try:previous=monitor.State(old) if old else None
             except ValueError:previous=None
             if old!=status.state.value:changes+=1
-            db.execute('INSERT INTO camera_health(camera_id,state,changed_at,last_checked) VALUES(?,?,?,?) ON CONFLICT(camera_id) DO UPDATE SET changed_at=CASE WHEN state<>excluded.state THEN excluded.changed_at ELSE changed_at END,state=excluded.state,last_checked=excluded.last_checked',(cid,status.state.value,now,now))
+            sql.health_upsert(db,'camera_health',('camera_id','state','changed_at','last_checked'),'camera_id',(cid,status.state.value,now,now))
             db.execute('UPDATE camera_details SET last_file_at=? WHERE camera_id=?',(last,cid))
             reconfirmed=(previous==status.state and status.state in (monitor.State.STALE,monitor.State.OFFLINE,monitor.State.CLOCK_SKEW)
                          and not monitor.sample_fresh(old_checked,now,monitor.HEALTH_MAX_AGE))
@@ -64,32 +64,33 @@ def update(db: sqlite3.Connection, *, now: int | None = None, stale_after: int =
     return changes
 
 
-def _delivery_state(db: sqlite3.Connection, state: str, settings: dict) -> None:
+def _delivery_state(db: Connection, state: str, settings: dict) -> None:
     if state not in ('ha_delivery_ok','ha_delivery_error'):raise ValueError('invalid delivery state')
     with db:
-        db.execute('BEGIN IMMEDIATE')
+        sql.begin_write(db,'authorization')
         if _settings(db)!=settings:return
-        db.execute("INSERT INTO system_health(name,state,changed_at) VALUES('ha_delivery',?,?) ON CONFLICT(name) DO UPDATE SET changed_at=CASE WHEN state<>excluded.state THEN excluded.changed_at ELSE changed_at END,state=excluded.state",(state,int(time.time())))
+        sql.system_health_set(db,'ha_delivery',state,int(time.time()))
 
-def _settings(db: sqlite3.Connection) -> dict:
-    return dict(db.execute("SELECT key,value FROM system_settings WHERE key IN ('ha_url','ha_token','ha_enabled','ha_generation')"))
+def _settings(db: Connection) -> dict:
+    return dict(db.execute("SELECT `key`,value FROM system_settings WHERE `key` IN ('ha_url','ha_token','ha_enabled','ha_generation')"))
 
-def invalidate_delivery(db: sqlite3.Connection) -> None:
+def invalidate_delivery(db: Connection) -> None:
     """Invalidate in-flight acknowledgements when another transaction clears events."""
     if not db.in_transaction:raise ValueError('transaction required')
-    db.execute("INSERT INTO system_settings(key,value) VALUES('ha_generation',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(secrets.token_hex(16),))
+    sql.lock_existing(db,'authorization')
+    sql.settings_set(db,'ha_generation',secrets.token_hex(16))
 
-def _finish_delivery(db: sqlite3.Connection, settings: dict, nid: int, *, failed: bool) -> bool:
+def _finish_delivery(db: Connection, settings: dict, nid: int, *, failed: bool) -> bool:
     # IDs may be reused after a disable/enable cycle clears the outbox. Never
     # acknowledge a replacement event after sending with old settings.
     with db:
-        db.execute('BEGIN IMMEDIATE')
+        sql.begin_write(db,'authorization')
         if _settings(db)!=settings:return False
         if failed:db.execute('UPDATE pending_notifications SET attempts=attempts+1 WHERE id=?',(nid,))
         else:db.execute('DELETE FROM pending_notifications WHERE id=?',(nid,))
     return True
 
-def enqueue_active_faults(db: sqlite3.Connection, *, now: int | None = None) -> None:
+def enqueue_active_faults(db: Connection, *, now: int | None = None) -> None:
     """Queue current faults when the integration is enabled, inside the caller's transaction."""
     if not db.in_transaction:raise ValueError('transaction required')
     from .stream_health import max_sample_age
@@ -108,15 +109,16 @@ def enqueue_active_faults(db: sqlite3.Connection, *, now: int | None = None) -> 
             WHERE c.enabled=1 AND h.state='unavailable' AND h.checked_at BETWEEN ? AND ? AND
             (g.name IS NULL OR (g.state='stream_service_ok' AND h.checked_at>=g.changed_at))""",(now-max_sample_age(camera_count),now+30)):
         faults.add((cid,slug,'offline',''))
-    for cid,slug,state in db.execute("""SELECT c.id,c.slug,h.state FROM cameras c
-            JOIN camera_details d ON d.camera_id=c.id JOIN system_health h ON h.name='clock:'||c.id
+    clock_name="CONCAT('clock:',c.id)"
+    for cid,slug,state in db.execute(f"""SELECT c.id,c.slug,h.state FROM cameras c
+            JOIN camera_details d ON d.camera_id=c.id JOIN system_health h ON h.name={clock_name}
             WHERE c.enabled=1 AND d.onvif_url IS NOT NULL AND h.state IN ('clock_skew','clock_unavailable')
             AND d.clock_checked BETWEEN ? AND ?""",(now-clock_sample_age(clock_count),now+30)):
         faults.add((cid,slug,state,'onvif'))
-    for cid,slug,state in db.execute("""SELECT c.id,c.slug,h.state FROM cameras c
+    recorder_names=','.join(f"CONCAT('{prefix}:',c.slug)" for prefix in ('recorder_corrupt','recorder_publish','recorder_staging','recorder_process','recorder_audio'))
+    for cid,slug,state in db.execute(f"""SELECT c.id,c.slug,h.state FROM cameras c
             JOIN camera_details d ON d.camera_id=c.id JOIN system_health h
-            ON h.name IN ('recorder_corrupt:'||c.slug,'recorder_publish:'||c.slug,
-                          'recorder_staging:'||c.slug,'recorder_process:'||c.slug,'recorder_audio:'||c.slug)
+            ON h.name IN ({recorder_names})
             WHERE c.enabled=1 AND d.record_mode<>'none' AND h.state IN
             ('recording_corrupt','recording_publish_error','recording_staging_error','recording_process_error','recording_audio_missing')"""):
         faults.add((cid,slug,state,''))
@@ -132,13 +134,13 @@ def enqueue_active_faults(db: sqlite3.Connection, *, now: int | None = None) -> 
     db.executemany('INSERT INTO pending_notifications(camera_id,source,state,created_at,origin) VALUES(?,?,?,?,?)',
                    [(cid,source,state,now,origin) for cid,source,state,origin in sorted(faults,key=lambda x:(x[1],x[2],x[0] or 0,x[3]))])
 
-def deliver(db: sqlite3.Connection, *, send=None, limit: int = 20, budget: float=20, monotonic=time.monotonic) -> int:
+def deliver(db: Connection, *, send=None, limit: int = 20, budget: float=20, monotonic=time.monotonic) -> int:
     """Deliver queued status changes. Failed delivery remains queued for retry."""
     from . import home_assistant
     settings=_settings(db)
     if settings.get('ha_enabled')!='1':
         with db:
-            db.execute('BEGIN IMMEDIATE')
+            sql.begin_write(db,'authorization')
             settings=_settings(db)
             if settings.get('ha_enabled')!='1':
                 db.execute('DELETE FROM pending_notifications')
@@ -185,38 +187,38 @@ def deliver(db: sqlite3.Connection, *, send=None, limit: int = 20, budget: float
     return delivered
 
 
-def update_storage(db: sqlite3.Connection, free_bytes: int, minimum: int, *, now: int | None = None) -> bool:
+def update_storage(db: Connection, free_bytes: int, minimum: int, *, now: int | None = None) -> bool:
     if type(free_bytes) is not int or type(minimum) is not int or free_bytes<0 or minimum<0:raise ValueError('invalid space')
     now=int(time.time()) if now is None else now
     state='disk_low' if free_bytes<minimum else 'disk_ok'
     with db:
-        db.execute('BEGIN IMMEDIATE')
+        sql.begin_write(db,'authorization')
         previous=db.execute("SELECT state FROM system_health WHERE name='storage'").fetchone()
-        db.execute("INSERT INTO system_health(name,state,changed_at) VALUES('storage',?,?) ON CONFLICT(name) DO UPDATE SET changed_at=CASE WHEN state<>excluded.state THEN excluded.changed_at ELSE changed_at END,state=excluded.state",(state,now))
+        sql.system_health_set(db,'storage',state,now)
         if (not previous and state=='disk_low') or (previous and previous[0]!=state):
             db.execute("INSERT INTO pending_notifications(camera_id,source,state,created_at) VALUES(NULL,'storage',?,?)",(state,now))
     return state=='disk_low'
 
 
-def storage_unavailable(db: sqlite3.Connection, *, now: int | None = None) -> None:
+def storage_unavailable(db: Connection, *, now: int | None = None) -> None:
     now=int(time.time()) if now is None else now
     with db:
-        db.execute('BEGIN IMMEDIATE')
+        sql.begin_write(db,'authorization')
         previous=db.execute("SELECT state FROM system_health WHERE name='storage'").fetchone()
-        db.execute("INSERT INTO system_health(name,state,changed_at) VALUES('storage','disk_unavailable',?) ON CONFLICT(name) DO UPDATE SET changed_at=CASE WHEN state<>excluded.state THEN excluded.changed_at ELSE changed_at END,state=excluded.state",(now,))
+        sql.system_health_set(db,'storage','disk_unavailable',now)
         if not previous or previous[0]!='disk_unavailable':
             db.execute("INSERT INTO pending_notifications(camera_id,source,state,created_at) VALUES(NULL,'storage','disk_unavailable',?)",(now,))
 
 
-def rotation_state(db: sqlite3.Connection,state: str, *, now: int | None=None) -> None:
+def rotation_state(db: Connection,state: str, *, now: int | None=None) -> None:
     if state not in ('rotation_blocked','rotation_error','rotation_ok'):raise ValueError('invalid rotation state')
     now=int(time.time()) if now is None else now
     def update():
         previous=db.execute("SELECT state FROM system_health WHERE name='rotation'").fetchone()
-        db.execute("INSERT INTO system_health(name,state,changed_at) VALUES('rotation',?,?) ON CONFLICT(name) DO UPDATE SET changed_at=CASE WHEN state<>excluded.state THEN excluded.changed_at ELSE changed_at END,state=excluded.state",(state,now))
+        sql.system_health_set(db,'rotation',state,now)
         if (not previous and state!='rotation_ok') or (previous and previous[0]!=state):
             db.execute("INSERT INTO pending_notifications(camera_id,source,state,created_at) VALUES(NULL,'rotation',?,?)",(state,now))
     if db.in_transaction:
-        update();return
+        sql.lock_existing(db,'authorization');update();return
     with db:
-        db.execute('BEGIN IMMEDIATE');update()
+        sql.begin_write(db,'authorization');update()

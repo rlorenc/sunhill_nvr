@@ -1,4 +1,4 @@
-import hashlib,json,os,sqlite3,tempfile,unittest
+import hashlib,json,os,tempfile,unittest
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
@@ -57,7 +57,7 @@ class RestoreTests(unittest.TestCase):
         self.crash=False;self.assertTrue(recover(self.versions,self.current,self.state,self.operations()));self.assertEqual(self.db.read_text(),'1');self.assertEqual(self.current.resolve().name,'1.0.1');self.assertEqual(len(history.read(self.state)),1)
     def test_expiry_and_rejection(self):
         for i in range(1,8):self.upgrade(f'1.0.{i}')
-        self.assertEqual(len(history.read(self.state)),5);self.assertEqual(len(list(self.state.glob('backup-*.sqlite'))),5)
+        self.assertEqual(len(history.read(self.state)),5);self.assertEqual(len(list(self.state.glob('backup-*.innodb.gz'))),5)
         with self.assertRaisesRegex(ReleaseError,'no retained'):self.manual('1.0.0')
         self.config.write_text('{"changed":true}')
         with self.assertRaisesRegex(ReleaseError,'configuration changed'):self.manual()
@@ -71,7 +71,7 @@ class RestoreTests(unittest.TestCase):
         def crash(journal):
             self.adapter.retain_rollback(journal);raise KeyboardInterrupt()
         with self.assertRaises(KeyboardInterrupt):activate(self.versions,self.current,self.state,'1.0.1',replace(ops,retain=crash))
-        self.assertTrue(recover(self.versions,self.current,self.state,ops));self.assertEqual(len(history.read(self.state)),1);self.assertEqual(len(list(self.state.glob('backup-*.sqlite'))),1);self.assertFalse(self.fenced)
+        self.assertTrue(recover(self.versions,self.current,self.state,ops));self.assertEqual(len(history.read(self.state)),1);self.assertEqual(len(list(self.state.glob('backup-*.innodb.gz'))),1);self.assertFalse(self.fenced)
     def test_request_requires_exact_retained_id_and_one_pending(self):
         self.upgrade('1.0.1');inbox=self.root/'inbox';inbox.mkdir(mode=0o700);row=history.read(self.state)[0]
         with self.assertRaises(ReleaseError):history.submit(inbox,self.state,'0'*32,'1.0.1',1)

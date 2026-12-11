@@ -1,7 +1,7 @@
 """Crash-recoverable release activation coordinator.
 
 All paths passed here must be owned and writable only by the administrator.
-Service management and SQLite backup/migration are supplied by the privileged
+Service management and native InnoDB backup/schema validation are supplied by the privileged
 adapter; this module does not expose a privileged interface to web requests.
 """
 from __future__ import annotations
@@ -106,7 +106,7 @@ def _read_journal(state: Path) -> dict | None:
         or not all(isinstance(value.get(k),str) for k in value)
         or not VERSION.fullmatch(value['old']) or not VERSION.fullmatch(value['new'])
         or value['phase'] not in ('stopping','backed_up','migrating','committed','rolled_back')
-        or not re.fullmatch(r'backup-[0-9a-f]{32}\.sqlite',value['backup'])
+        or not re.fullmatch(r'backup-[0-9a-f]{32}\.innodb\.gz',value['backup'])
         or ('request_id' in value and not re.fullmatch(r'[0-9a-f]{32}',value['request_id']))
         or ('system_backup' in value and not re.fullmatch(r'config-[0-9a-f]{32}',value['system_backup']))):
         raise ReleaseError('invalid upgrade journal')
@@ -255,7 +255,7 @@ def activate(versions: Path, current: Path, state: Path, version: str, ops: Oper
             ops.fence();ops.stop();ops.assert_stopped()
             preserved=state/('superseded-'+secrets.token_hex(16)+'.json')
             os.rename(state/'transaction.json',preserved);_sync_dir(state)
-        backup=state/('backup-'+secrets.token_hex(16)+'.sqlite')
+        backup=state/('backup-'+secrets.token_hex(16)+'.innodb.gz')
         journal={'old':old,'new':version,'phase':'stopping','backup':backup.name}
         system_backup=state/('config-'+secrets.token_hex(16)) if all(has_system) else None
         if system_backup is not None:journal['system_backup']=system_backup.name

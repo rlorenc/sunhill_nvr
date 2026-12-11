@@ -1,10 +1,11 @@
 """Plan and execute a queued archive export with source locks and permissions."""
 from __future__ import annotations
+from .mariadb_runtime import Connection
 import os
 import fcntl
 import tempfile
 import secrets
-import sqlite3
+from . import database
 import stat
 import re
 import time
@@ -12,7 +13,7 @@ import math
 from datetime import datetime,timezone,timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
-from . import jobs,security,fd_mount
+from . import jobs,security,fd_mount,sql_dialect as sql
 from .export_plan import Clip,Gap,Slice,create_plan
 from .files import acquire_shared,open_confined,recorded_identity
 from .media import Cut,export,export_many,probe,MediaError
@@ -64,7 +65,7 @@ def _cleanup_interrupted_output(rootfd: int, root: Path, name: str, info, names,
         return True
     return False
 
-def cleanup_stale_temporary(db: sqlite3.Connection, export_root: Path, *, active, now: float | None=None, min_age: int=86400) -> int:
+def cleanup_stale_temporary(db: Connection, export_root: Path, *, active, now: float | None=None, min_age: int=86400) -> int:
     """Remove only abandoned application-owned temporary files, never completed exports."""
     if min_age<86400 or export_root.is_symlink() or not export_root.is_dir():raise ValueError('invalid cleanup parameters')
     now=time.time() if now is None else now
@@ -73,7 +74,7 @@ def cleanup_stale_temporary(db: sqlite3.Connection, export_root: Path, *, active
     try:
         mount=fd_mount.identity(rootfd)
         device=mount[0]
-        db.execute('BEGIN IMMEDIATE')
+        sql.begin_write(db,'export')
         try:
             # Serialize against job claims; a running job might still be writing.
             if db.execute("SELECT 1 FROM export_jobs WHERE status='running' LIMIT 1").fetchone():
@@ -181,7 +182,7 @@ def parse_local(value: str, timezone_name: str, fold=None) -> datetime:
     except (ValueError,OverflowError) as exc:raise ValueError('invalid or ambiguous local time') from exc
 
 
-def plan(db: sqlite3.Connection, camera_id: int, start: datetime, end: datetime):
+def plan(db: Connection, camera_id: int, start: datetime, end: datetime):
     if start.utcoffset() is None or end.utcoffset() is None:
         raise ValueError('invalid export range')
     start=start.astimezone(timezone.utc);end=end.astimezone(timezone.utc)
@@ -241,7 +242,7 @@ def montage_plan(db,request):
         segments.extend(result.segments);gaps.extend(result.gaps);metadata.update(meta)
     return ExportPlan(tuple(segments),tuple(gaps)),metadata
 
-def run_one(db: sqlite3.Connection, archive_root: Path, export_root: Path, *,
+def run_one(db: Connection, archive_root: Path, export_root: Path, *,
             archive_lock: Path, minimum_free: int=10_000_000_000, free=None, mount_guard=None) -> int | None:
     """Process one export while retaining a shared archive lock and bounded FDs.
 
@@ -343,6 +344,11 @@ def run_one(db: sqlite3.Connection, archive_root: Path, export_root: Path, *,
             output.unlink(missing_ok=True);published=False;raise ExportError('job lease expired')
         return job.id
     except Exception as error:
+        if database.is_transient(error):
+            # Completion commit may have succeeded before disconnect. Never
+            # delete a published file on an unknown database outcome. The
+            # durable job/lease and ordinary cleanup reconcile it later.
+            raise
         if output is not None and published:output.unlink(missing_ok=True)
         if failure_reason[0]=='generic':
             if isinstance(error,AmbiguousRecordingError):failure_reason[0]='ambiguous_time'
@@ -350,7 +356,7 @@ def run_one(db: sqlite3.Connection, archive_root: Path, export_root: Path, *,
             elif isinstance(error,MediaError):failure_reason[0]='media'
             try:
                 if jobs.cancel_requested(db,job.id):failure_reason[0]='cancelled'
-            except sqlite3.Error:
+            except database.DB_ERRORS:
                 pass
         jobs.fail(db,job,reason=failure_reason[0])
         return job.id

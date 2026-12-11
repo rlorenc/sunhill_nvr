@@ -4,7 +4,7 @@ from sys import path
 path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
 from sunhill_nvr.config import parse
 class ConfigTests(unittest.TestCase):
- def good(self):return {'hostname':'nvr.example.com','database':'/var/lib/sunhill/data.sqlite','archive':'/home/store/kamery','staging':'/home/store/staging','activity_socket':'/run/sunhill/activity.sock','control_state':'/opt/sunhill-nvr/control','exports':'/var/lib/sunhill/exports','archive_lock':'/var/lib/sunhill/archive.lock','timezone':'Europe/Warsaw','minimum_free':10_000_000_000,'free_buffer':5_000_000_000}
+ def good(self):return {'mariadb':{'unix_socket':'/run/mysqld/mysqld.sock','database':'sunhill_test_unit','user':'sunhill_unit','password_file':'/etc/sunhill/mariadb.password'},'hostname':'nvr.example.com','database':'/var/lib/sunhill/data.sqlite','archive':'/home/store/kamery','staging':'/home/store/staging','activity_socket':'/run/sunhill/activity.sock','control_state':'/opt/sunhill-nvr/control','exports':'/var/lib/sunhill/exports','archive_lock':'/var/lib/sunhill/archive.lock','timezone':'Europe/Warsaw','minimum_free':10_000_000_000,'free_buffer':5_000_000_000}
  def test_valid(self):
     c=parse(self.good());self.assertEqual(c.origin,'https://nvr.example.com');self.assertEqual(c.minimum_free,10_000_000_000)
  def test_hostname_is_normalized_for_browser_origins(self):

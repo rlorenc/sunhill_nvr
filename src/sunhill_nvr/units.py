@@ -26,12 +26,13 @@ def worker(name: str, command: str, config: Config, *, write_paths: tuple[Path,.
         if parent.parent!=Path('/run') or not parent.name or not parent.name.replace('-','').replace('_','').isalnum():
             raise ValueError('activity socket must be in a named /run directory')
         runtime=f'RuntimeDirectory={parent.name}\nRuntimeDirectoryMode=0750\n'
+    db_order='After=mariadb.service\nWants=mariadb.service\n' if name not in ('activity','go2rtc','recorder') else ''
     return f'''[Unit]
 Description=Sunhill NVR {name}
 Requires=sunhill-upgrade-recover.service
 After=network-online.target sunhill-upgrade-recover.service
 Wants=network-online.target
-
+{db_order}
 [Service]
 Type=simple
 User={user}
@@ -61,7 +62,7 @@ def render(config: Config, *, rtsp_only: bool=True) -> dict[str,str]:
     if recorder_root==Path('/'):raise ValueError('archive and staging need a common non-root directory')
     units={}
     for name,command,paths in [
-        ('web','/usr/bin/gunicorn --config /opt/sunhill-nvr/current/app/sunhill_nvr/gunicorn_settings.py sunhill_nvr.wsgi:application',(state,lock)),
+        ('web','/usr/bin/gunicorn --config /opt/sunhill-nvr/current/app/sunhill_nvr/gunicorn_settings.py sunhill_nvr.wsgi:application',(state,lock,config.exports)),
         ('media','/usr/bin/gunicorn --config /opt/sunhill-nvr/current/app/sunhill_nvr/gunicorn_settings.py sunhill_nvr.wsgi:application',(state,lock)),
         ('live-proxy','/usr/bin/python3 -m sunhill_nvr.live_proxy',(state,)),
         ('export',py+' export-worker',(state,lock,config.exports)),
@@ -87,11 +88,14 @@ def render(config: Config, *, rtsp_only: bool=True) -> dict[str,str]:
     units['sunhill-controller.service']=controller.replace('Type=simple','Type=oneshot').replace('Restart=on-failure\nRestartSec=5\n','')
     units['sunhill-controller.timer']='''[Unit]\nDescription=Refresh Sunhill camera configuration\nRequires=sunhill-upgrade-recover.service\nAfter=sunhill-upgrade-recover.service\n\n[Timer]\nOnBootSec=10s\nOnUnitActiveSec=15s\nUnit=sunhill-controller.service\n\n[Install]\nWantedBy=timers.target\n'''
     recovery_command='/usr/bin/python3 -m sunhill_nvr.upgrade_admin'
+    recovery_db_order='Wants=mariadb.service\nAfter=mariadb.service\n'
+    recovery_timeout='TimeoutStartSec=10800\n'
+    apply_timeout=10800
     protected_paths=' '.join(systemd_path(p) for p in (Path('/opt/sunhill-nvr'),Path('/opt/sunhill-nvr/config'),Path('/etc/systemd/system'),Path('/etc/nginx/conf.d'),config.control_state,config.database.parent))
     units['sunhill-upgrade-recover.service']=f'''[Unit]
 Description=Recover interrupted Sunhill updates before starting services
 Before=nginx.service sunhill-web.service sunhill-activity.service sunhill-controller.service sunhill-controller.timer
-
+{recovery_db_order}
 [Service]
 Type=oneshot
 RemainAfterExit=yes
@@ -101,7 +105,7 @@ Environment="PYTHONPATH=/opt/sunhill-nvr/recovery/app"
 Environment="PYTHONDONTWRITEBYTECODE=1"
 UMask=0077
 ExecStart={recovery_command} recover-offline
-NoNewPrivileges=true
+{recovery_timeout}NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
 ProtectHome=false
@@ -144,7 +148,7 @@ Environment="PYTHONPATH=/opt/sunhill-nvr/recovery/app"
 Environment="PYTHONDONTWRITEBYTECODE=1"
 UMask=0077
 ExecStart={recovery_command} process-inbox
-TimeoutStartSec=1800
+TimeoutStartSec={apply_timeout}
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full

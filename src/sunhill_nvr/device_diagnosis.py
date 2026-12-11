@@ -2,6 +2,7 @@
 Unknown capability is not advertised. Control values are refreshed before writes.
 """
 import hashlib
+from . import sql_dialect as sql
 import json
 import time
 import http.client
@@ -48,14 +49,14 @@ def merge_state(data,previous):
 
 
 def store(db,cid,row,data,now):
-    db.execute('INSERT INTO camera_diagnosis VALUES(?,?,?,?) ON CONFLICT(camera_id) DO UPDATE SET fingerprint=excluded.fingerprint,checked=excluded.checked,result_json=excluded.result_json',(cid,fingerprint(row),now,json.dumps(data,separators=(',',':'))))
+    sql.upsert(db,'camera_diagnosis',('camera_id','fingerprint','checked','result_json'),('camera_id',),('fingerprint','checked','result_json'),(cid,fingerprint(row),now,json.dumps(data,separators=(',',':'))))
 
 
 _ANY=object()
 def persist(db,cid,row,data,now=None,*,expected=_ANY):
     now=int(time.time()) if now is None else now
     with db:
-        db.execute('BEGIN IMMEDIATE')
+        if not sql.begin_camera_write(db,cid):return False
         if db.execute(TARGET_SQL,(cid,)).fetchone()!=row:return False
         if expected is not _ANY and snapshot(db,cid)!=expected:return False
         from . import native_capabilities
@@ -67,6 +68,7 @@ def persist(db,cid,row,data,now=None,*,expected=_ANY):
 
 def update_control(db,cid,row,diagnosis,control,value,observed=None):
     # Caller owns the transaction. Do not erase capabilities or discovery date.
+    if not sql.lock_camera(db,cid):return False
     if db.execute(TARGET_SQL,(cid,)).fetchone()!=row:return False
     saved=snapshot(db,cid);data=cached(db,cid,row) or diagnosis
     controls=data.setdefault('controls',{})

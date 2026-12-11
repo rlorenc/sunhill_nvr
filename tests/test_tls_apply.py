@@ -12,7 +12,7 @@ class TLSApplyTests(unittest.TestCase):
     self.tmp=tempfile.TemporaryDirectory();base=Path(self.tmp.name)
     self.state=base/'state';self.state.mkdir();self.root=base/'tls';self.root.mkdir();(self.root/'versions').mkdir()
     self.proxy=base/'nginx.conf';self.proxy.write_text('old proxy\n');self.conf=base/'config.json'
-    self.conf.write_text(json.dumps({'hostname':'nvr.example.com','database':'/var/lib/sunhill/db.sqlite','archive':'/home/store/kamery','staging':'/home/store/staging','exports':'/home/store/exports','archive_lock':'/var/lib/sunhill/archive.lock','activity_socket':'/run/sunhill/activity.sock','control_state':'/opt/sunhill-nvr/control','timezone':'Europe/Warsaw','minimum_free':1,'free_buffer':1}))
+    self.conf.write_text(json.dumps({'mariadb':{'unix_socket':'/run/mysqld/mysqld.sock','database':'sunhill_test_unit','user':'sunhill_unit','password_file':'/etc/sunhill/mariadb.password'},'hostname':'nvr.example.com','database':'/var/lib/sunhill/db.sqlite','archive':'/home/store/kamery','staging':'/home/store/staging','exports':'/home/store/exports','archive_lock':'/var/lib/sunhill/archive.lock','activity_socket':'/run/sunhill/activity.sock','control_state':'/opt/sunhill-nvr/control','timezone':'Europe/Warsaw','minimum_free':1,'free_buffer':1}))
     self.commands=[]
     def runner(args,**kwargs):self.commands.append(args);return SimpleNamespace(returncode=0)
     self.adapter=SystemAdapter(self.conf,base/'current',self.state,base/'maintenance',os.getuid(),os.getgid(),run=runner,nginx_file=self.proxy)

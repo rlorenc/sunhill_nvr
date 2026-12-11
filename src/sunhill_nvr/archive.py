@@ -1,8 +1,8 @@
 """Index finished camera recordings without changing their paths or contents."""
 from __future__ import annotations
+from .mariadb_runtime import Connection
 import math
 import os
-import sqlite3
 import stat
 import time
 import contextlib
@@ -16,42 +16,24 @@ from itertools import islice
 from .files import open_confined
 from .timeline import utc_candidates
 from .archive_time import index_duration
+from . import sql_dialect as sql
 
-SCHEMA='''
-CREATE TABLE IF NOT EXISTS recordings (
- id INTEGER PRIMARY KEY, relative_path TEXT NOT NULL UNIQUE, camera TEXT NOT NULL,
- local_time TEXT NOT NULL, utc_first TEXT, utc_second TEXT, duration REAL NOT NULL,
- file_size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, generation INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_recordings_camera_local ON recordings(camera,local_time);
-CREATE INDEX IF NOT EXISTS idx_recordings_camera_utc_first ON recordings(camera,utc_first);
-CREATE INDEX IF NOT EXISTS idx_recordings_camera_utc_second ON recordings(camera,utc_second);
-CREATE INDEX IF NOT EXISTS idx_recordings_camera_mtime ON recordings(camera,mtime_ns DESC,id DESC);
-CREATE INDEX IF NOT EXISTS idx_recordings_local_time ON recordings(local_time);
-CREATE TABLE IF NOT EXISTS recording_identity (
- relative_path TEXT PRIMARY KEY REFERENCES recordings(relative_path) ON DELETE CASCADE,
- device TEXT NOT NULL, inode TEXT NOT NULL, ctime_ns TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS recording_stream_info (
- relative_path TEXT PRIMARY KEY REFERENCES recordings(relative_path) ON DELETE CASCADE,
- has_audio INTEGER NOT NULL CHECK(has_audio IN (0,1))
-);
-CREATE TABLE IF NOT EXISTS archive_scan_state (id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER NOT NULL);
-INSERT OR IGNORE INTO archive_scan_state(id,generation) VALUES (1,0);
-CREATE TABLE IF NOT EXISTS archive_recording_sequence (
- id INTEGER PRIMARY KEY CHECK(id=1), highwater INTEGER NOT NULL CHECK(highwater>=0)
-);
-INSERT OR IGNORE INTO archive_recording_sequence(id,highwater) SELECT 1,COALESCE(MAX(id),0) FROM recordings;
--- Keep the high-water mark even when rotation or a storage switch removes
--- the last indexed recording. Existing IDs and table layout remain intact.
-CREATE TRIGGER IF NOT EXISTS archive_recording_sequence_insert AFTER INSERT ON recordings
-BEGIN
- UPDATE archive_recording_sequence SET highwater=MAX(highwater,NEW.id) WHERE id=1;
-END;
-'''
+def store_recording(db, rid, values, exists):
+    """Called under archive write serialization; never overwrite another ID.
 
-def initialize(db: sqlite3.Connection) -> None:
-    db.executescript(SCHEMA);db.commit()
+    Update by both ID and relative path. Avoid MySQL's ambiguous conflict
+    selection when both the primary key and relative path are unique.
+    """
+    if exists:
+        changed=db.execute("UPDATE recordings SET camera=?,local_time=?,utc_first=?,utc_second=?,duration=?,file_size=?,mtime_ns=?,generation=? WHERE id=? AND relative_path=?",(*values[1:],rid,values[0])).rowcount
+        if changed!=1:raise RuntimeError('recording identity changed')
+    else:
+        db.execute("INSERT INTO recordings(id,relative_path,camera,local_time,utc_first,utc_second,duration,file_size,mtime_ns,generation) VALUES(?,?,?,?,?,?,?,?,?,?)",(rid,*values))
+        # the high-water mark is persisted transactionally. Keep the same
+        # monotonic invariant in the MariaDB transaction without a trigger.
+        if db.execute('UPDATE archive_recording_sequence SET highwater=GREATEST(highwater,?) WHERE id=1',(rid,)).rowcount!=1:
+            raise RuntimeError('recording sequence missing')
+
 
 @dataclass(frozen=True)
 class ScanReport:
@@ -65,12 +47,12 @@ class ScanReport:
     empty_removed: int = 0
     empty_deferred: int = 0
 
-def refresh(db: sqlite3.Connection, root: Path, timezone_name: str, *,
+def refresh(db: Connection, root: Path, timezone_name: str, *,
             inspect_duration: Callable[[Path], float | dict], is_open: Callable[[Path], bool],
             mount_check: Callable[[], bool], min_age_seconds: int = 900,
             now: float | None = None, dates: set | None = None,
             on_verified: Callable[[Path,os.stat_result],None] | None = None,
-            on_persist: Callable[[sqlite3.Connection],None] | None = None,
+            on_persist: Callable[[Connection],None] | None = None,
             commit_guard=None, is_open_batch=None, should_stop=lambda:False,
             progress=None, camera=None, batch_size: int=64, remove_empty=None) -> ScanReport:
     """Stream bounded batches; commit verified records before traversing more.
@@ -94,13 +76,13 @@ def refresh(db: sqlite3.Connection, root: Path, timezone_name: str, *,
         nonlocal gen,accepted,failed,unchanged_count
         if not mount_check():raise RuntimeError('archive mount changed during scan')
         with (commit_guard() if commit_guard is not None else contextlib.nullcontext()):
-            db.execute('BEGIN IMMEDIATE')
+            sql.begin_write(db,'archive')
             try:
                 if not mount_check():raise RuntimeError('archive mount changed during reconciliation')
                 if gen is None:
                     gen=db.execute('SELECT generation FROM archive_scan_state WHERE id=1').fetchone()[0]+1
                     db.execute('UPDATE archive_scan_state SET generation=? WHERE id=1',(gen,))
-                highwater=db.execute('SELECT MAX(highwater,(SELECT COALESCE(MAX(id),0) FROM recordings)) FROM archive_recording_sequence WHERE id=1').fetchone()[0]
+                highwater=db.execute('SELECT GREATEST(highwater,(SELECT COALESCE(MAX(id),0) FROM recordings)) FROM archive_recording_sequence WHERE id=1').fetchone()[0]
                 for item in items:
                     try:
                         verified_info=(root/item[0]).lstat()
@@ -114,12 +96,8 @@ def refresh(db: sqlite3.Connection, root: Path, timezone_name: str, *,
                         if highwater>=9_999_999_999_999:raise RuntimeError('recording identity limit reached')
                         highwater+=1
                     rid=existing_id[0] if existing_id else highwater
-                    db.execute('''INSERT INTO recordings(id,relative_path,camera,local_time,utc_first,utc_second,duration,file_size,mtime_ns,generation)
-                        VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(relative_path) DO UPDATE SET camera=excluded.camera,
-                        local_time=excluded.local_time,utc_first=excluded.utc_first,utc_second=excluded.utc_second,
-                        duration=excluded.duration,file_size=excluded.file_size,mtime_ns=excluded.mtime_ns,generation=excluded.generation''',(rid,*item[:8],gen))
-                    db.execute('''INSERT INTO recording_identity(relative_path,device,inode,ctime_ns) VALUES (?,?,?,?)
-                        ON CONFLICT(relative_path) DO UPDATE SET device=excluded.device,inode=excluded.inode,ctime_ns=excluded.ctime_ns''',(item[0],item[8],item[9],item[10]))
+                    store_recording(db,rid,(*item[:8],gen),existing_id is not None)
+                    sql.upsert(db,'recording_identity',('relative_path','device','inode','ctime_ns'),('relative_path',),('device','inode','ctime_ns'),(item[0],item[8],item[9],item[10]))
                     if on_verified is not None and item[11]:on_verified(root/item[0],verified_info)
                     accepted+=1
                     if not item[11]:unchanged_count+=1
@@ -186,7 +164,7 @@ def refresh(db: sqlite3.Connection, root: Path, timezone_name: str, *,
         last=0
         while not should_stop():
             with (commit_guard() if commit_guard is not None else contextlib.nullcontext()):
-                db.execute('BEGIN IMMEDIATE')
+                sql.begin_write(db,'archive')
                 try:
                     if not mount_check():raise RuntimeError('archive mount changed during reconciliation')
                     stale=db.execute('SELECT id,relative_path FROM recordings WHERE generation<>? AND id>? ORDER BY id LIMIT ?',(gen,last,batch_size)).fetchall()
@@ -205,7 +183,7 @@ def refresh(db: sqlite3.Connection, root: Path, timezone_name: str, *,
     return report(should_stop())
 
 
-def index_published(db: sqlite3.Connection, root: Path, path: Path, timezone_name: str,
+def index_published(db: Connection, root: Path, path: Path, timezone_name: str,
                     signature: tuple[int,int,int,int], inspection: dict, *, mount_check) -> None:
     """Index only a supervisor-verified, already atomically published RTSP file.
 
@@ -224,20 +202,18 @@ def index_published(db: sqlite3.Connection, root: Path, path: Path, timezone_nam
         times=(recording.utc_timestamp,) if recording.utc_timestamp is not None else utc_candidates(recording.timestamp,zone)
         duration=index_duration(relative,times[0].isoformat() if times else None,times[1].isoformat() if len(times)>1 else None,info.st_mtime_ns,inspection)
         local=recording.utc_timestamp.astimezone(zone).replace(tzinfo=None) if recording.utc_timestamp is not None else recording.timestamp
-        db.execute('BEGIN IMMEDIATE')
+        sql.begin_write(db,'archive')
         try:
             if not mount_check():raise RuntimeError('archive mount changed')
             final=path.lstat()
             if (final.st_dev,final.st_ino,final.st_size,final.st_mtime_ns,final.st_ctime_ns,final.st_nlink)!=(info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns,1):raise ValueError('published recording changed')
             gen=db.execute('SELECT generation FROM archive_scan_state WHERE id=1').fetchone()[0]
             existing=db.execute('SELECT id FROM recordings WHERE relative_path=?',(relative,)).fetchone()
-            rid=existing[0] if existing else db.execute('SELECT MAX(highwater,(SELECT COALESCE(MAX(id),0) FROM recordings)) FROM archive_recording_sequence WHERE id=1').fetchone()[0]+1
+            rid=existing[0] if existing else db.execute('SELECT GREATEST(highwater,(SELECT COALESCE(MAX(id),0) FROM recordings)) FROM archive_recording_sequence WHERE id=1').fetchone()[0]+1
             if rid>9_999_999_999_999:raise RuntimeError('recording identity limit reached')
-            db.execute("""INSERT INTO recordings(id,relative_path,camera,local_time,utc_first,utc_second,duration,file_size,mtime_ns,generation)
-                VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(relative_path) DO UPDATE SET camera=excluded.camera,local_time=excluded.local_time,utc_first=excluded.utc_first,utc_second=excluded.utc_second,duration=excluded.duration,file_size=excluded.file_size,mtime_ns=excluded.mtime_ns,generation=excluded.generation""",
-                (rid,relative,path.relative_to(root).parts[0],local.isoformat(),times[0].isoformat() if times else None,times[1].isoformat() if len(times)>1 else None,duration,info.st_size,info.st_mtime_ns,gen))
-            db.execute("""INSERT INTO recording_identity(relative_path,device,inode,ctime_ns) VALUES(?,?,?,?) ON CONFLICT(relative_path) DO UPDATE SET device=excluded.device,inode=excluded.inode,ctime_ns=excluded.ctime_ns""",(relative,str(info.st_dev),str(info.st_ino),str(info.st_ctime_ns)))
-            db.execute("""INSERT INTO recording_stream_info(relative_path,has_audio) VALUES(?,?) ON CONFLICT(relative_path) DO UPDATE SET has_audio=excluded.has_audio""",(relative,int(any(x.get('codec_type')=='audio' for x in streams))))
+            store_recording(db,rid,(relative,path.relative_to(root).parts[0],local.isoformat(),times[0].isoformat() if times else None,times[1].isoformat() if len(times)>1 else None,duration,info.st_size,info.st_mtime_ns,gen),existing is not None)
+            sql.upsert(db,'recording_identity',('relative_path','device','inode','ctime_ns'),('relative_path',),('device','inode','ctime_ns'),(relative,str(info.st_dev),str(info.st_ino),str(info.st_ctime_ns)))
+            sql.upsert(db,'recording_stream_info',('relative_path','has_audio'),('relative_path',),('has_audio',),(relative,int(any(x.get('codec_type')=='audio' for x in streams))))
             if not mount_check():raise RuntimeError('archive mount changed')
             db.commit()
         except BaseException:db.rollback();raise

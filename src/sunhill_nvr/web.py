@@ -13,7 +13,6 @@ import os
 import json
 import logging
 import re
-import sqlite3
 import stat
 import time
 import hmac
@@ -21,7 +20,7 @@ import secrets
 from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
-from . import security,database,workers,archive_time,backup
+from . import security,database,workers,archive_time,backup,archive_queries,sql_dialect as sql
 from .media_layout import validate_media_layout,nested_auxiliary
 from .cameras import Camera, validate, with_credentials
 from . import camera_discovery,player_assets,camera_statistics,camera_control,camera_settings,camera_events,live_workspace,camera_reboot,motion_search,object_analytics,onvif_capabilities,camera_firmware
@@ -58,13 +57,15 @@ class ImageBody:
 
 def clear_audio_status(db,slug: str) -> None:
     db.execute('DELETE FROM system_health WHERE name=?',('recorder_audio:'+slug,))
-    db.execute('DELETE FROM system_settings WHERE key=?',('recorder_audio_seen:'+slug,))
+    db.execute('DELETE FROM system_settings WHERE `key`=?',('recorder_audio_seen:'+slug,))
     if db.execute("DELETE FROM pending_notifications WHERE source=? AND state IN ('recording_audio_missing','recording_audio_ok')",(slug,)).rowcount:
         health_service.invalidate_delivery(db)
 
 class Application:
-    def __init__(self, db_path: Path, archive_root: Path = Path('/home/store/kamery'), export_root: Path = Path('/opt/sunhill-nvr/data/exports'), *, allowed_origin: str, archive_lock: Path = Path('/opt/sunhill-nvr/data/archive.lock'), timezone: str = 'Europe/Warsaw', control_state: Path = Path('/opt/sunhill-nvr/control'), upgrade_public_key: Path = Path('/opt/sunhill-nvr/config/release-public.pem'), trust_client_header: bool = False, minimum_free: int = 10_000_000_000, free_buffer: int = 5_000_000_000, staging_root: Path | None=None):
+    def __init__(self, db_path: Path, archive_root: Path = Path('/home/store/kamery'), export_root: Path = Path('/opt/sunhill-nvr/data/exports'), *, allowed_origin: str, archive_lock: Path = Path('/opt/sunhill-nvr/data/archive.lock'), timezone: str = 'Europe/Warsaw', control_state: Path = Path('/opt/sunhill-nvr/control'), upgrade_public_key: Path = Path('/opt/sunhill-nvr/config/release-public.pem'), trust_client_header: bool = False, minimum_free: int = 10_000_000_000, free_buffer: int = 5_000_000_000, staging_root: Path | None=None, database_target=None):
         self.db_path=db_path
+        if not database.is_mariadb_target(database_target):raise ValueError('MariaDB configuration required')
+        self.database_target=database_target
         self.archive_root=archive_root
         self.export_root=export_root
         self.staging_root=staging_root
@@ -113,13 +114,13 @@ class Application:
             # directly. Permit only the read-only activation health probe.
             if not workers.writes_permitted() and not (environ.get('REQUEST_METHOD','GET').upper()=='GET' and environ.get('PATH_INFO')=='/internal/health'):
                 raise APIError('503 Service Unavailable','Trwa konserwacja systemu')
-            # Public application assets need neither a session nor SQLite.
+            # Public application assets need neither a session nor the database.
             asset_path=environ.get('PATH_INFO','')
             if environ.get('REQUEST_METHOD','GET').upper() in ('GET','HEAD') and asset_path in ('/assets/app.css','/assets/app.js'):
                 status,payload,extra=self.static_asset(asset_path,environ.get('QUERY_STRING',''))
                 if extra:headers=[(k,v) for k,v in headers if k!='Cache-Control']
             else:
-                db=database.open_db(self.db_path)
+                db=database.open_db(self.database_target)
                 status,payload,extra=self.dispatch(db,environ)
             if isinstance(payload,FileBody):
                 try:start_response(status,headers+extra)
@@ -175,7 +176,9 @@ class Application:
             # Gunicorn binds to loopback; nginx never forwards this endpoint.
             # Exercise the database and essential tables before accepting an update.
             db.execute('SELECT id FROM users LIMIT 1').fetchone()
-            db.execute('SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1').fetchone()
+            from .native_schema import SCHEMA_REVISION
+            if db.execute('SELECT revision FROM schema_revision WHERE id=1').fetchone()!=(SCHEMA_REVISION,):
+                raise APIError('503 Service Unavailable','Nieobsługiwana wersja schematu MariaDB')
             db.execute('SELECT id FROM recordings LIMIT 1').fetchone()
             db.execute('SELECT id FROM export_jobs LIMIT 1').fetchone()
             db.execute('SELECT last_seen,zone,box_json FROM event_markers LIMIT 1').fetchone()
@@ -209,7 +212,7 @@ class Application:
             if jid and method in ('GET','DELETE'):
                 if method=='DELETE':
                     with db:
-                        db.execute('BEGIN IMMEDIATE')
+                        sql.begin_write(db,'authorization')
                         if not backup.token_valid(db,auth):raise APIError('401 Unauthorized','Nieprawidłowy token kopii')
                         result=backup.cancel(db,jid,transaction=True)
                 else:result=backup.status(db,jid)
@@ -221,7 +224,7 @@ class Application:
             if not authorization.startswith('Bearer ') or len(authorization)>135:
                 raise APIError('401 Unauthorized','Nieprawidłowy token integracji')
             supplied=authorization[7:]
-            row=db.execute("SELECT value FROM system_settings WHERE key='event_token_hash'").fetchone()
+            row=db.execute("SELECT value FROM system_settings WHERE `key`='event_token_hash'").fetchone()
             if not supplied.isascii() or not row or not hmac.compare_digest(security.token_hash(supplied),row[0]):
                 raise APIError('401 Unauthorized','Nieprawidłowy token integracji')
             data=self.json_body(environ)
@@ -234,15 +237,15 @@ class Application:
                 instant=export_service.parse_instant(data['time']);timestamp=int(instant.timestamp());now=int(time.time())
                 if timestamp>now+300 or timestamp<now-7*86400:raise ValueError()
                 with db:
-                    db.execute('BEGIN IMMEDIATE')
+                    sql.begin_write(db,'authorization')
                     # Revocation or camera removal can race body parsing. Check
                     # both again in the transaction that publishes the marker.
-                    current=db.execute("SELECT value FROM system_settings WHERE key='event_token_hash'").fetchone()
+                    current=db.execute("SELECT value FROM system_settings WHERE `key`='event_token_hash'").fetchone()
                     if not current or not hmac.compare_digest(security.token_hash(supplied),current[0]):
                         raise APIError('401 Unauthorized','Nieprawidłowy token integracji')
                     camera=db.execute('SELECT id FROM cameras WHERE slug=? AND enabled=1',(data['camera'],)).fetchone()
-                    if not camera:raise ValueError()
-                    db.execute('INSERT OR IGNORE INTO event_markers(camera_id,started_at,event_type,source,zone,box_json) VALUES (?,?,?,?,?,?)',(camera[0],timestamp,data['type'],'home_assistant',zone,json.dumps(box) if box else None))
+                    if not camera or not sql.lock_camera(db,camera[0]):raise ValueError()
+                    sql.insert_once(db,'event_markers',('camera_id','started_at','event_type','source','zone','box_json'),('camera_id','started_at','event_type','source'),(camera[0],timestamp,data['type'],'home_assistant',zone,json.dumps(box) if box else None))
                 return '202 Accepted',{'ok':True},[]
             except (ValueError,TypeError,OverflowError):raise APIError('400 Bad Request','Nieprawidłowe zdarzenie')
         origin=self.request_origin(environ)
@@ -260,7 +263,7 @@ class Application:
                 security.complete_setup(db,data['token'],data['username'],data['password'])
                 return '201 Created',{'ok':True},[]
             except security.PasswordValidationError as error:raise APIError('400 Bad Request',str(error))
-            except (security.AuthError,ValueError,TypeError,sqlite3.IntegrityError):
+            except (security.AuthError,ValueError,TypeError,*sql.integrity_errors(db)):
                 raise APIError('400 Bad Request','Nieprawidłowy lub wygasły kod, nazwa albo hasło')
         if url=='/api/login' and method=='POST':
             data=self.json_body(environ)
@@ -298,38 +301,38 @@ class Application:
         if url=='/api/integrations/events/token' and method in ('POST','DELETE'):
             self.admin(user)
             with db:
-                db.execute('BEGIN IMMEDIATE');self.current_admin(db,token)
+                sql.begin_write(db,'authorization');self.current_admin(db,token)
                 if method=='POST':
                     token=secrets.token_urlsafe(32)
-                    db.execute("INSERT INTO system_settings(key,value) VALUES('event_token_hash',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(security.token_hash(token),))
+                    sql.settings_set(db,'event_token_hash',security.token_hash(token))
                     self.audit(db,user[0],'integration.token.rotate','integration','events')
                     return '201 Created',{'token':token},[]
-                db.execute("DELETE FROM system_settings WHERE key='event_token_hash'")
+                db.execute("DELETE FROM system_settings WHERE `key`='event_token_hash'")
                 self.audit(db,user[0],'integration.token.revoke','integration','events')
             return '200 OK',{'ok':True},[]
         if url=='/api/settings/backup' and method=='GET':
             self.admin(user)
-            return '200 OK',{'enabled':bool(db.execute('SELECT 1 FROM system_settings WHERE key=?',(backup.TOKEN_KEY,)).fetchone())},[]
+            return '200 OK',{'enabled':bool(db.execute('SELECT 1 FROM system_settings WHERE `key`=?',(backup.TOKEN_KEY,)).fetchone())},[]
         if url=='/api/settings/backup/token' and method in ('POST','DELETE'):
             self.admin(user)
             with db:
-                db.execute('BEGIN IMMEDIATE');self.current_admin(db,token)
+                sql.begin_write(db,'authorization');self.current_admin(db,token)
                 if method=='POST':
                     new_token=secrets.token_urlsafe(32)
-                    db.execute('INSERT INTO system_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(backup.TOKEN_KEY,security.token_hash(new_token)))
+                    sql.settings_set(db,backup.TOKEN_KEY,security.token_hash(new_token))
                     self.audit(db,user[0],'backup.token.rotate','integration','backup')
                     return '201 Created',{'token':new_token},[]
-                db.execute('DELETE FROM system_settings WHERE key=?',(backup.TOKEN_KEY,))
+                db.execute('DELETE FROM system_settings WHERE `key`=?',(backup.TOKEN_KEY,))
                 self.audit(db,user[0],'backup.token.revoke','integration','backup')
             return '200 OK',{'ok':True},[]
         if url=='/api/settings/home-assistant' and method=='GET':
-            self.admin(user);data=dict(db.execute("SELECT key,value FROM system_settings WHERE key IN ('ha_url','ha_token','ha_enabled')"))
+            self.admin(user);data=dict(db.execute("SELECT `key`,value FROM system_settings WHERE `key` IN ('ha_url','ha_token','ha_enabled')"))
             return '200 OK',{'url':data.get('ha_url',''),'enabled':data.get('ha_enabled')=='1','token_configured':bool(data.get('ha_token'))},[]
         if url=='/api/settings/home-assistant' and method=='PATCH':
             self.admin(user);data=self.json_body(environ)
             if set(data)-{'url','token','enabled'} or type(data.get('enabled')) is not bool or not isinstance(data.get('url'),str) or ('token' in data and not isinstance(data['token'],str)):raise APIError('400 Bad Request','Nieprawidłowe ustawienia Home Assistant')
             with db:
-                db.execute('BEGIN IMMEDIATE')
+                sql.begin_write(db,'authorization')
                 self.current_admin(db,token)
                 existing=health_service._settings(db)
                 token=data.get('token') or existing.get('ha_token','')
@@ -339,7 +342,7 @@ class Application:
                         home_assistant.build_request(data['url'],token,camera_id='test',state='stale')
                 except (ValueError,TypeError):raise APIError('400 Bad Request','Nieprawidłowy adres lub token')
                 for key,value in [('ha_url',data['url']),('ha_token',token),('ha_enabled','1' if data['enabled'] else '0'),('ha_generation',secrets.token_hex(16))]:
-                    db.execute('INSERT INTO system_settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,value))
+                    sql.settings_set(db,key,value)
                 if data['enabled'] and (existing.get('ha_enabled')!='1' or existing.get('ha_url','')!=data['url']):
                     db.execute('DELETE FROM pending_notifications')
                     health_service.enqueue_active_faults(db)
@@ -355,8 +358,8 @@ class Application:
             if set(data)!={'stale_after'} or type(data['stale_after']) is not int or not 60<=data['stale_after']<=86400:
                 raise APIError('400 Bad Request','Czas alarmu musi wynosić od 1 minuty do 24 godzin')
             with db:
-                db.execute('BEGIN IMMEDIATE');self.current_admin(db,token)
-                db.execute("INSERT INTO system_settings(key,value) VALUES('recording_stale_after',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(str(data['stale_after']),))
+                sql.begin_write(db,'authorization');self.current_admin(db,token)
+                sql.settings_set(db,'recording_stale_after',str(data['stale_after']))
                 self.audit(db,user[0],'monitoring.update','system','recording_threshold')
             return '200 OK',{'ok':True},[]
         if url=='/api/settings/index' and method in ('GET','POST'):
@@ -365,7 +368,7 @@ class Application:
             if method=='GET':return '200 OK',index_control.read(db),[]
             data=self.json_body(environ)
             with db:
-                db.execute('BEGIN IMMEDIATE');self.current_admin(db,token)
+                sql.begin_write(db,'authorization');self.current_admin(db,token)
                 try:
                     if data=={'action':'pause'}:value=index_control.pause(db)
                     elif set(data)=={'action','camera','start','end'} and data['action']=='start':value=index_control.request(db,data['camera'],data['start'],data['end'])
@@ -383,13 +386,13 @@ class Application:
             if set(data)!={'segment_seconds'} or type(data['segment_seconds']) is not int or data['segment_seconds'] not in SEGMENT_SECONDS:
                 raise APIError('400 Bad Request','Nieprawidłowa długość segmentu RTSP')
             with db:
-                db.execute('BEGIN IMMEDIATE');self.current_admin(db,token)
-                db.execute("INSERT INTO system_settings(key,value) VALUES('recording_segment_seconds',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(str(data['segment_seconds']),))
+                sql.begin_write(db,'authorization');self.current_admin(db,token)
+                sql.settings_set(db,'recording_segment_seconds',str(data['segment_seconds']))
                 self.audit(db,user[0],'recording.settings','system','segment_seconds')
             return '200 OK',{'ok':True},[]
         if url=='/api/settings/storage' and method=='GET':
             self.admin(user)
-            data=dict(db.execute("SELECT key,value FROM system_settings WHERE key IN ('minimum_free','free_buffer')"))
+            data=dict(db.execute("SELECT `key`,value FROM system_settings WHERE `key` IN ('minimum_free','free_buffer')"))
             try:
                 minimum=int(data.get('minimum_free',self.default_minimum_free));buffer=int(data.get('free_buffer',self.default_free_buffer))
                 if minimum<0 or buffer<0 or minimum+buffer>2**63-1:raise ValueError('invalid storage limits')
@@ -437,8 +440,8 @@ class Application:
             if set(data)!={'minimum_free','free_buffer'} or any(type(data[k]) is not int or data[k]<0 for k in data) or sum(data.values())>2**63-1:
                 raise APIError('400 Bad Request','Nieprawidłowe limity miejsca')
             with db:
-                db.execute('BEGIN IMMEDIATE');self.current_admin(db,token)
-                db.executemany('INSERT INTO system_settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',[(key,str(value)) for key,value in data.items()])
+                sql.begin_write(db,'authorization');self.current_admin(db,token)
+                for key,value in data.items():sql.settings_set(db,key,str(value))
                 self.audit(db,user[0],'storage.update','storage','limits')
             return '200 OK',{'ok':True},[]
         if url=='/api/rotation' and method=='GET':
@@ -477,8 +480,8 @@ class Application:
         if url=='/api/admin/camera-statistics' and method=='GET':
             self.admin(user)
             with db:
-                db.execute('BEGIN');self.current_admin(db,token)
-                settings=dict(db.execute("SELECT key,value FROM system_settings WHERE key IN ('minimum_free','free_buffer')"))
+                sql.begin_read(db);self.current_admin(db,token)
+                settings=dict(db.execute("SELECT `key`,value FROM system_settings WHERE `key` IN ('minimum_free','free_buffer')"))
                 try:
                     minimum=int(settings.get('minimum_free',self.default_minimum_free));buffer=int(settings.get('free_buffer',self.default_free_buffer))
                     if minimum<0 or buffer<0 or minimum+buffer>2**63-1:raise ValueError()
@@ -492,7 +495,7 @@ class Application:
             # and one per viewer. Never return credentials or password hashes.
             self.admin(user)
             with db:
-                db.execute('BEGIN');self.current_admin(db,token)
+                sql.begin_read(db);self.current_admin(db,token)
                 users=[{'id':r[0],'username':r[1],'role':r[2],'enabled':bool(r[3]),'permissions':[]}
                        for r in db.execute('SELECT id,username,role,enabled FROM users ORDER BY username')]
                 by_user={u['id']:u for u in users}
@@ -514,13 +517,13 @@ class Application:
             data=self.json_body(environ)
             try:
                 with db:
-                    db.execute('BEGIN IMMEDIATE')
+                    sql.begin_write(db,'authorization')
                     self.current_admin(db,token)
                     uid=security.create_user(db,data.get('username',''),data.get('password',''),data.get('role','viewer'))
                     self.audit(db,user[0],'user.create','user',uid)
                 return '201 Created',{'id':uid},[]
             except security.PasswordValidationError as error:raise APIError('400 Bad Request',str(error))
-            except (ValueError,TypeError,sqlite3.IntegrityError):raise APIError('400 Bad Request','Nieprawidłowy lub istniejący użytkownik')
+            except (ValueError,TypeError,*sql.integrity_errors(db)):raise APIError('400 Bad Request','Nieprawidłowy lub istniejący użytkownik')
         match=re.fullmatch(r'/api/users/([1-9][0-9]{0,9})/permissions',url)
         if match and method=='GET':
             self.admin(user);uid=int(match.group(1))
@@ -539,13 +542,13 @@ class Application:
                         raise ValueError('invalid grant')
                     seen.add(g['id']);normalized.append((uid,g['id'],int(g['download'])))
                 with db:
-                    db.execute('BEGIN IMMEDIATE');self.current_admin(db,token)
+                    sql.begin_write(db,'authorization');self.current_admin(db,token)
                     if not db.execute('SELECT 1 FROM users WHERE id=?',(uid,)).fetchone():raise ValueError('unknown user')
                     db.execute('DELETE FROM camera_permissions WHERE user_id=?',(uid,))
                     db.executemany('INSERT INTO camera_permissions(user_id,camera_id,may_download) VALUES (?,?,?)',normalized)
                     self.audit(db,user[0],'user.permissions','user',uid)
                 return '200 OK',{'ok':True},[]
-            except (ValueError,sqlite3.IntegrityError):raise APIError('400 Bad Request','Nieprawidłowa lista uprawnień')
+            except (ValueError,*sql.integrity_errors(db)):raise APIError('400 Bad Request','Nieprawidłowa lista uprawnień')
         match=re.fullmatch(r'/api/users/([1-9][0-9]{0,9})',url)
         if match and method=='PATCH':
             self.admin(user)
@@ -556,7 +559,7 @@ class Application:
                 if 'enabled' in data and type(data['enabled']) is not bool:raise ValueError()
                 if 'role' in data and data['role'] not in ('admin','viewer'):raise ValueError()
                 new_hash=security.password_hash(data['password']) if 'password' in data else None
-                db.execute('BEGIN IMMEDIATE')
+                sql.begin_write(db,'authorization')
                 self.current_admin(db,token)
                 old=db.execute('SELECT role,enabled FROM users WHERE id=?',(uid,)).fetchone()
                 if not old:raise ValueError()
@@ -572,7 +575,7 @@ class Application:
                 return '200 OK',{'ok':True},[]
             except security.PasswordValidationError as error:
                 db.rollback();raise APIError('400 Bad Request',str(error))
-            except (ValueError,TypeError,sqlite3.IntegrityError):
+            except (ValueError,TypeError,*sql.integrity_errors(db)):
                 db.rollback();raise APIError('400 Bad Request','Nieprawidłowe dane lub ostatni aktywny administrator')
         if url=='/api/live-bootstrap' and method=='GET':
             result={}
@@ -586,7 +589,7 @@ class Application:
             data=self.json_body(environ,maximum=128*1024)
             try:
                 with db:
-                    db.execute('BEGIN IMMEDIATE');user=self.current_user(db,token)
+                    sql.begin_write(db,'authorization');user=self.current_user(db,token)
                     live_workspace.write(db,user,data)
             except PermissionError as exc:raise APIError('403 Forbidden',str(exc)) from None
             except ValueError as exc:raise APIError('400 Bad Request',str(exc)) from None
@@ -605,15 +608,15 @@ class Application:
                 raise APIError('400 Bad Request','Nieprawidłowy układ kamer')
             try:
                 with db:
-                    db.execute('BEGIN IMMEDIATE');user=self.current_user(db,token)
+                    sql.begin_write(db,'authorization');user=self.current_user(db,token)
                     if any(not security.may_access(db,user,cid) for cid in ids):raise APIError('403 Forbidden','Odmowa dostępu do kamery')
                     cur=db.execute('INSERT INTO saved_layouts(user_id,name,camera_ids) VALUES (?,?,?)',(user[0],name,json.dumps(ids)))
                 return '201 Created',{'id':cur.lastrowid},[]
-            except sqlite3.IntegrityError:raise APIError('409 Conflict','Układ o tej nazwie już istnieje')
+            except sql.integrity_errors(db):raise APIError('409 Conflict','Układ o tej nazwie już istnieje')
         match=re.fullmatch(r'/api/layouts/([1-9][0-9]{0,9})',url)
         if match and method=='DELETE':
             with db:
-                db.execute('BEGIN IMMEDIATE');user=self.current_user(db,token)
+                sql.begin_write(db,'authorization');user=self.current_user(db,token)
                 count=db.execute('DELETE FROM saved_layouts WHERE id=? AND user_id=?',(int(match.group(1)),user[0])).rowcount
             if not count:raise APIError('404 Not Found','Nie znaleziono układu')
             return '200 OK',{'ok':True},[]
@@ -644,7 +647,7 @@ class Application:
                     camera=Camera(camera.slug,camera.name,with_credentials(camera.main_url,username,password),
                                   with_credentials(camera.sub_url,username,password) if camera.sub_url else None,camera.recording)
                 validate(camera)
-                db.execute('BEGIN IMMEDIATE')
+                sql.begin_write(db,'authorization')
                 self.current_admin(db,token)
                 existing=db.execute('SELECT cameras.slug,camera_details.sub_url FROM cameras JOIN camera_details ON cameras.id=camera_details.camera_id').fetchall()
                 aliases={alias for slug,sub in existing for alias in ([slug,slug+'_sub'] if sub else [slug])}
@@ -660,7 +663,7 @@ class Application:
                 return '201 Created',result,[]
             except camera_discovery.DiscoveryError as exc:
                 db.rollback();raise APIError('400 Bad Request',str(exc))
-            except (ValueError,sqlite3.IntegrityError):
+            except (ValueError,*sql.integrity_errors(db)):
                 db.rollback()
                 raise APIError('400 Bad Request','Nieprawidłowa lub istniejąca kamera')
         match=re.fullmatch(r'/api/cameras/([1-9][0-9]{0,9})/export-(preview|jobs|protect)',url)
@@ -682,7 +685,7 @@ class Application:
                             size,mtime,identity=metadata[Path(path)]
                             fd,_=open_confined(self.archive_root,path,expected_size=size,expected_mtime_ns=mtime,expected_identity=identity);os.close(fd)
                         with db:
-                            db.execute('BEGIN IMMEDIATE')
+                            sql.begin_write(db,'authorization')
                             self.require_download(db,security.get_user(db,token),cid)
                             count=sum(protection.protect(db,paths[i:i+protection.MAX_BATCH],user[0])
                                       for i in range(0,len(paths),protection.MAX_BATCH))
@@ -697,7 +700,7 @@ class Application:
                         'output_seconds':covered+(missing if data['gaps']=='black' else 0),
                         'gaps':[{'start':g.start.isoformat(),'end':g.end.isoformat()} for g in planned.gaps]},[]
                 with db:
-                    db.execute('BEGIN IMMEDIATE');user=self.current_user(db,token)
+                    sql.begin_write(db,'authorization');user=self.current_user(db,token)
                     self.require_download(db,user,cid)
                     jid=jobs.enqueue(db,user[0],cid,{'start':start.isoformat(),'end':end.isoformat(),'gaps':data['gaps']})
                 return '201 Created',{'id':jid},[]
@@ -718,7 +721,7 @@ class Application:
                         'missing_seconds':missing,'gaps':[{'start':g.start.isoformat(),'end':g.end.isoformat()} for g in planned.gaps]},[]
                 if planned.gaps or not planned.segments:raise APIError('400 Bad Request','Brak ciągłości nagrań w montażu')
                 with db:
-                    db.execute('BEGIN IMMEDIATE');user=self.current_user(db,token)
+                    sql.begin_write(db,'authorization');user=self.current_user(db,token)
                     for cid in jobs.camera_ids(0,data):self.require_download(db,user,cid)
                     jid=jobs.enqueue(db,user[0],0,data)
                 return '201 Created',{'id':jid},[]
@@ -738,7 +741,7 @@ class Application:
                     for r in rows]},[]
         cancel=re.fullmatch(r'/api/export-jobs/([1-9][0-9]{0,12})/cancel',url)
         if cancel and method=='POST':
-            jid=int(cancel.group(1));db.execute('BEGIN IMMEDIATE')
+            jid=int(cancel.group(1));sql.begin_write(db,'authorization')
             try:
                 user=self.current_user(db,token)
                 row=db.execute('SELECT user_id FROM export_jobs WHERE id=?',(jid,)).fetchone()
@@ -750,8 +753,9 @@ class Application:
             return '202 Accepted',{'ok':True},[]
         match=re.fullmatch(r'/api/export-jobs/([1-9][0-9]{0,12})(/file)?',url)
         if match and method=='DELETE' and not match.group(2):
-            jid=int(match.group(1));db.execute('BEGIN IMMEDIATE')
+            jid=int(match.group(1));sql.begin_write(db,'authorization')
             try:
+                sql.lock_existing(db,'export')
                 user=self.current_user(db,token)
                 row=db.execute('SELECT user_id,status,result_name FROM export_jobs WHERE id=?',(jid,)).fetchone()
                 if not row:raise APIError('404 Not Found','Nie znaleziono zadania')
@@ -804,8 +808,8 @@ class Application:
         if match and method in ('GET','POST'):
             self.admin(user);cid=int(match.group(1))
             if not security.may_access(db,user,cid,live=True):raise APIError('404 Not Found','Kamera niedostępna')
-            sql='SELECT main_url,onvif_url,onvif_username,onvif_password,onvif_auth FROM camera_details WHERE camera_id=?'
-            row=db.execute(sql,(cid,)).fetchone()
+            target_query='SELECT main_url,onvif_url,onvif_username,onvif_password,onvif_auth FROM camera_details WHERE camera_id=?'
+            row=db.execute(target_query,(cid,)).fetchone()
             if not row:raise APIError('404 Not Found','Kamera niedostępna')
             try:
                 with limits.slot(self.archive_lock.parent,'camera-firmware',count=1):
@@ -825,8 +829,8 @@ class Application:
                     if len(raw)!=int(length):raise APIError('400 Bad Request','Niepełny plik firmware')
                     camera_firmware.verify_image(raw,params['sha256'][0])
                     with db:
-                        db.execute('BEGIN IMMEDIATE');user=self.current_admin(db,token)
-                        if not workers.writes_permitted() or not security.may_access(db,user,cid,live=True) or db.execute(sql,(cid,)).fetchone()!=row:raise APIError('409 Conflict','Konfiguracja kamery lub systemu uległa zmianie')
+                        sql.begin_write(db,'authorization');user=self.current_admin(db,token)
+                        if not workers.writes_permitted() or not security.may_access(db,user,cid,live=True) or db.execute(target_query,(cid,)).fetchone()!=row:raise APIError('409 Conflict','Konfiguracja kamery lub systemu uległa zmianie')
                         self.audit(db,user[0],'camera.firmware.request','camera',cid)
                     try:camera_firmware.upload(row,raw,expected)
                     except (ValueError,OSError,http.client.HTTPException):
@@ -842,7 +846,7 @@ class Application:
             if data!={'confirm':True} or data.get('confirm') is not True:
                 raise APIError('400 Bad Request','Wymagane jawne potwierdzenie restartu')
             with db:
-                db.execute('BEGIN IMMEDIATE');user=self.current_admin(db,token)
+                sql.begin_write(db,'authorization');user=self.current_admin(db,token)
                 if not security.may_access(db,user,cid,live=True):raise APIError('404 Not Found','Kamera niedostępna')
                 row=db.execute('SELECT main_url,onvif_url,onvif_username,onvif_password,onvif_auth FROM camera_details WHERE camera_id=?',(cid,)).fetchone()
                 if not row:raise APIError('404 Not Found','Kamera niedostępna')
@@ -896,7 +900,7 @@ class Application:
                     if db.execute(device_diagnosis.TARGET_SQL,(cid,)).fetchone()!=row:raise APIError('409 Conflict','Konfiguracja kamery została zmieniona')
                     if observed is not None and workers.writes_permitted():
                         with db:
-                            db.execute('BEGIN IMMEDIATE')
+                            sql.begin_write(db,'authorization')
                             if device_diagnosis.snapshot(db,cid)==before:device_diagnosis.update_control(db,cid,row,result,'light',observed,observed)
                         result=device_diagnosis.cached(db,cid,row) or result
                 return '200 OK',result if extended else {k:v for k,v in result.items() if k!='settings'},[]
@@ -913,7 +917,7 @@ class Application:
                     else:camera_control.apply(client,control,value)
                     observed=camera_control.read_light_state(client) if control=='light' else None
                 with db:
-                    db.execute('BEGIN IMMEDIATE')
+                    sql.begin_write(db,'authorization')
                     if not device_diagnosis.update_control(db,cid,row,diagnosis,control,value,observed):raise APIError('409 Conflict','Konfiguracja kamery została zmieniona')
                     self.audit(db,user[0],'camera.control.'+control,'camera',cid)
                 return '200 OK',{'ok':True},[]
@@ -932,8 +936,9 @@ class Application:
                 raise APIError('400 Bad Request','Nieprawidłowe ustawienia ONVIF')
             try:
                 with db:
-                    db.execute('BEGIN IMMEDIATE')
+                    sql.begin_write(db,'authorization')
                     self.current_admin(db,token)
+                    if not sql.lock_camera(db,cid):raise APIError('404 Not Found','Nie znaleziono kamery')
                     old_target=native_capabilities.key(db,cid)
                     current=db.execute('SELECT onvif_password,onvif_auth FROM camera_details WHERE camera_id=?',(cid,)).fetchone()
                     if not current:raise APIError('404 Not Found','Nie znaleziono kamery')
@@ -962,9 +967,10 @@ class Application:
                 return '200 OK',{'id':cid,'slug':row[0],'name':row[1],'recording':row[2],'sub_configured':bool(row[3]),'last_file_at':row[4],'last_error':row[5]},[]
             self.admin(user)
             if method=='DELETE':
-                db.execute('BEGIN IMMEDIATE')
+                sql.begin_write(db,'authorization')
                 try:
                     self.current_admin(db,token)
+                    if not sql.lock_camera(db,cid):raise APIError('404 Not Found','Nie znaleziono kamery')
                     camera_row=db.execute('SELECT slug FROM cameras WHERE id=?',(cid,)).fetchone()
                     if not camera_row:raise APIError('404 Not Found','Nie znaleziono kamery')
                     db.execute('DELETE FROM system_health WHERE name=?',('clock:'+str(cid),))
@@ -987,8 +993,9 @@ class Application:
                     if not db.execute('SELECT 1 FROM cameras WHERE id=?',(cid,)).fetchone():raise APIError('404 Not Found','Nie znaleziono kamery')
                     detected=camera_discovery.discover_bounded(data['ip'],data.get('username',''),data.get('password',''))
                     data={**data,'main_url':detected.main,'sub_url':detected.sub,'username':'','password':''}
-                db.execute('BEGIN IMMEDIATE')
+                sql.begin_write(db,'authorization')
                 self.current_admin(db,token)
+                if not sql.lock_camera(db,cid):raise ValueError()
                 row=db.execute('SELECT cameras.slug,cameras.name,camera_details.main_url,camera_details.sub_url,camera_details.record_mode,cameras.enabled FROM cameras JOIN camera_details ON cameras.id=camera_details.camera_id WHERE cameras.id=?',(cid,)).fetchone()
                 if not row:raise ValueError()
                 camera=Camera(row[0],data.get('name',row[1]),data.get('main_url',row[2]),data.get('sub_url',row[3]) or None,data.get('recording',row[4]),data.get('enabled',bool(row[5])))
@@ -1023,7 +1030,7 @@ class Application:
                 return '200 OK',result,[]
             except camera_discovery.DiscoveryError as exc:
                 db.rollback();raise APIError('400 Bad Request',str(exc))
-            except (ValueError,TypeError,sqlite3.IntegrityError):
+            except (ValueError,TypeError,*sql.integrity_errors(db)):
                 db.rollback();raise APIError('400 Bad Request','Nieprawidłowe ustawienia kamery')
         match=re.fullmatch(r'/api/cameras/([1-9][0-9]{0,9})/calendar',url)
         if match and method=='GET':
@@ -1086,30 +1093,8 @@ class Application:
             last=datetime.combine(day+timedelta(days=1),datetime.min.time(),tzinfo=zone).astimezone(timezone.utc)
             day_start=first.isoformat();day_end=last.isoformat()
             lower=(first-timedelta(days=1,seconds=1)).isoformat();upper=(last+timedelta(seconds=1)).isoformat()
-            as_of=archive_time.now();archive_time.register(db,as_of)
-            rows=db.execute("""WITH candidates AS (SELECT id,local_time,utc_first,utc_second,duration,relative_path,mtime_ns,
-                  EXISTS(SELECT 1 FROM protected_files WHERE protected_files.relative_path=recordings.relative_path) AS protected
-                  FROM recordings WHERE camera=? AND utc_first>=? AND utc_first<=?
-                   AND julianday(utc_first)<julianday(?) AND julianday(utc_first)+duration/86400.0>julianday(?)
-                  UNION
-                  SELECT id,local_time,utc_first,utc_second,duration,relative_path,mtime_ns,
-                  EXISTS(SELECT 1 FROM protected_files WHERE protected_files.relative_path=recordings.relative_path) AS protected
-                  FROM recordings WHERE camera=? AND utc_second>=? AND utc_second<=?
-                   AND julianday(utc_second)<julianday(?) AND julianday(utc_second)+duration/86400.0>julianday(?)
-                  ), covered AS MATERIALIZED (
-                    SELECT id,local_time,utc_first,utc_second,duration AS indexed_duration,
-                    sunhill_coverage(relative_path,utc_first,utc_second,duration,mtime_ns) AS coverage,
-                    protected FROM candidates
-                    WHERE (? IS NULL OR utc_first>? OR (utc_first=? AND id>?))
-                  ) SELECT id,local_time,utc_first,utc_second,coverage,protected,indexed_duration
-                  FROM covered WHERE coverage>0 AND (
-                    (julianday(utc_first)<julianday(?) AND julianday(utc_first)+coverage/86400.0>julianday(?)) OR
-                    (julianday(utc_second)<julianday(?) AND julianday(utc_second)+coverage/86400.0>julianday(?)))
-                  ORDER BY utc_first,id LIMIT ?""",
-                  (slug,lower,upper,day_end,day_start,slug,lower,upper,day_end,day_start,
-                   cursor[0] if cursor else None,cursor[0] if cursor else '',cursor[0] if cursor else '',cursor[1] if cursor else 0,
-                   min(last,datetime.fromtimestamp(as_of,timezone.utc)).isoformat(),day_start,
-                   min(last,datetime.fromtimestamp(as_of,timezone.utc)).isoformat(),day_start,ARCHIVE_PAGE_SIZE+1)).fetchall()
+            as_of=archive_time.now()
+            rows=archive_queries.day_page(db,slug,first,last,as_of,cursor,ARCHIVE_PAGE_SIZE+1)
             more=len(rows)>ARCHIVE_PAGE_SIZE;rows=rows[:ARCHIVE_PAGE_SIZE]
             next_cursor=f'{rows[-1][2]}|{rows[-1][0]}' if more else None
             return '200 OK',{'recordings':[{'id':r[0],'local_time':r[1],'utc_first':r[2],'utc_second':r[3],'duration':r[4],'protected':bool(r[5]),**({'indexed_duration':r[6]} if r[4]<r[6] else {}),**({'coverage_as_of':as_of} if r[3] else {})} for r in rows],'next_cursor':next_cursor},[]
@@ -1129,12 +1114,8 @@ class Application:
                 lower=(instant-timedelta(days=1,seconds=2)).isoformat()
             except (ValueError,OverflowError,OSError):raise APIError('400 Bad Request','Nieprawidłowy czas lub nagranie')
             slug=db.execute('SELECT slug FROM cameras WHERE id=?',(cid,)).fetchone()[0]
-            as_of=archive_time.now();archive_time.register(db,as_of)
-            row=db.execute("""SELECT id,utc_first,utc_second FROM recordings
-                WHERE camera=? AND id<>? AND utc_first>=? AND utc_first<?
-                  AND sunhill_coverage(relative_path,utc_first,utc_second,duration,mtime_ns)>0
-                  AND MIN(?,CAST(strftime('%s',COALESCE(utc_second,utc_first)) AS INTEGER)+sunhill_coverage(relative_path,utc_first,utc_second,duration,mtime_ns))>?
-                ORDER BY utc_first,id LIMIT 1""",(slug,int(exclude_text),lower,datetime.fromtimestamp(as_of,timezone.utc).isoformat(),as_of,after+0.05)).fetchone()
+            as_of=archive_time.now()
+            row=archive_queries.next_recording(db,slug,int(exclude_text),after,as_of)
             return '200 OK',{'recording':{'id':row[0],'utc_first':row[1],'utc_second':row[2]} if row else None},[]
         capability=re.fullmatch(r'/api/cameras/([1-9][0-9]{0,9})/native-capabilities',url)
         if capability and method=='GET':
@@ -1153,10 +1134,10 @@ class Application:
                     data=self.json_body(environ)
                     try:
                         with db:
-                            db.execute('BEGIN IMMEDIATE');user=self.current_admin(db,token)
+                            sql.begin_write(db,'authorization');user=self.current_admin(db,token)
                             if not security.may_access(db,user,cid):raise APIError('404 Not Found','Nieznana kamera')
                             object_analytics.save_options(db,cid,data);self.audit(db,user[0],'camera.metadata.configure','camera',cid)
-                    except (ValueError,TypeError,sqlite3.IntegrityError):raise APIError('400 Bad Request','Nieprawidłowe ustawienia metadanych lub geometria reguły')
+                    except (ValueError,TypeError,*sql.integrity_errors(db)):raise APIError('400 Bad Request','Nieprawidłowe ustawienia metadanych lub geometria reguły')
                 return '200 OK',object_analytics.options(db,cid),[]
             if part=='history' and method=='GET':
                 if not security.may_access(db,user,cid):raise APIError('403 Forbidden','Odmowa dostępu')
@@ -1171,37 +1152,22 @@ class Application:
                 data=self.json_body(environ)
                 try:
                     with db:
-                        db.execute('BEGIN IMMEDIATE')
+                        sql.begin_write(db,'authorization');self.current_admin(db,token)
                         camera_events.save_options(db,cid,data)
                         self.audit(db,user[0],'camera.events.configure','camera',cid)
-                except (ValueError,TypeError,sqlite3.IntegrityError):raise APIError('400 Bad Request','Nieprawidłowe ustawienia zdarzeń')
+                except (ValueError,TypeError,*sql.integrity_errors(db)):raise APIError('400 Bad Request','Nieprawidłowe ustawienia zdarzeń')
             return '200 OK',camera_events.options(db,cid),[]
         if url=='/api/settings/database' and method=='GET':
             self.admin(user)
-            def size(path):
-                try:return path.stat().st_size
-                except FileNotFoundError:return 0
-            return '200 OK',{'bytes':size(self.db_path),'wal_bytes':size(Path(str(self.db_path)+'-wal')),
-                'page_count':db.execute('PRAGMA page_count').fetchone()[0], 'free_pages':db.execute('PRAGMA freelist_count').fetchone()[0],
-                'recordings':db.execute('SELECT COUNT(*) FROM recordings').fetchone()[0], 'events':db.execute('SELECT COUNT(*) FROM event_markers').fetchone()[0],
-                'journal':db.execute('PRAGMA journal_mode').fetchone()[0]},[]
+            size=db.execute("SELECT COALESCE(SUM(DATA_LENGTH+INDEX_LENGTH),0) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND ENGINE='InnoDB'").fetchone()[0]
+            return '200 OK',{'engine':'MariaDB','bytes':int(size),'wal_bytes':None,'page_count':None,'free_pages':None,
+                'recordings':db.execute('SELECT COUNT(*) FROM recordings').fetchone()[0], 'events':db.execute('SELECT COUNT(*) FROM event_markers').fetchone()[0], 'journal':'InnoDB'},[]
         if url=='/api/settings/database/maintenance' and method=='POST':
             self.admin(user)
             data=self.json_body(environ)
             if set(data)!={'operation'} or data['operation'] not in ('quick_check','optimize'):
                 raise APIError('400 Bad Request','Nieprawidłowa operacja bazy')
-            operation=data['operation'];deadline=time.monotonic()+5
-            db.set_progress_handler(lambda:int(time.monotonic()>deadline or not workers.writes_permitted()),10000)
-            try:
-                if operation=='quick_check':
-                    result=db.execute('PRAGMA quick_check(10)').fetchall();ok=result==[('ok',)]
-                else:
-                    db.execute('PRAGMA analysis_limit=1000');db.execute('PRAGMA optimize').fetchall();ok=True
-            except sqlite3.OperationalError:
-                raise APIError('503 Service Unavailable','Operacja bazy nie została ukończona. Ponów poza intensywnym indeksowaniem.') from None
-            finally:db.set_progress_handler(None,0)
-            with db:self.audit(db,user[0],'database.'+operation,'database','main')
-            return '200 OK',{'ok':ok,'operation':operation},[]
+            raise APIError('503 Service Unavailable','Konserwacja MariaDB wymaga osobnego, zweryfikowanego mechanizmu administracyjnego.')
         if url=='/api/events' and method=='GET':
             from datetime import date,datetime,timedelta,timezone
             from zoneinfo import ZoneInfo
@@ -1218,7 +1184,7 @@ class Application:
                 cursor=archive_cursor(params.get('cursor',[None])[0],event=True)
             except (ValueError,OverflowError):raise APIError('400 Bad Request','Nieprawidłowy filtr zdarzeń')
             if cid is not None and not security.may_access(db,user,cid):raise APIError('403 Forbidden','Odmowa dostępu')
-            rows=db.execute(f'''{camera_events.day_events_sql()} SELECT e.id,e.started_at,e.event_type,e.ended_at,e.source,e.zone,e.box_json,c.id,c.name
+            rows=sql.select_day_events(db,f'''{camera_events.day_events_sql()} SELECT e.id,e.started_at,e.event_type,e.ended_at,e.source,e.zone,e.box_json,c.id,c.name
                 FROM day_events e JOIN cameras c ON c.id=e.camera_id WHERE 1=1
                 AND e.event_type NOT IN ('package','line_cross','intrusion','abandoned') AND e.source NOT IN ('nvr-motion','nvr-tamper','nvr-plate') AND e.source NOT LIKE 'local-rule:%' AND {camera_events.DAY_VISIBLE_EVENT_SQL} AND (? IS NULL OR c.id=?) AND (?='' OR e.event_type=?) AND (?='admin' OR EXISTS(SELECT 1 FROM camera_permissions p WHERE p.user_id=? AND p.camera_id=c.id))
                 AND (? IS NULL OR e.started_at<? OR (e.started_at=? AND e.id<?)) ORDER BY e.started_at DESC,e.id DESC LIMIT 201''',
@@ -1244,7 +1210,7 @@ class Application:
                 first=int(datetime.combine(day,datetime.min.time(),tzinfo=zone).timestamp())
                 last=int(datetime.combine(day+timedelta(days=1),datetime.min.time(),tzinfo=zone).timestamp())
             except ValueError:raise APIError('400 Bad Request','Nieprawidłowa data')
-            rows=db.execute(f"{camera_events.day_events_sql(camera=True)} SELECT e.id,e.started_at,e.event_type,e.ended_at,e.source,e.zone,e.box_json FROM day_events e WHERE e.event_type NOT IN ('package','line_cross','intrusion','abandoned') AND e.source NOT IN ('nvr-motion','nvr-tamper','nvr-plate') AND e.source NOT LIKE 'local-rule:%' AND {camera_events.DAY_VISIBLE_EVENT_SQL} AND (? IS NULL OR e.started_at>? OR (e.started_at=? AND e.id>?)) ORDER BY e.started_at,e.id LIMIT ?",
+            rows=sql.select_day_events(db,f"{camera_events.day_events_sql(camera=True)} SELECT e.id,e.started_at,e.event_type,e.ended_at,e.source,e.zone,e.box_json FROM day_events e WHERE e.event_type NOT IN ('package','line_cross','intrusion','abandoned') AND e.source NOT IN ('nvr-motion','nvr-tamper','nvr-plate') AND e.source NOT LIKE 'local-rule:%' AND {camera_events.DAY_VISIBLE_EVENT_SQL} AND (? IS NULL OR e.started_at>? OR (e.started_at=? AND e.id>?)) ORDER BY e.started_at,e.id LIMIT ?",
                             (cid,first,last,cid,first,first,cursor[0] if cursor else None,cursor[0] if cursor else 0,cursor[0] if cursor else 0,cursor[1] if cursor else 0,ARCHIVE_PAGE_SIZE+1)).fetchall()
             more=len(rows)>ARCHIVE_PAGE_SIZE;rows=rows[:ARCHIVE_PAGE_SIZE]
             next_cursor=f'{rows[-1][1]}|{rows[-1][0]}' if more else None
@@ -1318,13 +1284,8 @@ class Application:
             before=params.get('before',[None])[0]
             if before is not None and not re.fullmatch(r'[1-9][0-9]{0,12}',before):
                 raise APIError('400 Bad Request','Nieprawidłowa strona nagrań')
-            archive_time.register(db,archive_time.now())
-            rows=db.execute("""SELECT r.id,c.id,c.name,r.local_time,r.utc_first,r.utc_second,
-                CASE WHEN r.utc_first IS NULL THEN r.duration ELSE sunhill_coverage(r.relative_path,r.utc_first,r.utc_second,r.duration,r.mtime_ns) END,r.file_size,p.created_at FROM protected_files p
-                JOIN recordings r ON r.relative_path=p.relative_path JOIN cameras c ON c.slug=r.camera
-                WHERE (? IS NULL OR r.id<?) AND (?='admin' OR EXISTS(
-                  SELECT 1 FROM camera_permissions a WHERE a.camera_id=c.id AND a.user_id=? AND a.may_download=1))
-                ORDER BY r.id DESC LIMIT 101""",(before,int(before) if before else 0,user[2],user[0])).fetchall()
+            as_of=archive_time.now()
+            rows=archive_queries.protected_page(db,before,user,as_of)
             more=len(rows)>100;rows=rows[:100]
             return '200 OK',{'recordings':[dict(zip(('id','camera_id','camera_name','local_time','utc_first','utc_second','duration','bytes','protected_at'),r)) for r in rows],
                 'next_cursor':str(rows[-1][0]) if more else None},[]
@@ -1338,7 +1299,7 @@ class Application:
                 try:
                     fd,_=open_confined(self.archive_root,row[0],expected_size=row[1],expected_mtime_ns=row[2],expected_identity=recorded_identity(*row[4:7]));os.close(fd)
                     with db:
-                        db.execute('BEGIN IMMEDIATE')
+                        sql.begin_write(db,'authorization')
                         self.require_download(db,security.get_user(db,token),row[3])
                         if method=='POST':protection.protect(db,[row[0]],user[0])
                         else:protection.unprotect(db,[row[0]])
@@ -1436,8 +1397,8 @@ class Application:
         """Recheck the session and permissions while a long response is sent."""
         def authorized():
             if not workers.writes_permitted():return False
-            with contextlib.closing(database.open_db(self.db_path)) as connection:
-                connection.execute('BEGIN')
+            with contextlib.closing(database.open_db(self.database_target)) as connection:
+                sql.begin_read(connection)
                 user=security.get_user(connection,token)
                 if not user or (owner_id is not None and user[0]!=owner_id and user[2]!='admin'):return False
                 return all(security.may_access(connection,user,cid,download=download) for cid in (camera_ids if camera_ids is not None else (camera_id,)))

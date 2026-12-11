@@ -4,7 +4,6 @@ import contextlib
 import json
 import os
 import logging
-import sqlite3
 import time
 from pathlib import Path
 from . import activity_rpc,archive,database,mount,protection,retention,health_service,clock_service,rotation_service,stream_health,service_monitor
@@ -13,7 +12,7 @@ from .files import open_confined,acquire_shared,try_exclusive
 from .storage import identify_directory as identify,space_for
 from .supervisor import Supervisor,probe_rtsp_codec
 from .cameras import SLUG
-from . import fd_mount
+from . import fd_mount, sql_dialect as sql
 
 class WorkerError(RuntimeError):pass
 
@@ -37,11 +36,11 @@ def enroll_storage(db,root: Path, *, inspect=mount.inspect, allow_rootfs: bool=F
     try:mount.require_local(info)
     except ValueError as exc:raise WorkerError(str(exc)) from exc
     with db:
-        db.execute("INSERT INTO system_settings(key,value) VALUES('archive_mountpoint',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(info.target,))
+        sql.settings_set(db,'archive_mountpoint',info.target)
     return info
 
 def expected_mount(db) -> mount.Mount:
-    row=db.execute("SELECT value FROM system_settings WHERE key='archive_mount'").fetchone()
+    row=db.execute("SELECT value FROM system_settings WHERE `key`='archive_mount'").fetchone()
     if not row:raise WorkerError('archive storage has not been enrolled')
     try:
         value=json.loads(row[0])
@@ -77,7 +76,7 @@ def detector(config,scope):
     return active
 
 def storage_limits(db,config) -> tuple[int,int]:
-    values=dict(db.execute("SELECT key,value FROM system_settings WHERE key IN ('minimum_free','free_buffer')"))
+    values=dict(db.execute("SELECT `key`,value FROM system_settings WHERE `key` IN ('minimum_free','free_buffer')"))
     try:
         minimum=int(values.get('minimum_free',config.minimum_free))
         buffer=int(values.get('free_buffer',config.free_buffer))
@@ -138,7 +137,7 @@ def remove_empty_recording(config,db,path,observed,*,guard,active,now):
         with retention.exclusive_worker_lock(config.archive_lock):
             if not rotation_permitted() or not guard():return False
             with db:
-                db.execute('BEGIN IMMEDIATE')
+                sql.begin_write(db,'archive')
                 if protection.is_protected(db,relative) or active(path):return False
                 fd,info=open_confined(config.archive,relative,expected_size=0)
                 try:
@@ -184,22 +183,21 @@ def index_once(config,db, *, full: bool=True, now: float | None=None, camera=Non
     def persist_streams(connection):
         connection.executemany('DELETE FROM recording_stream_info WHERE relative_path=?',
                                ((name,) for name,has_audio in verified_streams.items() if has_audio is None))
-        connection.executemany('''INSERT INTO recording_stream_info(relative_path,has_audio) VALUES(?,?)
-            ON CONFLICT(relative_path) DO UPDATE SET has_audio=excluded.has_audio''',
-            ((name,int(has_audio)) for name,has_audio in verified_streams.items() if has_audio is not None))
+        for name,has_audio in verified_streams.items():
+            if has_audio is not None:sql.upsert(connection,'recording_stream_info',('relative_path','has_audio'),('relative_path',),('has_audio',),(name,int(has_audio)))
         verified_streams.clear();probed.clear()
     active=detector(config,'archive')
     report=archive.refresh(db,config.archive,config.timezone,inspect_duration=duration,
                            is_open=active,is_open_batch=getattr(active,'batch',None),mount_check=guard,min_age_seconds=30,now=now,dates=dates,on_verified=verified,on_persist=persist_streams,
-                           commit_guard=lambda:retention.shared_archive_lock(config.archive_lock),camera=camera,should_stop=should_stop,progress=progress,
+                           commit_guard=lambda:retention.index_write_guard(config.archive_lock),camera=camera,should_stop=should_stop,progress=progress,
                            remove_empty=lambda path,info:remove_empty_recording(config,db,path,info,guard=guard,active=active,now=now))
     if report.interrupted:return report
     if full and camera is None and dates is None and not (report.failed or report.skipped or report.empty_deferred):
         from . import metadata_retention
         try:
-            with retention.shared_archive_lock(config.archive_lock):
+            with retention.metadata_reconcile_guard(config.archive_lock):
                 metadata_retention.reconcile(db,guard=guard,complete=True,now=now)
-        except (retention.RetentionBusy,RuntimeError,sqlite3.Error) as exc:
+        except (retention.RetentionBusy,RuntimeError,*database.DB_ERRORS) as exc:
             logging.warning('AI archive reconciliation deferred: %s',type(exc).__name__)
     observations={}
     max_mtime=int(now+300)*1_000_000_000
@@ -208,7 +206,7 @@ def index_once(config,db, *, full: bool=True, now: float | None=None, camera=Non
             WHERE r.camera=? AND r.mtime_ns<=? ORDER BY r.mtime_ns DESC,r.id DESC LIMIT 1''',(slug,max_mtime)).fetchone()
         if latest is not None and latest[1] is not None:observations[slug]=(latest[0],bool(latest[1]))
     try:update_recorder_audio(db,observations,now=int(now))
-    except (sqlite3.Error,ValueError) as error:logging.error('Sunhill audio health error: %s',type(error).__name__)
+    except (*database.DB_ERRORS,ValueError) as error:logging.error('Sunhill audio health error: %s',type(error).__name__)
     return report
 
 def retention_once(config,db,*,preview: bool=True) -> retention.RetentionResult:
@@ -221,7 +219,7 @@ def retention_once(config,db,*,preview: bool=True) -> retention.RetentionResult:
             return storage_check()
         if not guard():raise WorkerError('archive mount mismatch')
         marker=identify(config.archive)
-        from . import backup
+        from . import backup, pending_index
         def is_protected(relative):
             if protection.is_protected(db,relative):return True
             if not backup.protected(db,relative):return False
@@ -242,14 +240,15 @@ def retention_once(config,db,*,preview: bool=True) -> retention.RetentionResult:
                              target=minimum+buffer,
                              lock_file=config.archive_lock,protected=is_protected,
                              active=detector(config,'archive'),preview=preview,mount_guard=guard,timezone_name=config.timezone,
-                             on_remove=note_remove if not preview else None)
+                             on_remove=note_remove if not preview else None,
+                             verified_index=(lambda relative,info:pending_index.indexed(db,relative,info)))
         if not preview:
             if removed_intervals:
                 from . import metadata_retention
                 try:
-                    with retention.shared_archive_lock(config.archive_lock):
+                    with retention.metadata_reconcile_guard(config.archive_lock):
                         metadata_retention.reconcile(db,guard=guard,removed=removed_intervals)
-                except (retention.RetentionBusy,RuntimeError,sqlite3.Error) as exc:
+                except (retention.RetentionBusy,RuntimeError,*database.DB_ERRORS) as exc:
                     logging.warning('AI rotation reconciliation deferred: %s',type(exc).__name__)
             state='rotation_ok' if result.reached_target else 'rotation_blocked'
             previous=db.execute("SELECT state FROM system_health WHERE name='rotation'").fetchone()
@@ -287,15 +286,15 @@ def update_recorder_faults(db, corrupt: set[str], *, blocked: set[str] | None=No
         raise ValueError('invalid recorder faults')
     now=int(time.time()) if now is None else now
     def existing(prefix,active):
-        return {name.split(':',1)[1] for name,state in db.execute('SELECT name,state FROM system_health WHERE name GLOB ?',(prefix+':*',)) if state==active}
+        return {name.split(':',1)[1] for name,state in db.execute('SELECT name,state FROM system_health WHERE LEFT(name,?)=?',((len(prefix)+1,prefix+':'))) if state==active}
     if all(existing(prefix,active)==slugs for prefix,active,_,slugs in groups):return
-    db.execute('BEGIN IMMEDIATE')
+    sql.begin_write(db,'authorization')
     try:
         for prefix,active,cleared,slugs in groups:
             old=existing(prefix,active)
             for slug,state in [(slug,active) for slug in sorted(slugs-old)]+[(slug,cleared) for slug in sorted(old-slugs)]:
                 key=prefix+':'+slug
-                db.execute('INSERT INTO system_health(name,state,changed_at) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET state=excluded.state,changed_at=excluded.changed_at',(key,state,now))
+                sql.upsert(db,'system_health',('name','state','changed_at'),('name',),('state','changed_at'),(key,state,now))
                 row=db.execute('SELECT id FROM cameras WHERE slug=?',(slug,)).fetchone()
                 db.execute('INSERT INTO pending_notifications(camera_id,source,state,created_at) VALUES(?,?,?,?)',(row[0] if row else None,slug,state,now))
         db.commit()
@@ -312,13 +311,13 @@ def update_recorder_audio(db, observations: dict, *, now: int | None=None) -> No
     now=int(time.time()) if now is None else now
     if now<0:raise ValueError('invalid observation time')
     maximum=(now+300)*1_000_000_000
-    db.execute('BEGIN IMMEDIATE')
+    sql.begin_write(db,'authorization')
     try:
         for slug,(mtime,has_audio) in sorted(observations.items()):
             row=db.execute("SELECT cameras.id FROM cameras JOIN camera_details ON camera_details.camera_id=cameras.id WHERE cameras.slug=? AND cameras.enabled=1 AND camera_details.record_mode ='rtsp'",(slug,)).fetchone()
             if not row:continue
             key='recorder_audio_seen:'+slug
-            previous=db.execute('SELECT value FROM system_settings WHERE key=?',(key,)).fetchone()
+            previous=db.execute('SELECT value FROM system_settings WHERE `key`=?',(key,)).fetchone()
             try:last=int(previous[0]) if previous else -1
             except (TypeError,ValueError) as exc:raise ValueError('invalid audio state') from exc
             if last>maximum:last=-1  # A corrected clock must not suppress future observations.
@@ -327,9 +326,8 @@ def update_recorder_audio(db, observations: dict, *, now: int | None=None) -> No
             state='recording_audio_ok' if has_audio else 'recording_audio_missing'
             health_key='recorder_audio:'+slug
             old=db.execute('SELECT state FROM system_health WHERE name=?',(health_key,)).fetchone()
-            db.execute('INSERT INTO system_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,str(timestamp)))
-            db.execute('''INSERT INTO system_health(name,state,changed_at) VALUES(?,?,?)
-                ON CONFLICT(name) DO UPDATE SET changed_at=CASE WHEN state<>excluded.state THEN excluded.changed_at ELSE changed_at END,state=excluded.state''',(health_key,state,now))
+            sql.settings_set(db,key,str(timestamp))
+            sql.system_health_set(db,health_key,state,now)
             if (not old and not has_audio) or (old and old[0]!=state):
                 db.execute('INSERT INTO pending_notifications(camera_id,source,state,created_at) VALUES(?,?,?,?)',(row[0],slug,state,now))
         db.commit()

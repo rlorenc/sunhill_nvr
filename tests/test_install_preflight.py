@@ -1,12 +1,14 @@
 import tempfile
 import unittest
 import subprocess
+import stat
+from types import SimpleNamespace
 from pathlib import Path
 from sys import path
 
 path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
-from sunhill_nvr.install_preflight import listening_ports, require_ports_free, require_systemd_operational
+from sunhill_nvr.install_preflight import listening_ports, require_ports_free, require_systemd_operational, require_trusted_install_parent
 
 
 HEADER = '  sl  local_address rem_address   st tx_queue rx_queue\n'
@@ -20,7 +22,7 @@ class PortPreflightTests(unittest.TestCase):
     def test_systemd_must_be_operational_before_installation(self):
         def status(state,code):
             def run(args,**kwargs):
-                self.assertEqual(args,['/usr/bin/systemctl','is-system-running']);self.assertEqual(kwargs['timeout'],10)
+                self.assertEqual(args,['/usr/bin/systemctl','is-system-running','--wait']);self.assertEqual(kwargs['timeout'],60)
                 return subprocess.CompletedProcess(args,code,stdout=state)
             return run
         self.assertEqual(require_systemd_operational(run=status(b'running\n',0)),'running')
@@ -28,8 +30,25 @@ class PortPreflightTests(unittest.TestCase):
         for state,code in ((b'offline',1),(b'starting',1),(b'maintenance',1),(b'stopping',1),(b'unknown',1),(b'running',1),(b'\xff',1)):
             with self.subTest(state=state,code=code):
                 with self.assertRaises(ValueError):require_systemd_operational(run=status(state,code))
-        def stalled(*args,**kwargs):raise subprocess.TimeoutExpired('systemctl',10)
+        def stalled(*args,**kwargs):raise subprocess.TimeoutExpired('systemctl',60)
         with self.assertRaises(ValueError):require_systemd_operational(run=stalled)
+    def test_privileged_install_parent_is_checked_without_modification(self):
+        def info(mode,uid=0):
+            def lstat(path):
+                self.assertEqual(path,Path('/opt'))
+                return SimpleNamespace(st_mode=mode,st_uid=uid)
+            return lstat
+        require_trusted_install_parent(lstat=info(stat.S_IFDIR|0o755))
+        for mode,uid in ((stat.S_IFDIR|0o775,0),(stat.S_IFDIR|0o757,0),
+                         (stat.S_IFDIR|0o755,1000),(stat.S_IFLNK|0o755,0),
+                         (stat.S_IFREG|0o644,0)):
+            with self.subTest(mode=mode,uid=uid):
+                with self.assertRaisesRegex(ValueError,'Installation parent /opt'):
+                    require_trusted_install_parent(lstat=info(mode,uid))
+        def missing(path):raise FileNotFoundError(path)
+        with self.assertRaisesRegex(ValueError,'Cannot inspect installation parent'):
+            require_trusted_install_parent(lstat=missing)
+
     def test_only_listening_ports_are_collected(self):
         self.assertEqual(listening_ports(HEADER + row(21) + row(8080, '01')), {21})
 

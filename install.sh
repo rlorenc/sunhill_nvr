@@ -6,11 +6,20 @@ export PYTHONDONTWRITEBYTECODE=1
 if [[ ${EUID} -ne 0 ]]; then printf '%s\n' 'Run as root.' >&2; exit 1; fi
 check_only=0
 retry_incomplete=0
+# 3.x is native MariaDB only. Existing 2.x installations are not upgraded here.
+if [[ "${1:-}" == --mariadb-cutover ]]; then
+    echo 'Sunhill NVR 3 requires a clean MariaDB installation; no database conversion is supported.' >&2
+    exit 1
+fi
 if [[ "${1:-}" == --check ]]; then check_only=1; shift; fi
 if [[ "${1:-}" == --retry-incomplete ]]; then retry_incomplete=1; shift; fi
 if [[ "${1:-}" == --rollback || "${1:-}" == --downgrade || "${1:-}" == --rollback-history ]]; then
     if (( check_only || retry_incomplete )); then echo 'Invalid rollback flags' >&2; exit 1; fi
     source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+    if ! PYTHONPATH="$source_dir/src" /usr/bin/python3 -c 'from pathlib import Path; from sunhill_nvr.config import load; cfg=load(Path("/opt/sunhill-nvr/config/config.json")); raise SystemExit(0 if int(Path("/opt/sunhill-nvr/current").resolve().name.split(".")[0])>=3 and cfg.mariadb is not None else 1)' 2>/dev/null; then
+        echo "Sunhill NVR 3 rollback requires an existing native MariaDB installation." >&2
+        exit 1
+    fi
     exec /usr/bin/python3 -u "$source_dir/scripts/update_cli.py" "$@"
 fi
 if [[ $# -gt 4 || $# -eq 3 ]]; then printf 'Usage: %s [--check|--retry-incomplete] [HOSTNAME [STORAGE_MOUNT [TLS_FULLCHAIN TLS_KEY]]|--update [RELEASE.tar.gz]]\n' "$0" >&2; exit 1; fi
@@ -18,8 +27,12 @@ if [[ "${1:-}" == --update ]]; then
     if (( check_only || retry_incomplete )) || [[ $# -gt 2 ]]; then printf 'Usage: %s --update [RELEASE.tar.gz]\n' "$0" >&2; exit 1; fi
     source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
     shift
-    if ! /usr/bin/python3 -c "import cryptography, paramiko"; then
-        printf "%s\n" "Install backup dependencies first: apt-get install -y python3-cryptography python3-paramiko" >&2
+    if ! PYTHONPATH="$source_dir/src" /usr/bin/python3 -c 'from pathlib import Path; from sunhill_nvr.config import load; cfg=load(Path("/opt/sunhill-nvr/config/config.json")); current=Path("/opt/sunhill-nvr/current").resolve().name; raise SystemExit(0 if int(current.split(".")[0])>=3 and cfg.mariadb is not None else 1)' 2>/dev/null; then
+        echo "Sunhill NVR 3 updates require an existing native MariaDB installation." >&2
+        exit 1
+    fi
+    if ! /usr/bin/python3 -c "import cryptography, paramiko, mariadb"; then
+        printf '%s\n' 'Install python3-cryptography python3-paramiko python3-mariadb-connector first.' >&2
         exit 1
     fi
     exec /usr/bin/python3 -u "$source_dir/scripts/update_cli.py" "$@"
@@ -112,6 +125,8 @@ try:mount.require_local(mount.inspect(Path(sys.argv[2])))
 except (ValueError,RuntimeError) as exc:raise SystemExit(str(exc))
 try:proc_scan.require_proc_visibility()
 except proc_scan.IncompleteScan as exc:raise SystemExit(str(exc))
+try:install_preflight.require_trusted_install_parent()
+except ValueError as exc:raise SystemExit(str(exc))
 try:install_preflight.require_systemd_operational()
 except ValueError as exc:raise SystemExit(str(exc))
 try:install_preflight.require_ports_free(lan_tls=bool(sys.argv[3]) or sys.argv[4]=='1',rtsp_only=True)
@@ -179,7 +194,8 @@ from pathlib import Path
 from sunhill_nvr.config import parse
 from sunhill_nvr.deployment import generate,preflight_unit_targets
 host,storage,directory,certificate=sys.argv[1:]
-raw={'hostname':host,'database':'/opt/sunhill-nvr/data/sunhill.sqlite',
+raw={'hostname':host,'database':'/opt/sunhill-nvr/data/state',
+     'mariadb':{'unix_socket':'/run/mysqld/mysqld.sock','database':'sunhill_nvr','user':'sunhill_nvr','password_file':'/opt/sunhill-nvr/config/mariadb.password'},
      'archive':storage+'/kamery','staging':storage+'/.sunhill-staging',
      'exports':storage+'/.sunhill-exports','archive_lock':'/opt/sunhill-nvr/data/archive.lock',
      'activity_socket':'/run/sunhill-nvr/activity.sock','control_state':'/opt/sunhill-nvr/control',
@@ -242,7 +258,10 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update
 package_install_started=1
 packages=(python3 python3-cryptography python3-paramiko gunicorn ffmpeg openssl nginx curl util-linux tzdata ca-certificates liblz4-1)
+packages+=(mariadb-server python3-mariadb-connector)
 apt-get install -y "${packages[@]}"
+/usr/bin/python3 -c "import mariadb"
+systemctl enable --now mariadb.service
 validate_executable_dependencies /usr/bin/python3 /usr/bin/gunicorn /usr/bin/ffmpeg /usr/bin/ffprobe \
     /usr/bin/openssl /usr/sbin/nginx /usr/bin/findmnt /usr/bin/systemctl \
     /usr/bin/systemd-analyze /usr/sbin/runuser
@@ -313,13 +332,14 @@ done
 
 install -o root -g root -m 0755 "$tmp/go2rtc" /opt/sunhill-nvr/bin/go2rtc
 install -o root -g sunhill -m 0640 "$tmp/config.json" /opt/sunhill-nvr/config/config.json
+# Provision the schema before any application worker or setup token exists.
+PYTHONPATH="$source_dir/src" /usr/bin/python3 -u "$source_dir/scripts/mariadb_install.py"
 setup_token=''
 if [[ "${SUNHILL_INSTALL_CONSOLE_ADMIN:-}" == 1 ]]; then
     runuser -u sunhill -- env PYTHONPATH=/opt/sunhill-nvr/current/app /usr/bin/python3 -m sunhill_nvr.cli init
 else
     setup_token=$(runuser -u sunhill -- env PYTHONPATH=/opt/sunhill-nvr/current/app /usr/bin/python3 -m sunhill_nvr.cli init-setup)
 fi
-runuser -u sunhill -- env PYTHONPATH=/opt/sunhill-nvr/current/app /usr/bin/python3 -m sunhill_nvr.cli migrate --rtsp-only
 runuser -u sunhill -- env PYTHONPATH=/opt/sunhill-nvr/current/app /usr/bin/python3 -m sunhill_nvr.cli enroll-storage "${enroll_options[@]}"
 for file in "$tmp"/generated/units/*; do
     target="/etc/systemd/system/$(basename "$file")"

@@ -1,9 +1,10 @@
 """Persist protected archive paths. Protected fragments protect their source files."""
 from __future__ import annotations
+from .mariadb_runtime import Connection
 import contextlib
 import time
 from pathlib import PurePosixPath
-import sqlite3
+from . import sql_dialect as sql
 
 MAX_BATCH = 5000
 
@@ -16,7 +17,7 @@ def validate_relative(value: str) -> None:
     if str(path)!=value:
         raise ValueError('non-canonical recording path')
 
-def protect(db: sqlite3.Connection, paths: list[str], user_id: int, reason: str = '', *, now: int | None = None) -> int:
+def protect(db: Connection, paths: list[str], user_id: int, reason: str = '', *, now: int | None = None) -> int:
     if not 1 <= len(paths) <= MAX_BATCH or user_id <= 0 or len(reason)>512 or '\0' in reason:
         raise ValueError('invalid protection request')
     for p in paths:validate_relative(p)
@@ -24,22 +25,23 @@ def protect(db: sqlite3.Connection, paths: list[str], user_id: int, reason: str 
     unique=tuple(dict.fromkeys(paths))
     count=0
     with contextlib.nullcontext() if db.in_transaction else db:
+        sql.ensure_write(db,'archive')
         for p in unique:
             # Only files already indexed as recordings may be protected.
             if not db.execute('SELECT 1 FROM recordings WHERE relative_path=?',(p,)).fetchone():
                 raise ValueError('unknown recording')
-            c=db.execute('INSERT OR IGNORE INTO protected_files(relative_path,reason,created_by,created_at) VALUES (?,?,?,?)',(p,reason,user_id,now))
-            count+=c.rowcount
+            count+=sql.insert_once(db,'protected_files',('relative_path','reason','created_by','created_at'),('relative_path',),(p,reason,user_id,now))
     return count
 
-def is_protected(db: sqlite3.Connection, relative: str) -> bool:
+def is_protected(db: Connection, relative: str) -> bool:
     validate_relative(relative)
     return db.execute('SELECT 1 FROM protected_files WHERE relative_path=?',(relative,)).fetchone() is not None
 
-def unprotect(db: sqlite3.Connection, paths: list[str]) -> int:
+def unprotect(db: Connection, paths: list[str]) -> int:
     if len(paths)>MAX_BATCH:raise ValueError('too many recordings')
     for p in paths:validate_relative(p)
     with contextlib.nullcontext() if db.in_transaction else db:
+        sql.ensure_write(db,'archive')
         count=0
         for p in set(paths):count+=db.execute('DELETE FROM protected_files WHERE relative_path=?',(p,)).rowcount
         return count
