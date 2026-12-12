@@ -1,5 +1,7 @@
 # Sunhill NVR
 
+**Audyt 3.0.18:** `bash healthcheck.sh` (pełny audyt bez argumentów, tylko odczyt; zob. [instrukcja](docs/instalacja-3.0.18.md)).
+
 **3.0.0 (kandydat do odbioru): wyłącznie natywna MariaDB/InnoDB.** Nowa, pusta instalacja Ubuntu 26.04, bez konwersji ani aktualizacji instalacji 2.x. Szczegóły: [instalacja 3.0.0 i podłączenie istniejących MP4](docs/instalacja-3.0.0.md). Historia poprzednich wersji jest zachowana w Git i dokumentach historycznych; ich instrukcje bazodanowe nie obowiązują w 3.0.0.
 
 **Niezależny rejestrator sieciowy IP do monitoringu wizyjnego.**

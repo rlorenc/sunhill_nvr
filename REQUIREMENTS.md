@@ -1,5 +1,13 @@
 # Wymagania Sunhill NVR
 
+## 3.0.18 - decyzja użytkownika
+
+Jeden skrypt `healthcheck.sh` bez opcji. Domyślnie wykonuje wszystkie sekcje pełnego audytu, w tym kontrolę JSON historii AI, RTSP, porównanie archiwum z bazą oraz rozmiary MariaDB. Szczegółowe polecenia pojawiają się przy problemach. Zachować bezpieczeństwo i zakres 3.0.17.
+
+## 3.0.17 - decyzja użytkownika
+
+Jeden skrypt diagnostyczny uruchamiany na NVR: stan usług, logi, kamery a baza i pliki, dane bazy, błędy i kolejki, jawny wynik z poleceniami szczegółowymi; w tym pełny raport rozmiaru bazy i tabel. Zachować bezpieczeństwo i dotychczasowe funkcjonalności.
+
 ## 3.0.16 - decyzja użytkownika
 
 Równoległa indeksacja historyczna i dynamiczna współbieżność, asynchroniczne przygotowanie rotacji, niezależne incydenty backupu, sprzątanie osieroconych rezerwacji i diagnostyka fragmentacji MariaDB. Bez puli połączeń MariaDB i zmian max_connections (użytkownik samodzielnie ustala limit), bez panelu i automatycznej modyfikacji historycznych MP4. Zachować funkcjonalność, bezpieczeństwo i zgodność aktualizacji. Odbiór rzeczywisty i stabilizacja pozostają otwarte.

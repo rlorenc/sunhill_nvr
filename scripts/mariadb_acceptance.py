@@ -54,7 +54,8 @@ MANDATORY=('test_fresh_schema_setup_and_snapshot_roundtrip','test_native_archive
            'test_native_scoped_historical_commit_while_other_camera_locked',
            'test_native_parallel_index_checkpoint_busy_camera',
            'test_native_distinct_backup_incidents_and_total_budget',
-           'test_native_reservation_cleanup_keeps_queued_and_running')
+           'test_native_reservation_cleanup_keeps_queued_and_running',
+           'test_native_system_audit_readonly_schema_size_and_status')
 
 
 def require_isolated():
