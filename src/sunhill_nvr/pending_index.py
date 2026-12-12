@@ -15,7 +15,7 @@ import re
 import stat
 import tempfile
 from pathlib import Path
-from . import archive, database, retention, workers
+from . import archive, backup_queue, database, retention, workers
 from .files import open_confined
 from .rotation import CAMERA, VIDEO
 
@@ -133,7 +133,7 @@ def replay_batch(cfg,db,entries):
             logging.debug('Pending index hint not replayed: %s (%s)',entry.name,type(error).__name__)
     if not hints:return 0
     guard=workers.storage_guard(db,cfg.archive)
-    ready=[];acknowledgements=[]
+    ready=[];acknowledgements=[];published=set()
     with retention.wait_index_write_guard(cfg.archive_lock,timeout=0.5):
         if not workers.writes_permitted() or not guard():return 0
         stats={};usable=[]
@@ -145,14 +145,17 @@ def replay_batch(cfg,db,entries):
         known=indexed_many(db,stats)
         for entry,relative,signature,inspection,identity,info in usable:
             if relative in known:
-                acknowledgements.append((entry,identity));continue
+                acknowledgements.append((entry,identity));published.add(relative);continue
             if (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns)!=signature:continue
             ready.append((cfg.archive/relative,signature,inspection,info.st_ctime_ns))
         committed=archive.index_published_batch(db,cfg.archive,cfg.timezone,ready,mount_check=guard) if ready else set()
         for entry,relative,signature,inspection,identity,info in usable:
-            if relative in committed:acknowledgements.append((entry,identity))
+            if relative in committed:acknowledgements.append((entry,identity));published.add(relative)
     # The marker inode comparison protects a newer publication even after
     # releasing the archive guard. No filesystem sync inside a SQL lock.
+    # A DB outage here keeps the durable markers. Replaying a committed
+    # index is idempotent and only then acknowledges the backup hints.
+    if published:backup_queue.publish_indexed(db,published)
     for entry,identity in acknowledgements:ack(entry,identity)
     return len(acknowledgements)
 
@@ -167,15 +170,15 @@ def replay(cfg,db,entry):
             # External removal is possible; the hint is retained for diagnosis.
             return False
         try:
-            if indexed(db,relative,info):
-                ack(entry,identity);return True
-            if (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns)!=signature:
+            already=indexed(db,relative,info)
+            if not already and (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns)!=signature:
                 # Normal scan must verify the replacement. Do not trust stale
                 # probe metadata for a different file under the same name.
                 return False
         finally:os.close(fd)
-        archive.index_published(db,cfg.archive,cfg.archive/relative,cfg.timezone,signature,inspection,mount_check=guard)
-        ack(entry,identity);return True
+        if not already:archive.index_published(db,cfg.archive,cfg.archive/relative,cfg.timezone,signature,inspection,mount_check=guard)
+    backup_queue.publish_indexed(db,[relative])
+    ack(entry,identity);return True
 
 
 def entries(cfg):

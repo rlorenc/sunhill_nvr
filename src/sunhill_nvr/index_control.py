@@ -1,4 +1,4 @@
-"""Durable administrator requests for the existing single index worker."""
+"""Durable administrator requests with a single checkpoint coordinator."""
 from __future__ import annotations
 from datetime import date,timedelta
 import json
@@ -114,6 +114,59 @@ def totals(base,report=None):
     return {k:int(base.get(k,0))+(getattr(report,k) if report is not None else 0) for k in COUNTERS}
 
 
+def select_units(pending, limit, attempted=()):
+    """One camera per dispatch, no retry of a deferred unit in this pass."""
+    seen=set();attempted=set(attempted);selected=[]
+    for unit in pending:
+        slug,day=unit
+        if slug in seen or tuple(unit) in attempted:continue
+        selected.append(list(unit));seen.add(slug)
+        if len(selected)>=limit:break
+    return selected
+
+
+def parallel_units(config, units, ident, marker, *, stop, progress):
+    """Workers own their connections; only the coordinator writes checkpoint.
+
+    Yield completed units immediately. Cancellation joins all workers; an
+    uncheckpointed unit is safely replayed, never presumed complete.
+    """
+    import contextlib
+    import threading
+    from concurrent.futures import ThreadPoolExecutor,wait,FIRST_COMPLETED
+    from . import database,workers
+    from .rotation_metadata import storage_token
+    cancelled=threading.Event();lock=threading.Lock();reports={}
+    def run_unit(unit):
+        slug,day=unit
+        with contextlib.closing(database.open_db(database.target(config))) as connection:
+            local_stop=StopPoll(lambda:read(connection),ident,lambda:cancelled.is_set() or not workers.writes_permitted())
+            if storage_token(config.archive,workers.identify(config.archive))!=marker:
+                raise RuntimeError('archive changed before historical unit')
+            def report(value):
+                with lock:reports[tuple(unit)]=value
+            return workers.index_once(config,connection,camera=slug,dates={date.fromisoformat(day)},
+                should_stop=local_stop,progress=report,probe_workers=1)
+    with ThreadPoolExecutor(max_workers=len(units),thread_name_prefix='historical-index') as pool:
+        tasks={pool.submit(run_unit,unit):unit for unit in units}
+        try:
+            while tasks:
+                if stop():cancelled.set();return
+                done,_=wait(tasks,timeout=.25,return_when=FIRST_COMPLETED)
+                if done:
+                    for future in sorted(done,key=lambda f:units.index(tasks[f])):
+                        unit=tasks.pop(future)
+                        with lock:reports.pop(tuple(unit),None)
+                        try:result=future.result();error=None
+                        except Exception as exc:result=None;error=exc
+                        yield unit,result,error
+                with lock:current=dict(reports)
+                progress(list(tasks.values()),current)
+        finally:
+            cancelled.set()
+            for future in tasks:future.cancel()
+
+
 def run(config,db,*,automatic,should_stop):
     from . import workers, retention, database, archive
     from .rotation import archive_directories
@@ -165,45 +218,68 @@ def run(config,db,*,automatic,should_stop):
         recent()
     # One date per camera before the next date. Commit each unit independently;
     # the current unit may replay after a crash, but earlier units never do.
-    attempted=0;limit=len(pending);consecutive_busy=0
-    while pending and attempted<limit and not stop():
-        slug,day=pending[0];unit=[slug,day];attempted+=1
+    attempted=set();consecutive_busy=0
+    from .auxiliary_budget import historical_workers,sample
+    native=isinstance(db,database.Connection) and database.is_mariadb_target(getattr(config,'mariadb',None))
+    while pending and not stop():
+        width=historical_workers(sample()) if native else 1
+        if native:
+            from .storage import space_for
+            minimum,_=workers.storage_limits(db,config)
+            if space_for(config.archive).free_for_service<minimum:width=1
+        units=select_units(pending,width,attempted)
+        if not units:break
+        attempted.update(map(tuple,units))
         if not guard():raise RuntimeError('archive changed during index job')
-        if not update(db,ident,current_camera=slug,current_day=day,error=None):return None
+        slug,day=units[0]
+        if not update(db,ident,current_camera=slug,current_day=day,current_units=units,worker_count=len(units),error=None):return None
         next_progress=0.0
-        try:
-            result=workers.index_once(config,db,camera=slug,dates={date.fromisoformat(day)},should_stop=stop,progress=progress)
-            if result.interrupted or stop():return result
-        except retention.RetentionBusy:
-            # Keep durable queue and give the next camera/day a chance. Never
-            # discard committed batches or mark this scan as failed/done.
-            if stop():return archive.ScanReport(**base,interrupted=True)
-            pending.append(pending.pop(0));consecutive_busy+=1
-            if not checkpoint(error='RetentionBusy',**base):return None
-            if consecutive_busy>=3:break
-            continue
-        except Exception as exc:
-            if database.is_transient(exc):raise
-            logging.exception('Sunhill historical index unit failed: %s %s',slug,day)
-            result=None
-            failures.append({'unit':unit,'error':type(exc).__name__})
-        consecutive_busy=0
-        if result is not None:
-            if result.failed or result.skipped or result.empty_deferred:
-                failures.append({'unit':unit,'error':'IncompleteScan','counts':totals({},result)})
-            else:
-                base=totals(base,result);completed.append(unit)
-        pending.pop(0)
-        status=dict(by_camera.get(slug,{'done':0,'failed':0}))
-        field='done' if result is not None and not (result.failed or result.skipped or result.empty_deferred) else 'failed'
-        status[field]+=1;by_camera[slug]=status
-        if not checkpoint(error=None,**base):return None
-        # No file traversal: rmdir is atomic and refuses non-empty directories.
-        try:workers.cleanup_archive_directory(config,db,slug+'/'+day.replace('-','/'))
-        except (OSError,RuntimeError):logging.warning('Historical empty directory cleanup deferred')
+        def parallel_progress(active,reports):
+            nonlocal next_progress
+            if time.monotonic()<next_progress:return
+            aggregate=dict(base)
+            for report in reports.values():aggregate=totals(aggregate,report)
+            if not update(db,ident,current_units=active,**aggregate):stop.stopped=True
+            next_progress=time.monotonic()+1.0
+        def single():
+            try:
+                extra={'probe_workers':1} if native and width==1 else {}
+                result=workers.index_once(config,db,camera=slug,dates={date.fromisoformat(day)},should_stop=stop,progress=progress,**extra)
+            except Exception as exc:yield units[0],None,exc
+            else:yield units[0],result,None
+        import contextlib
+        outcomes=parallel_units(config,units,ident,marker,stop=stop,progress=parallel_progress) if len(units)>1 else single()
+        with contextlib.closing(outcomes):
+            for unit,result,error in outcomes:
+                slug,day=unit
+                if stop() or (result is not None and result.interrupted):return archive.ScanReport(**base,interrupted=True)
+                if isinstance(error,retention.RetentionBusy):
+                    pending.remove(unit);pending.append(unit);consecutive_busy+=1
+                    if not checkpoint(error='RetentionBusy',**base):return None
+                    continue
+                if error is not None:
+                    if database.is_transient(error):raise error
+                    logging.error('Sunhill historical index unit failed: %s %s (%s)',slug,day,type(error).__name__)
+                    failures.append({'unit':unit,'error':type(error).__name__})
+                consecutive_busy=0
+                if result is not None:
+                    if result.failed or result.skipped or result.empty_deferred:
+                        failures.append({'unit':unit,'error':'IncompleteScan','counts':totals({},result)})
+                    else:
+                        base=totals(base,result);completed.append(unit)
+                pending.remove(unit)
+                status=dict(by_camera.get(slug,{'done':0,'failed':0}))
+                field='done' if result is not None and not (result.failed or result.skipped or result.empty_deferred) else 'failed'
+                status[field]+=1;by_camera[slug]=status
+                if not checkpoint(error=None,**base):return None
+                try:workers.cleanup_archive_directory(config,db,slug+'/'+day.replace('-','/'))
+                except (OSError,RuntimeError):logging.warning('Historical empty directory cleanup deferred')
+        if consecutive_busy>=3:break
         recent()
     if stop():return archive.ScanReport(**base,interrupted=True)
-    if pending:return archive.ScanReport(**base,interrupted=True)
+    if pending:
+        checkpoint(current_units=[],worker_count=0,**base)
+        return archive.ScanReport(**base,interrupted=True)
     # Clean empty year/month directories found during planning, one lock per
     # directory; an interruption preserves the remaining maintenance entries.
     while empty and not stop():
@@ -229,5 +305,5 @@ def run(config,db,*,automatic,should_stop):
         except retention.RetentionBusy:
             checkpoint(error='RetentionBusy',**base);return archive.ScanReport(**base,interrupted=True)
         if stop():return archive.ScanReport(**base,interrupted=True)
-    checkpoint(state='done',error=None,finished=int(time.time()),current_camera=None,current_day=None,**base)
+    checkpoint(state='done',error=None,finished=int(time.time()),current_camera=None,current_day=None,current_units=[],worker_count=0,**base)
     return archive.ScanReport(**base)

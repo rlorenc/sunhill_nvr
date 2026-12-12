@@ -73,6 +73,17 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(self.raw.actions,['begin','rollback'])
         self.assertEqual(len(self.raw.queries),1);self.assertIn('FOR UPDATE',self.raw.queries[0][0])
         self.assertFalse(self.db.in_transaction)
+    def test_shared_archive_lock_never_upgrades_and_resets_after_commit(self):
+        with self.db:
+            self.db.begin();self.db.lock_shared('archive');self.db.lock_shared('archive')
+            with self.assertRaises(RuntimeError):self.db.lock('archive')
+            with self.assertRaises(RuntimeError):self.db.lock_shared('backup')
+        self.assertEqual(len(self.raw.queries),1)
+        self.assertIn('LOCK IN SHARE MODE',self.raw.queries[0][0])
+        with self.db:sql.begin_write(self.db,'archive')
+        self.assertIn('FOR UPDATE',self.raw.queries[-1][0])
+        with self.assertRaises(RuntimeError):self.db.execute('SELECT name FROM sunhill_runtime_locks LOCK IN SHARE MODE')
+
     def test_deadlock_and_timeout_require_new_connection(self):
         for number in (1205,1213):
             with contextlib.closing(rt.Connection(raw:=FakeRaw())) as db:

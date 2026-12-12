@@ -179,7 +179,7 @@ class EmptyCleanupTests(unittest.TestCase):
             file.parent.mkdir(parents=True);file.touch();os.utime(file,(1,1))
             cfg=SimpleNamespace(archive=root,archive_lock=root.parent/'archive.lock')
             db=MagicMock();observed=file.stat();now=time.time()+90000
-            with patch('sunhill_nvr.workers.rotation_permitted',return_value=True),patch('sunhill_nvr.workers.protection.is_protected',side_effect=[False,True]) as protected,patch('sunhill_nvr.workers.sql.begin_write') as begin:
+            with patch('sunhill_nvr.workers.rotation_permitted',return_value=True),patch('sunhill_nvr.workers.protection.is_protected',side_effect=[False,True]) as protected,patch('sunhill_nvr.export_reservations.protected',return_value=False),patch('sunhill_nvr.workers.sql.begin_write') as begin:
                 def active(_):
                     begin.assert_not_called()
                     with self.assertRaises(retention.RetentionBusy):

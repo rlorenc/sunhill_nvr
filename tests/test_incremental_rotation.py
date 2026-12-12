@@ -132,6 +132,6 @@ class RotationBatchTests(unittest.TestCase):
         # the previous small goal even when the recorder reserve recovers.
         values=iter([90,5]+list(range(15,156,10)))
         result=retention.run(self.root,self.identity,minimum=145,target=150,lock_file=self.lock,
-            protected=lambda _:False,active=lambda _:False,preview=False,free=lambda _:next(values),
+            protected=lambda _:False,active=lambda _:False,preview=False,free=lambda _:next(values,155),
             cycle_goal=lambda free:retention.cycle_target(free,50,100,10))
         self.assertTrue(result.reached_target);self.assertFalse(result.limited)

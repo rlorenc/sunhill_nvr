@@ -79,8 +79,8 @@ class AuxiliaryTests(unittest.TestCase):
         def stop_after_start(_,stopping):
             barrier.wait(5);stopping[0]=True
         with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp);config=SimpleNamespace(archive=root,exports=root,archive_lock=root/'lock')
-            with patch.object(cli.signal,'signal'),patch.object(cli.database,'target',return_value='test'),patch.object(cli.database,'open_db',side_effect=open_db),patch.object(cli.workers,'writes_permitted',return_value=True),patch.object(cli.workers,'storage_limits',return_value=(0,0)),patch.object(cli.workers,'storage_guard',return_value=lambda:True),patch.object(budget,'current',return_value=budget.Budget(4,2)),patch.object(cli,'run_one',side_effect=run_one),patch.object(cli,'sleep_interruptibly',side_effect=stop_after_start):
+            root=Path(tmp);config=SimpleNamespace(archive=root,exports=root,archive_lock=root/'lock',database=root/'state')
+            with patch.object(cli.signal,'signal'),patch.object(cli.database,'target',return_value='test'),patch.object(cli.database,'open_db',side_effect=open_db),patch.object(cli.workers,'writes_permitted',return_value=True),patch.object(cli.workers,'storage_limits',return_value=(0,0)),patch.object(cli.workers,'storage_guard',return_value=lambda:True),patch.object(budget,'current',return_value=budget.Budget(4,2)),patch('sunhill_nvr.export_reservations.expire_leases'),patch('sunhill_nvr.export_reservations.cleanup',return_value=0),patch.object(cli,'run_one',side_effect=run_one),patch.object(cli,'sleep_interruptibly',side_effect=stop_after_start):
                 cli.export_loop(config)
         self.assertEqual(len(connections),2);self.assertIsNot(connections[0],connections[1]);self.assertNotEqual(connections[0].owner,connections[1].owner)
         self.assertTrue(all(db.close.called for db in connections))

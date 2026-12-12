@@ -74,10 +74,11 @@ def sleep_interruptibly(interval: float, stopping: list[bool], *, monotonic=time
 
 def export_loop(config, *, interval: float=3.0, once: bool=False) -> None:
     from concurrent.futures import ThreadPoolExecutor
-    from . import auxiliary_budget
+    from . import auxiliary_budget,auxiliary_slots,export_reservations
     from .storage import space_for
     stopping=[False]
     next_cleanup=0.0
+    next_reservation_cleanup=0.0
     def stop(signum,frame):stopping[0]=True
     if not once:
         signal.signal(signal.SIGTERM,stop);signal.signal(signal.SIGINT,stop)
@@ -92,7 +93,8 @@ def export_loop(config, *, interval: float=3.0, once: bool=False) -> None:
                 if once:raise
                 return None
             if not guard():return None
-            live_limit=min(limit,auxiliary_budget.current(config,db).export)
+            budget=auxiliary_budget.current(config,db)
+            live_limit=min(limit,budget.export)
             if not live_limit:return None
             limits=[minimum,0.0]
             def should_yield():
@@ -101,11 +103,15 @@ def export_loop(config, *, interval: float=3.0, once: bool=False) -> None:
                 if now>=limits[1]:
                     limits[:]=[workers.storage_limits(db,config)[0],now+2]
                 return space_for(config.archive).free_for_service<=limits[0]
-            return run_one(db,config.archive,config.exports,archive_lock=config.archive_lock,
-                           minimum_free=minimum,mount_guard=guard,max_running=live_limit,
-                           should_yield=should_yield,encoder_threads=max(1,min(4,auxiliary_budget.sample().cpus//(2*live_limit))))
+            with auxiliary_slots.acquire(config.database.parent,'export',1,auxiliary_slots.capacity(budget)) as admitted:
+                if not admitted:return None
+                return run_one(db,config.archive,config.exports,archive_lock=config.archive_lock,
+                               minimum_free=minimum,mount_guard=guard,max_running=live_limit,
+                               should_yield=should_yield,encoder_threads=max(1,min(4,auxiliary_budget.sample().cpus//(2*live_limit))))
 
     def cleanup(db):
+        export_reservations.expire_leases(db)
+        export_reservations.cleanup_pending(db)
         cleanup_stale_temporary(db,config.exports,active=lambda path:activity_rpc.query(config.activity_socket,'exports',[str(path.relative_to(config.exports))])[0])
 
     if once:
@@ -131,6 +137,12 @@ def export_loop(config, *, interval: float=3.0, once: bool=False) -> None:
                     try:
                         with contextlib.closing(database.open_db(database.target(config))) as db:
                             limit=auxiliary_budget.current(config,db).export
+                            if time.monotonic()>=next_reservation_cleanup:
+                                # Expired jobs otherwise remain active while the
+                                # low-space policy prevents any new claims.
+                                if not active:export_reservations.expire_leases(db)
+                                export_reservations.cleanup_pending(db)
+                                next_reservation_cleanup=time.monotonic()+60
                             ready=db.execute("SELECT 1 FROM export_jobs WHERE status='queued' OR (status='running' AND lease_until<=?) LIMIT 1",(int(time.time()),)).fetchone()
                             if ready and limit>len(active):
                                 for _ in range(limit-len(active)):active.add(pool.submit(run_slot,limit))
@@ -423,7 +435,12 @@ def main(argv=None) -> int:
     if args.command=='stream-health-worker':periodic(config,workers.streams_once,300,once=args.once,cancellable=True);return 0
     if args.command=='recorder-worker':recorder_loop(config,once=args.once);return 0
     if args.command=='retention-worker':
-        periodic(config,lambda c,d:workers.retention_once(c,d,preview=not args.apply),workers.retention.ROTATION_INTERVAL if args.apply else 60,once=args.once);return 0
+        if args.apply and not args.once:
+            from .rotation_preparation import RotationPreparation
+            with RotationPreparation() as preparation:
+                periodic(config,lambda c,d:workers.retention_once(c,d,preview=False,preparation=preparation),workers.retention.ROTATION_INTERVAL)
+        else:periodic(config,lambda c,d:workers.retention_once(c,d,preview=not args.apply),workers.retention.ROTATION_INTERVAL if args.apply else 60,once=args.once)
+        return 0
     if args.command=='retention-preview-worker':periodic(config,workers.retention_preview_once,10,once=args.once);return 0
     if args.command=='enroll-storage':
         from .storage_paths import remember_location

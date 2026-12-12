@@ -57,3 +57,12 @@ def current(config,db) -> Budget:
     try:free=space_for(config.archive).free_for_service
     except OSError:return Budget(1,0)
     return calculate(free,minimum,buffer,sample())
+
+
+def historical_workers(pressure: Pressure) -> int:
+    """Reserve capacity for live recording and priority rotation. Missing PSI
+    or RAM telemetry never enables extra workers. Re-evaluate each dispatch."""
+    if (pressure.cpus<4 or pressure.load>=.65 or pressure.memory_fraction is None
+            or pressure.memory_fraction<.20 or pressure.io_wait is None or pressure.io_wait>=8):return 1
+    if pressure.cpus>=8 and pressure.load<.35 and pressure.memory_fraction>=.30 and pressure.io_wait<3:return 3
+    return 2

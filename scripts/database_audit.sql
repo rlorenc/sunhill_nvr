@@ -40,3 +40,14 @@ SELECT `key`,value FROM system_settings WHERE `key` LIKE 'history_retention_3_0_
 SELECT COUNT(*) AS orphan_recording_identities FROM recording_identity i LEFT JOIN recordings r ON r.relative_path=i.relative_path WHERE r.id IS NULL;
 SELECT COUNT(*) AS orphan_stream_info FROM recording_stream_info s LEFT JOIN recordings r ON r.relative_path=s.relative_path WHERE r.id IS NULL;
 SELECT COUNT(*) AS inactive_failed_exports_eligible_for_age_policy FROM export_jobs WHERE status='failed' AND result_name IS NULL AND worker IS NULL AND lease_until IS NULL;
+-- 3.0.16: allocated and reusable-space estimates, NOT reclaimable OS bytes.
+-- DATA_FREE may refer to a shared tablespace; do not sum it across tables.
+SELECT TABLE_NAME, ENGINE, TABLE_ROWS AS estimated_rows,
+       ROUND((DATA_LENGTH+INDEX_LENGTH)/1048576,2) AS allocated_mib,
+       ROUND(DATA_FREE/1048576,2) AS reported_free_mib,
+       ROUND(100*DATA_FREE/NULLIF(DATA_LENGTH+INDEX_LENGTH+DATA_FREE,0),2) AS reported_free_pct
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA=DATABASE() AND ENGINE='InnoDB'
+ORDER BY DATA_FREE DESC,TABLE_NAME;
+SHOW VARIABLES WHERE Variable_name IN ('innodb_file_per_table','innodb_page_size','max_connections');
+SHOW GLOBAL STATUS WHERE Variable_name IN ('Threads_connected','Max_used_connections','Threads_running','Innodb_buffer_pool_pages_free','Innodb_buffer_pool_pages_dirty');

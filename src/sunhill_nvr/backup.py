@@ -19,7 +19,7 @@ import threading
 import time
 import unicodedata
 import weakref
-from . import archive_time,database,export_service,recording_settings,security,workers,backup_transport,sql_dialect as sql
+from . import archive_time,database,export_service,recording_settings,security,workers,backup_transport,backup_queue,sql_dialect as sql
 from .files import acquire_shared,open_confined,recorded_identity
 from .retention import shared_archive_lock,exclusive_worker_lock,RetentionBusy
 from .storage import space_for
@@ -269,34 +269,53 @@ def unresolved_transfers(db,jid):
         ORDER BY a.relative_path""",(jid,))]
 
 
-def discover(db,jid,start,end):
-    """Select all identifiable, published originals that intersect the UTC range.
+def _candidate(row,start,end,as_of):
+    cid,slug,path,first,second,duration,size,mtime,device,inode,ctime_ns,rid=row
+    try:
+        if second:return None
+        instant=export_service.parse_instant(first)
+        seconds=archive_time.coverage_duration(path,first,second,duration,mtime,as_of)
+        if seconds<=0:return None
+        a=max(instant,start);b=min(instant+timedelta(seconds=seconds),end)
+        if b<=a:return None
+        identity=recorded_identity(device,inode,ctime_ns)
+        backup_transport.components(path)
+        return (cid,path,a.isoformat(),b.isoformat(),size,mtime,identity,rid,slug,instant.isoformat(),(instant+timedelta(seconds=seconds)).isoformat())
+    except (TypeError,ValueError,OverflowError):return None
 
-    An ambiguous legacy timestamp must not suppress the rest of that camera.
-    Gaps are measured independently from the intervals actually uploaded.
+
+def discover(db,jid,start,end, *, queued=False, now=None, limit=64):
+    """Full historical reconciliation or bounded concrete-path queue lookup.
+
+    Never use a queue row as evidence of file identity or coverage. Both
+    paths use current recordings and the same UTC/duration validation.
     """
-    files=[];seen=set(r[0] for r in db.execute('SELECT relative_path FROM backup_files WHERE job_id=?',(jid,)))
-    lower=(start-timedelta(days=1,seconds=1)).isoformat();upper=(end+timedelta(seconds=1)).isoformat();as_of=archive_time.now()
-    for cid,slug in db.execute('SELECT camera_id,slug FROM backup_cameras WHERE job_id=? ORDER BY camera_id',(jid,)):
-        if db.execute('SELECT slug FROM cameras WHERE id=?',(cid,)).fetchone()!=(slug,):continue
-        rows=db.execute('''SELECT r.relative_path,r.utc_first,r.utc_second,r.duration,r.file_size,r.mtime_ns,i.device,i.inode,i.ctime_ns,r.id
-            FROM recordings r LEFT JOIN recording_identity i ON i.relative_path=r.relative_path
-            WHERE r.camera=? AND r.utc_first>=? AND r.utc_first<=? AND r.utc_second IS NULL''',(slug,lower,upper))
-        for path,first,second,duration,size,mtime,device,inode,ctime_ns,rid in rows:
-            if path in seen:continue
-            try:
-                instant=export_service.parse_instant(first)
-                seconds=archive_time.coverage_duration(path,first,second,duration,mtime,as_of)
-                if seconds<=0:continue
-                a=max(instant,start);b=min(instant+timedelta(seconds=seconds),end)
-                if b<=a:continue
-                identity=recorded_identity(device,inode,ctime_ns)
-                # Validate the remote path before creating a transfer.
-                backup_transport.components(path)
-                files.append((cid,path,a.isoformat(),b.isoformat(),size,mtime,identity,rid,slug,instant.isoformat(),(instant+timedelta(seconds=seconds)).isoformat()));seen.add(path)
-            except (TypeError,ValueError,OverflowError):continue
-    # Most recent footage first, increasing chances of saving the incident itself.
-    return sorted(files,key=lambda r:(r[2],r[0]),reverse=True)
+    files=[];seen=set();as_of=archive_time.now()
+    def collect(rows):
+        for row in rows:
+            item=_candidate(row,start,end,as_of)
+            if item is not None and item[1] not in seen:
+                files.append(item);seen.add(item[1])
+    if queued:
+        for paths in backup_queue.ready_paths(db,jid,now):
+            rows=db.execute('''SELECT c.camera_id,c.slug,r.relative_path,r.utc_first,r.utc_second,r.duration,r.file_size,r.mtime_ns,i.device,i.inode,i.ctime_ns,r.id
+              FROM recordings r JOIN backup_cameras c ON c.job_id=? AND c.slug=r.camera
+              JOIN cameras current_camera ON current_camera.id=c.camera_id AND current_camera.slug=c.slug
+              LEFT JOIN recording_identity i ON i.relative_path=r.relative_path
+              WHERE r.relative_path IN ('''+','.join('?' for _ in paths)+')',(jid,*paths))
+            collect(rows)
+            if len(files)>=limit:break
+    else:
+        lower=(start-timedelta(days=1,seconds=1)).isoformat();upper=(end+timedelta(seconds=1)).isoformat()
+        for cid,slug in db.execute('SELECT camera_id,slug FROM backup_cameras WHERE job_id=? ORDER BY camera_id',(jid,)):
+            if db.execute('SELECT slug FROM cameras WHERE id=?',(cid,)).fetchone()!=(slug,):continue
+            rows=db.execute('''SELECT ?,?,r.relative_path,r.utc_first,r.utc_second,r.duration,r.file_size,r.mtime_ns,i.device,i.inode,i.ctime_ns,r.id
+                FROM recordings r LEFT JOIN recording_identity i ON i.relative_path=r.relative_path
+                WHERE r.camera=? AND r.utc_first>=? AND r.utc_first<=? AND r.utc_second IS NULL
+                AND NOT EXISTS(SELECT 1 FROM backup_files f WHERE f.job_id=? AND f.relative_path=r.relative_path)''',(cid,slug,slug,lower,upper,jid))
+            collect(rows)
+    ordered=sorted(files,key=lambda r:(r[2],r[0]),reverse=True)
+    return ordered[:limit] if queued else ordered
 
 
 class Reader:
@@ -455,19 +474,25 @@ def attach_completed(db,jid,start,end):
     # Durable remote objects can satisfy later events even after local rotation.
     incident,scope=job_scope(db,jid)
     if scope is None:return
-    with db:
-        sql.begin_write(db,'backup')
-        rows=db.execute(f"""SELECT s.segment_id,s.camera_id,s.slug,s.relative_path,s.`start`,s.`end`,s.size,s.sha256,s.remote_path
-          FROM backup_segments s JOIN backup_cameras c ON c.job_id=? AND c.camera_id=s.camera_id AND c.slug=s.slug
-          LEFT JOIN recordings r ON r.relative_path=s.relative_path
-          LEFT JOIN recording_identity i ON i.relative_path=r.relative_path
-          WHERE s.incident_id=? AND s.destination_key=? AND s.state='completed'
-          AND s.`start`<? AND s.`end`>?
-          AND NOT EXISTS(SELECT 1 FROM backup_files f WHERE f.job_id=c.job_id AND f.relative_path=s.relative_path)
-          AND (r.id IS NULL OR (r.id=s.recording_id AND r.camera=s.slug AND r.file_size=s.size AND r.mtime_ns=s.mtime_ns
-             AND {identity_match(db)}))
-          ORDER BY s.`start`,s.segment_id""",(jid,incident,scope,end.isoformat(),start.isoformat())).fetchall()
-        for row in rows:link_segment(db,jid,row,True)
+    last_start=last_id=""
+    while True:
+        with db:
+            sql.begin_write(db,'backup')
+            active=db.execute("SELECT status FROM backup_jobs WHERE id=?",(jid,)).fetchone()
+            if not active or active[0] not in ACTIVE:return
+            rows=db.execute(f"""SELECT s.segment_id,s.camera_id,s.slug,s.relative_path,s.`start`,s.`end`,s.size,s.sha256,s.remote_path
+              FROM backup_segments s JOIN backup_cameras c ON c.job_id=? AND c.camera_id=s.camera_id AND c.slug=s.slug
+              LEFT JOIN recordings r ON r.relative_path=s.relative_path
+              LEFT JOIN recording_identity i ON i.relative_path=r.relative_path
+              WHERE s.incident_id=? AND s.destination_key=? AND s.state='completed'
+              AND s.`start`<? AND s.`end`>? AND (s.`start`>? OR (s.`start`=? AND s.segment_id>?))
+              AND NOT EXISTS(SELECT 1 FROM backup_files f WHERE f.job_id=c.job_id AND f.relative_path=s.relative_path)
+              AND (r.id IS NULL OR (r.id=s.recording_id AND r.camera=s.slug AND r.file_size=s.size AND r.mtime_ns=s.mtime_ns
+                 AND {identity_match(db)}))
+              ORDER BY s.`start`,s.segment_id LIMIT 64""",(jid,incident,scope,end.isoformat(),start.isoformat(),last_start,last_start,last_id)).fetchall()
+            for row in rows:link_segment(db,jid,row,True)
+        if len(rows)<64:return
+        last_start,last_id=rows[-1][4],rows[-1][0]
 
 
 def recover_remote_segments(config,db,jid,d,start,end,connect):
@@ -559,8 +584,9 @@ def interested(db,key,item):
 
 def release_claim(db,key,owner):
     if key is not None and owner is not None:
+        # Atomic owner-checked row transition; no global backup lock is
+        # needed. Never acquire a domain lock after locking this row.
         with db:
-            sql.begin_write(db,'backup')
             db.execute("UPDATE backup_segments SET state='pending',owner=NULL WHERE incident_id=? AND destination_key=? AND segment_id=? AND owner=? AND state='uploading'",(*key,owner))
 
 
@@ -690,8 +716,14 @@ def process(config,db,jid, *, connect=backup_transport.connect,send_file=upload_
         set_state(db,jid,'failed',error='credentials unavailable',now=now);return
     if row[6]=='queued':set_state(db,jid,'running',now=now)
     try:
-        attach_completed(db,jid,start,end)
-        candidates=discover(db,jid,start,end)
+        # Queue is a durable acceleration hint. A periodic and final full
+        # discovery retains support for old recordings and late publications.
+        ready=[] if backup_queue.due(db,jid,now) else discover(db,jid,start,end,queued=True,now=now,limit=transfer_limit)
+        if not ready:
+            attach_completed(db,jid,start,end)
+            candidates=discover(db,jid,start,end)
+            backup_queue.refresh(db,jid,candidates,now)
+        else:candidates=ready
         retry_rows={p:(t,n) for p,t,n in db.execute('SELECT relative_path,next_attempt,attempts FROM backup_attempts WHERE job_id=?',(jid,))}
         delayed={p:t for p,(t,_) in retry_rows.items()}
         ready=[item for item in candidates if delayed.get(item[1],0)<=now]
@@ -703,6 +735,7 @@ def process(config,db,jid, *, connect=backup_transport.connect,send_file=upload_
                     try:
                         task.result()
                         with db:db.execute('DELETE FROM backup_attempts WHERE job_id=? AND relative_path=?',(jid,item[1]))
+                        if len(item)>=3:backup_queue.acknowledge(db,jid,item[1],item[2])
                     except (SegmentBusy,StoragePressure,RetentionBusy):
                         # Capacity/lock deferral is not a failed transfer. Preserve
                         # any prior failure count and delay retry.
@@ -758,24 +791,76 @@ def process(config,db,jid, *, connect=backup_transport.connect,send_file=upload_
         delay=min(300,2**min(attempts+1,8));set_state(db,jid,'retrying',error=error,next_attempt=int(time.time())+delay)
 
 
+def ready_incidents(db, now, limit=2):
+    """Select at most one ready job per incident (NULL is one legacy group).
+
+    Use a second indexed ready query rather than fetching all jobs of a large
+    incident. The singleton scheduler is the only claimant of job waves.
+    """
+    if limit not in (1,2):raise ValueError('invalid incident limit')
+    query="SELECT id,incident_id FROM backup_jobs WHERE status IN ('queued','running','retrying','waiting') AND (next_attempt<=? OR expires<=?)"
+    order=' ORDER BY next_attempt,updated,created,id LIMIT 1'
+    row=db.execute(query+order,(now,now)).fetchone()
+    if not row:return []
+    selected=[row[0]]
+    if limit>1:
+        other=db.execute(query+' AND NOT (incident_id <=> ?)'+order,(now,now,row[1])).fetchone()
+        if other:selected.append(other[0])
+    return selected
+
+
+def incident_allocations(jobs, slots):
+    """Never exceed the cross-process admission, including manifest sessions."""
+    if not 0<=slots<=MAX_TRANSFERS:raise ValueError('invalid incident slots')
+    jobs=list(jobs)[:min(2,slots)]
+    if not jobs:return []
+    base,extra=divmod(slots,len(jobs))
+    return [(job,base+(i<extra)) for i,job in enumerate(jobs)]
+
+
+def process_incidents(config, jobs, slots, connect, *, run=process):
+    allocations=incident_allocations(jobs,slots)
+    def work(jid,limit):
+        if _STOP.is_set() or not workers.writes_permitted():return
+        with contextlib.closing(database.open_db(database.target(config))) as connection:
+            run(config,connection,jid,transfer_limit=limit,connect=connect)
+    # Join the entire wave before recovery of any uncertain transfer claim.
+    # Do not let a failure of one incident cancel the other.
+    if not allocations:return
+    with ThreadPoolExecutor(max_workers=len(allocations),thread_name_prefix='backup-incident') as pool:
+        tasks=[pool.submit(work,jid,limit) for jid,limit in allocations]
+        errors=[]
+        for task in tasks:
+            try:task.result()
+            except Exception as exc:errors.append(exc)
+    if errors:raise next((exc for exc in errors if database.is_transient(exc)),errors[0])
+
+
 def loop(config, *, once=False):
     import signal
     import cryptography,paramiko  # fail service startup if runtime dependencies are missing
     stop=_STOP;stop.clear()
     for sig in (signal.SIGINT,signal.SIGTERM):signal.signal(sig,lambda *_:stop.set())
     # A singleton independent of the archive lock prevents duplicate workers.
-    with exclusive_worker_lock(config.database.parent/'backup-worker.lock'):
-        needs_recovery=True
+    with exclusive_worker_lock(config.database.parent/'backup-worker.lock'), backup_transport.SessionPool(connect=backup_transport.connect,maximum=MAX_TRANSFERS) as sessions:
+        needs_recovery=True;next_cleanup=0.0
         while not stop.is_set():
             try:
+                sessions.expire()
                 if workers.writes_permitted():
                     with contextlib.closing(database.open_db(database.target(config))) as db:
                         if needs_recovery:
                             recover_claims(db);needs_recovery=False
-                        row=db.execute("SELECT id FROM backup_jobs WHERE status IN ('queued','running','retrying','waiting') AND (next_attempt<=? OR expires<=?) ORDER BY next_attempt,updated,created,id LIMIT 1",(int(time.time()),int(time.time()))).fetchone()
-                        if row:
-                            from .auxiliary_budget import current
-                            process(config,db,row[0],transfer_limit=current(config,db).backup)
+                        if time.monotonic()>=next_cleanup:
+                            backup_queue.clean_terminal(db);next_cleanup=time.monotonic()+30
+                        from .auxiliary_budget import current
+                        from . import auxiliary_slots
+                        budget=current(config,db)
+                        ready=ready_incidents(db,int(time.time()),limit=1 if once or budget.backup<2 else 2)
+                        if ready:
+                            with auxiliary_slots.acquire(config.database.parent,'backup',budget.backup,auxiliary_slots.capacity(budget)) as admitted:
+                                if admitted:process_incidents(config,ready,admitted,sessions.connect)
+                                elif not once:stop.wait(1)
                         elif not once:stop.wait(1)
                 elif not once:stop.wait(1)
             except Exception as exc:

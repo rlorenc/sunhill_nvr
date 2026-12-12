@@ -13,7 +13,7 @@ import math
 from datetime import datetime,timezone,timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
-from . import jobs,security,fd_mount,sql_dialect as sql
+from . import jobs,security,fd_mount,export_reservations,sql_dialect as sql
 from .export_plan import Clip,Gap,Slice,create_plan
 from .files import acquire_shared,open_confined,recorded_identity
 from .media import Cut,export,export_many,probe,MediaError
@@ -244,10 +244,10 @@ def montage_plan(db,request):
 
 def run_one(db: Connection, archive_root: Path, export_root: Path, *,
             archive_lock: Path, minimum_free: int=10_000_000_000, free=None, mount_guard=None, max_running: int=1, should_yield=None, encoder_threads: int | None=None) -> int | None:
-    """Process one export while retaining a shared archive lock and bounded FDs.
+    """Plan/reserve under the archive lock; encode with per-source protection.
 
-    Retention must use the same lock path in exclusive mode. Recorders and other
-    workers additionally coordinate writes; input identity is checked after use.
+    Rotation rechecks durable reservations under the exclusive archive lock.
+    Each input still has its own flock and identity validation during encoding.
     """
     mount_guard=mount_guard or (lambda:True)
     if not mount_guard():raise ExportError('archive mount unavailable')
@@ -297,6 +297,13 @@ def run_one(db: Connection, archive_root: Path, export_root: Path, *,
             if len(groups[-2])<=1 or not isinstance(groups[-2][-1],Slice):
                 raise ExportError('cannot join missing segment')
             groups[-1].insert(0,groups[-2].pop())
+        if not mount_guard():
+            failure_reason[0]='storage';raise ExportError('archive mount unavailable')
+        if not export_reservations.reserve(db,job,(event.path for event in result.segments)):
+            raise ExportError('job lease expired before source reservation')
+        # Commit before unlocking. A queued retry retains the same source
+        # reservations; terminal state releases them logically, even on crash.
+        os.close(lockfd);lockfd=None
         output=export_root/f'export-{job.id}-{secrets.token_hex(8)}.mp4'
         if not jobs.reserve_result(db,job,output.name):raise ExportError('job lease expired')
         total_operations=len(groups)+(1 if len(groups)>1 else 0)
@@ -327,6 +334,8 @@ def run_one(db: Connection, archive_root: Path, export_root: Path, *,
                             except (FileNotFoundError,ValueError):
                                 failure_reason[0]='source_changed';raise
                             try:acquire_shared(fd)
+                            except BlockingIOError:
+                                os.close(fd);yielded[0]=True;raise ExportError('source temporarily busy')
                             except BaseException:os.close(fd);raise
                             fds.append(fd);sources[relative]=fd;before[fd]=(info.st_size,info.st_mtime_ns,info.st_ino,info.st_dev,info.st_ctime_ns)
                         cuts.append(Cut(sources[relative],event.offset,event.duration))

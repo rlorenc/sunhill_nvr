@@ -16,6 +16,7 @@ from .pending_index import relative_path
 
 PREFIX = 'rotation-metadata:'
 PAGE = 64
+SCOPE_CURSOR = "rotation-scoped-cursor-3_0_14"
 
 
 def storage_token(root, marker):
@@ -46,25 +47,36 @@ def _ack(db, key, value):
         db.execute('DELETE FROM system_settings WHERE `key`=? AND value=?', (key, value))
 
 
-def drain(db, root, marker, *, guard, lock, now=None, budget=3.0, monotonic=time.monotonic, allow_metadata=True):
+def drain(db, root, marker, *, guard, lock, now=None, budget=3.0, monotonic=time.monotonic, allow_metadata=True, scope_proof=None):
     """Retry due intents even when no rotation is necessary. A busy archive
     keeps its intents; a new recording at the same path cancels the old intent.
     Budget applies between intents and SQL batches, not to video retention.
     """
-    if not allow_metadata:return 0  # Durable intents remain until coverage is rebuilt.
+    if not allow_metadata and scope_proof is None:return 0  # Preserve intents until verified coverage.
     now = time.time() if now is None else now
     deadline = monotonic() + budget
     lower = PREFIX
     upper = PREFIX + f'{max(0, int(now)):020d}:~'
     completed = 0
+    scoped = not allow_metadata
+    if scoped:
+        row=db.execute('SELECT value FROM system_settings WHERE `key`=?',(SCOPE_CURSOR,)).fetchone()
+        try:
+            token,saved=json.loads(row[0]) if row else (None,None)
+            if token==storage_token(root,marker) and isinstance(saved,str) and PREFIX<saved<=upper:lower=saved
+        except (ValueError,TypeError):pass
+    def finish(cursor):
+        if scoped:
+            with db:sql.settings_set(db,SCOPE_CURSOR,json.dumps([storage_token(root,marker),cursor],separators=(',',':')))
+        return completed
     while monotonic() < deadline:
         rows = db.execute('SELECT `key`,value FROM system_settings WHERE `key`>? AND `key`<=? ORDER BY `key` LIMIT ?', (lower, upper, PAGE)).fetchall()
         if not rows:
-            break
+            return finish(PREFIX)
         for key, value in rows:
-            lower = key
             if monotonic() >= deadline:
-                return completed
+                return finish(lower)
+            lower = key
             try:
                 storage, relative, rid, slug, first, second, duration = json.loads(value)
                 relative_path(relative)
@@ -92,6 +104,8 @@ def drain(db, root, marker, *, guard, lock, now=None, budget=3.0, monotonic=time
                             with db:
                                 if not guard():raise RuntimeError('archive changed before index cleanup')
                                 db.execute('DELETE FROM recordings WHERE id=? AND relative_path=?', (rid, relative))
+                        if not allow_metadata and not scope_proof(slug,spans,lambda:monotonic()>=deadline):
+                            continue  # Keep durable intent, never delete from incomplete coverage.
                         metadata_retention.reconcile(db, guard=guard, removed=[(slug, first, second, duration)], camera=slug, now=now, batch_size=metadata_retention.ROTATION_DELETE_BATCH, should_stop=lambda:monotonic()>=deadline)
                     else:
                         os.close(fd)
@@ -101,9 +115,9 @@ def drain(db, root, marker, *, guard, lock, now=None, budget=3.0, monotonic=time
                     _ack(db, key, value)
                     completed += 1
             except (retention.RetentionBusy, metadata_retention.ReconcileDeferred):
-                return completed
+                return finish(lower)
             except (ValueError, TypeError, OverflowError) as error:
                 logging.warning('Invalid durable rotation metadata intent: %s (%s)', key, type(error).__name__)
         if len(rows) < PAGE:
-            break
-    return completed
+            return finish(PREFIX)
+    return finish(lower)

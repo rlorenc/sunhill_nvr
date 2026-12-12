@@ -89,7 +89,10 @@ class Rotation310Tests(unittest.TestCase):
         self.assertTrue(all(p.exists() for p in self.paths))
 
     def test_batch_allocates_sequence_once_and_skips_changed_candidate(self):
-        db=MagicMock();calls=[];entries=[]
+        db=MagicMock();db.in_transaction=False;calls=[];entries=[]
+        db.begin.side_effect=lambda:setattr(db,'in_transaction',True)
+        db.__exit__.side_effect=lambda *a:setattr(db,'in_transaction',False)
+        db.commit.side_effect=lambda:setattr(db,'in_transaction',False)
         for path in self.paths:
             info=path.stat();entries.append((path,priority_index.signature(info)[:4],INSPECTION,info.st_ctime_ns))
         self.paths[-1].write_bytes(b'changed-size')
@@ -97,15 +100,20 @@ class Rotation310Tests(unittest.TestCase):
             calls.append(query)
             if query.startswith('SELECT generation'):return Result([(0,)])
             if query.startswith('SELECT relative_path,id'):return Result()
-            if query.startswith('SELECT GREATEST'):return Result([(20,)])
+            if query.startswith('SELECT highwater'):return Result([(20,)])
+            if query.startswith('SELECT COALESCE(MAX(id)'):return Result([(0,)])
+            if query.startswith('INSERT INTO recordings'):
+                self.assertEqual(list(params[::10]),[21,22]);result=Result();result.rowcount=2;return result
             return Result()
         db.execute.side_effect=execute
-        with patch.object(archive.sql,'begin_write') as begin,patch.object(archive,'store_recording') as store:
+        with patch.object(archive,'store_recording') as store:
             indexed=archive.index_published_batch(db,self.root,'UTC',entries,mount_check=lambda:True)
         self.assertEqual(indexed,{str(p.relative_to(self.root)) for p in self.paths[:2]})
-        begin.assert_called_once_with(db,'archive');db.commit.assert_called_once();db.rollback.assert_not_called()
-        self.assertEqual([x.args[1] for x in store.call_args_list],[21,22]);self.assertEqual(sum(q.startswith('SELECT GREATEST') for q in calls),1)
+        store.assert_not_called();self.assertEqual(db.begin.call_count,2)
+        self.assertEqual(db.lock_shared.call_count,2);db.rollback.assert_not_called()
+        self.assertEqual(sum(q.startswith('SELECT highwater') for q in calls),1)
         self.assertEqual(sum(q.startswith('UPDATE archive_recording_sequence') for q in calls),1)
+        self.assertEqual(sum(q.startswith('INSERT INTO recordings') for q in calls),1)
         self.assertEqual(db.executemany.call_count,2)
 
     def test_priority_batch_db_failure_does_not_authorize_unlink(self):

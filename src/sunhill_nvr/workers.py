@@ -126,6 +126,7 @@ def remove_empty_recording(config,db,path,observed,*,guard,active,now):
     archive lock. Do not start a DB write transaction while waiting for /proc.
     """
     from .rotation import recording_info,unlink_confined
+    from . import export_reservations
     if observed.st_size!=0 or now-observed.st_mtime<86400 or now-observed.st_ctime<300:
         return False
     relative=str(path.relative_to(config.archive))
@@ -134,7 +135,7 @@ def remove_empty_recording(config,db,path,observed,*,guard,active,now):
         return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns,info.st_nlink)
     fd=None
     try:
-        if protection.is_protected(db,relative):return False
+        if protection.is_protected(db,relative) or export_reservations.protected(db,relative):return False
         fd,info=open_confined(config.archive,relative,expected_size=0)
         if signature(info)!=signature(observed) or not try_exclusive(fd):return False
         with retention.rotation_archive_lock(config.archive_lock):
@@ -142,7 +143,7 @@ def remove_empty_recording(config,db,path,observed,*,guard,active,now):
             if active(path):return False
             with db:
                 sql.begin_write(db,'archive')
-                if protection.is_protected(db,relative):return False
+                if protection.is_protected(db,relative) or export_reservations.protected(db,relative):return False
                 if not rotation_permitted() or not guard() or signature(os.fstat(fd))!=signature(observed):return False
                 unlink_confined(config.archive,path,expected_device=info.st_dev,expected_inode=info.st_ino,
                                  expected_metadata=(0,info.st_mtime_ns,info.st_ctime_ns))
@@ -155,7 +156,7 @@ def remove_empty_recording(config,db,path,observed,*,guard,active,now):
         if fd is not None:os.close(fd)
 
 
-def index_once(config,db, *, full: bool=True, now: float | None=None, camera=None, dates=None, should_stop=lambda:False, progress=None) -> archive.ScanReport:
+def index_once(config,db, *, full: bool=True, now: float | None=None, camera=None, dates=None, should_stop=lambda:False, progress=None, probe_workers=2) -> archive.ScanReport:
     guard=storage_guard(db,config.archive)
     ensure_camera_directories(db,config.archive,guard)
     from datetime import datetime,timedelta
@@ -193,7 +194,7 @@ def index_once(config,db, *, full: bool=True, now: float | None=None, camera=Non
     report=archive.refresh(db,config.archive,config.timezone,inspect_duration=duration,
                            is_open=active,is_open_batch=getattr(active,'batch',None),mount_check=guard,min_age_seconds=30,now=now,dates=dates,on_verified=verified,on_persist=persist_streams,
                            commit_guard=lambda:retention.wait_index_write_guard(config.archive_lock,should_stop=should_stop),camera=camera,should_stop=should_stop,progress=progress,
-                           remove_empty=lambda path,info:remove_empty_recording(config,db,path,info,guard=guard,active=active,now=now),probe_workers=2)
+                           remove_empty=lambda path,info:remove_empty_recording(config,db,path,info,guard=guard,active=active,now=now),probe_workers=probe_workers)
     if report.interrupted:return report
     if full and camera is None and dates is None and not (report.failed or report.skipped or report.empty_deferred):
         from . import metadata_retention
@@ -258,7 +259,7 @@ def finalize_full_index(config,db,*,should_stop):
     return removed
 
 
-def retention_once(config,db,*,preview: bool=True) -> retention.RetentionResult:
+def retention_once(config,db,*,preview: bool=True,preparation=None) -> retention.RetentionResult:
     removed=[]
     if not preview and not rotation_permitted():raise retention.RetentionBusy('rotation paused during maintenance')
     try:
@@ -268,10 +269,10 @@ def retention_once(config,db,*,preview: bool=True) -> retention.RetentionResult:
             return storage_check()
         if not guard():raise WorkerError('archive mount mismatch')
         marker=identify(config.archive)
-        from . import backup, pending_index, rotation_metadata, priority_index
+        from . import backup, pending_index, rotation_metadata, priority_index, export_reservations
         from .rotation import physical_candidates
         def is_protected(relative):
-            if protection.is_protected(db,relative):return True
+            if protection.is_protected(db,relative) or export_reservations.protected(db,relative):return True
             if not backup.protected(db,relative):return False
             # Manual protection is unchanged; only backup reservations yield to
             # emergency recording space. Active uploads independently release FD.
@@ -290,6 +291,33 @@ def retention_once(config,db,*,preview: bool=True) -> retention.RetentionResult:
             removed.append(relative)
             with db:
                 db.execute('DELETE FROM recordings WHERE relative_path=?',(relative,))
+        def prepare_ahead(page,should_stop):
+            if should_stop():return []
+            with contextlib.closing(database.open_db(database.target(config))) as separate:
+                check=storage_guard(separate,config.archive)
+                def lookahead_guard():
+                    return rotation_permitted() and check() and identify(config.archive)==marker
+                if should_stop():return []
+                return priority_index.prefetch(config,separate,page,guard=lookahead_guard,
+                    activity=detector(config,'archive'),should_stop=should_stop,probe_only=True)
+        # Outside the emergency/deficit path, queue speculative indexing and
+        # never wait for the probe in this cycle. The next cycle re-enumerates
+        # physical candidates and checks committed identities from scratch.
+        async_prepare=preparation is not None and not preview and space_for(config.archive).free_for_service>=minimum
+        if preparation is not None:preparation.poll()
+        retry_candidate=[]
+        def prepare_page(page):
+            if async_prepare:
+                preparation.request(config,marker,page)
+                return 0
+            return priority_index.prefetch(config,db,page,guard=guard,activity=activity)
+        def index_missing(relative,fd,info):
+            if async_prepare and space_for(config.archive).free_for_service>=minimum:
+                from .rotation import recording_info
+                rec=recording_info(config.archive,config.archive/relative,strict=True)
+                if rec is not None:retry_candidate[:]=[rec]
+                return False
+            return priority_index.verify(config,db,relative,fd,info,guard=guard)
         result=retention.run(config.archive,marker,minimum=trigger,
                              target=minimum+buffer,
                              lock_file=config.archive_lock,protected=is_protected,
@@ -302,13 +330,25 @@ def retention_once(config,db,*,preview: bool=True) -> retention.RetentionResult:
                              # available for a future independently verified release.
                              candidates=lambda:physical_candidates(config.archive,timezone_name=config.timezone),
                              stop_at_unindexed_above=minimum,
-                             index_missing=lambda relative,fd,info:priority_index.verify(config,db,relative,fd,info,guard=guard),
-                             prepare_page=lambda page:priority_index.prefetch(config,db,page,guard=guard,activity=activity),
+                             index_missing=index_missing,
+                             prepare_page=prepare_page,
+                             prepare_ahead=None if async_prepare else prepare_ahead,
+                             commit_ahead=lambda entries:priority_index.commit_prepared(config,db,entries,guard=guard),
                              before_remove=lambda relative:rotation_metadata.remember(db,config.archive,marker,relative))
+        # Schedule a missed oldest candidate only after retention.run has
+        # released its exclusive file FD. Do not race our own probe lock.
+        if retry_candidate:preparation.request(config,marker,retry_candidate)
         if not preview:
             try:
-                rotation_metadata.drain(db,config.archive,marker,guard=guard,lock=lambda:retention.metadata_reconcile_guard(config.archive_lock),
-                                        allow_metadata=index_coverage_ready(db,config,marker))
+                complete=index_coverage_ready(db,config,marker)
+                from . import scoped_coverage
+                # Scoped proof requires stable physical directories. Exclusive
+                # archive access excludes publication and all index writers;
+                # normal fully indexed cleanup keeps the old shared guard.
+                lock=(lambda:retention.metadata_reconcile_guard(config.archive_lock)) if complete else (lambda:retention.rotation_archive_lock(config.archive_lock))
+                rotation_metadata.drain(db,config.archive,marker,guard=guard,lock=lock,
+                    allow_metadata=complete,scope_proof=None if complete else
+                    lambda slug,spans,stop:scoped_coverage.prove(db,config.archive,slug,spans,guard=guard,timezone_name=config.timezone,should_stop=stop))
             except (retention.RetentionBusy,RuntimeError,*database.DB_ERRORS) as exc:
                 logging.warning('AI rotation reconciliation deferred: %s',type(exc).__name__)
                 if database.is_transient(exc):raise
@@ -326,6 +366,7 @@ def retention_once(config,db,*,preview: bool=True) -> retention.RetentionResult:
             if result.deferred and result.after>=minimum and not result.reached_target and not result.selected:
                 return result
             state='rotation_ok' if result.reached_target or (result.limited and result.after>=emergency) else 'rotation_blocked'
+            if cycle and cycle.get('sustained_depletion') and result.after<minimum:state='rotation_blocked'
             if cycle and cycle['status'] in ('progress','deferred') and result.after>=emergency:
                 # Preserve the last confirmed HA state; do not generate a
                 # failure or recovery for a transient, unfinished operation.

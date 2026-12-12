@@ -49,8 +49,38 @@ def incoming_bytes(previous, free, *, now=None):
     try:
         elapsed=now-previous['updated'];after=previous['after']
         if type(after) is not int or after<0 or not 1<=elapsed<=900:return 0
-        return int(max(0,after-free)*min(1,retention.ROTATION_INTERVAL/elapsed))
+        observed=int(max(0,after-free)*min(1,retention.ROTATION_INTERVAL/elapsed))
+        rate=previous.get('net_free_bps')
+        if previous.get('sustained_depletion') and type(rate) is int and rate<0:
+            observed=max(observed,-rate*retention.ROTATION_INTERVAL)
+        return observed
     except (TypeError,KeyError,ValueError,OverflowError):return 0
+
+
+def free_space_trend(previous, free, minimum, buffer, *, now):
+    """Use actual free space across cycles, not the sum of unlink estimates.
+
+    Reset on reserve changes, clock jumps or stale samples. Only flag sustained
+    depletion below the configured reserve, with at least four observations.
+    The estimated time is to the configured emergency cutoff, not a promise.
+    """
+    samples=[]
+    if previous and previous.get('minimum')==minimum and previous.get('target')==minimum+buffer:
+        old=previous.get('trend_samples',[])
+        if isinstance(old,list):
+            for point in old[-32:]:
+                if (isinstance(point,list) and len(point)==2 and all(type(v) is int for v in point)
+                    and 0<=point[1] and 0<now-point[0]<=600 and (not samples or point[0]>samples[-1][0])):
+                    samples.append(point)
+    samples.append([now,free]);samples=samples[-33:]
+    elapsed=now-samples[0][0]
+    net_bps=round((free-samples[0][1])/elapsed) if elapsed else None
+    # Compare both halves of a window so a single early drop or a brief
+    # concurrent writer does not turn positive recovery into an alarm.
+    middle=samples[len(samples)//2]
+    falling=(len(samples)>=4 and elapsed>=120 and free<minimum and
+             free<samples[0][1] and free<middle[1] and middle[1]<samples[0][1])
+    return samples,net_bps,falling
 
 
 def describe_cycle(result,minimum,buffer,emergency,*,previous=None,now=None):
@@ -60,6 +90,7 @@ def describe_cycle(result,minimum,buffer,emergency,*,previous=None,now=None):
     if previous and previous.get('status') in ('deferred','blocked'):
         stamp=previous.get('deferred_since')
         if type(stamp) is int and 0<=stamp<=now:since=stamp
+    samples,rate,falling=free_space_trend(previous,result.after,minimum,buffer,now=now)
     # Short contention above the emergency cutoff is not exhaustion. If
     # stalled below the configured reserve, escalate after four nominal polls.
     # A true shortage with no eligible candidates is immediately blocked.
@@ -68,7 +99,9 @@ def describe_cycle(result,minimum,buffer,emergency,*,previous=None,now=None):
     elif (result.deferred and result.after>=emergency and
           (result.after>=minimum or (result.busy_count>0 and now-since<4*retention.ROTATION_INTERVAL))):status='deferred'
     else:status='blocked'
-    return {'status':status,'updated':now,'deferred_since':since if status in ('deferred','blocked') and result.deferred else None,'before':result.before,'after':result.after,
+    if falling and status in ('progress','deferred'):status='blocked'
+    return {'status':status,'trend_samples':samples,'net_free_bps':rate,'sustained_depletion':falling,
+            'seconds_to_emergency':int(max(0,result.after-emergency)/-rate) if rate is not None and rate<0 and now-samples[0][0]>=120 else None,'updated':now,'deferred_since':since if status in ('deferred','blocked') and result.deferred else None,'before':result.before,'after':result.after,
             'minimum':minimum,'target':minimum+buffer,'goal':result.goal,'net':net,
             'files':len(result.selected),'protected':result.protected_count,'unknown_time':result.unknown_time_count,
             'unindexed':result.unindexed_count,'priority_indexed':result.indexed_count,'index_failed':result.index_failed_count,

@@ -90,6 +90,7 @@ class Connection:
         self._closed = False
         self._broken = False
         self._domains = set()
+        self._shared_domains = set()
 
     def _check(self):
         if threading.get_ident() != self._thread:
@@ -134,6 +135,7 @@ class Connection:
             raise
         self._active = True
         self._domains.clear()
+        self._shared_domains.clear()
 
     def begin_snapshot(self):
         """One repeatable view for authorization and multi-query inventories."""
@@ -148,6 +150,8 @@ class Connection:
             raise RuntimeError('invalid transaction lock')
         if domain in self._domains:
             return
+        if domain in self._shared_domains:
+            raise RuntimeError('cannot upgrade shared transaction lock')
         # Locking read, not a named/session lock. The lock is released by
         # commit/rollback or disconnect, including crashes.
         result = self._query('SELECT name FROM sunhill_runtime_locks WHERE name=? FOR UPDATE', (domain,))
@@ -158,6 +162,23 @@ class Connection:
             result.close()
         self._domains.add(domain)
 
+    def lock_shared(self, domain):
+        """Permit independent archive publishers, not exclusive reconciliation.
+
+        Shared locking reads conflict with existing domain writers. Only the
+        archive protocol supports shared access; callers must serialize same
+        camera changes separately, never promote a shared lock in place.
+        """
+        self._check()
+        if domain!='archive' or not self._active:
+            raise RuntimeError('invalid shared transaction lock')
+        if domain in self._domains or domain in self._shared_domains:return
+        result=self._query('SELECT name FROM sunhill_runtime_locks WHERE name=? LOCK IN SHARE MODE',(domain,))
+        try:
+            if result.fetchone()!=(domain,):raise RuntimeError('MariaDB runtime lock row missing')
+        finally:result.close()
+        self._shared_domains.add(domain)
+
     def execute(self, sql, params=()):
         self._check()
         word = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else ''
@@ -166,7 +187,7 @@ class Connection:
                 self.begin()
         elif word != 'SELECT':
             raise ValueError('unsupported runtime SQL; use explicit dialect/transaction API')
-        elif re.search(r'\bFOR\s+UPDATE\s*$',sql,re.I) and not self._active:
+        elif re.search(r'\b(?:FOR\s+UPDATE|LOCK\s+IN\s+SHARE\s+MODE)\s*$',sql,re.I) and not self._active:
             raise RuntimeError('locking read requires a transaction')
         return self._query(sql, params)
 
@@ -210,6 +231,7 @@ class Connection:
                 raise
             self._active = False
             self._domains.clear()
+            self._shared_domains.clear()
 
     def rollback(self):
         if self._closed or threading.get_ident() != self._thread:
@@ -223,6 +245,7 @@ class Connection:
         finally:
             self._active = False
             self._domains.clear()
+            self._shared_domains.clear()
 
     def __enter__(self):
         self._check()

@@ -40,8 +40,9 @@ def enqueue(db: Connection, user_id: int, camera_id: int, request: dict, *, now:
     if len(encoded.encode('utf-8')) > 16000:
         raise ValueError('request too large')
     now = int(time.time()) if now is None else now
+    # Enqueue creates a new native AUTO_INCREMENT row. Claim still holds
+    # the domain lock when counting and admitting running jobs.
     with db:
-        sql.ensure_write(db,'export')
         c=db.execute('INSERT INTO export_jobs(user_id,camera_id,request_json,status,created,updated) VALUES (?,?,?,\'queued\',?,?)',
                      (user_id,camera_id,encoded,now,now))
         return int(c.lastrowid)
@@ -81,8 +82,10 @@ def heartbeat(db: Connection, job: Job, progress: float, *, now: int | None = No
     if not math.isfinite(progress) or not 0 <= progress <= 1 or not 10 <= lease_seconds <= 3600:
         raise ValueError('invalid progress or lease')
     now = int(time.time()) if now is None else now
+    # A heartbeat only extends the same live lease; it never admits a new
+    # job or changes its status. The UPDATE serializes on this job's row.
+    # Claim/cancel/completion retain their cross-operation synchronization.
     with db:
-        sql.ensure_write(db,'export')
         c=db.execute("""UPDATE export_jobs SET progress=?,updated=?,lease_until=? WHERE id=? AND status='running' AND worker=? AND lease_until>?
           AND NOT EXISTS (SELECT 1 FROM export_cancel_requests c WHERE c.job_id=export_jobs.id)""",(progress,now,now+lease_seconds,job.id,job.lease_token,now))
         return c.rowcount == 1
@@ -92,8 +95,8 @@ def reserve_result(db: Connection, job: Job, result_name: str, *, now: int | Non
     import re
     if not re.fullmatch(r'export-'+str(job.id)+r'-[a-f0-9]{16}\.mp4',result_name):raise ValueError('invalid result name')
     now=int(time.time()) if now is None else now
+    # Owner/token-checked single-row update, no cross-job invariant.
     with db:
-        sql.ensure_write(db,'export')
         result=db.execute("UPDATE export_jobs SET result_name=?,updated=? WHERE id=? AND status='running' AND worker=? AND lease_until>? AND result_name IS NULL",(result_name,now,job.id,job.lease_token,now))
         return result.rowcount==1
 

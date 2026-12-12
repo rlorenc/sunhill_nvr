@@ -227,3 +227,73 @@ class SFTP:
             try:client.remove(partial)
             except OSError:pass
         if client.stat(final).st_size!=size:raise TransferError('remote size mismatch')
+
+
+class SessionPool:
+    """Exclusive, bounded leases across transfer batches of one backup process.
+
+    Never replay an operation after a network error or unknown publication.
+    Discard a failed session; normal durable retry opens a new connection.
+    Sessions are scoped to the complete destination including credentials and
+    TLS/pin options. No network operations while holding the pool mutex.
+    """
+    def __init__(self, *, connect=connect, maximum=4, idle_seconds=30, monotonic=None):
+        import threading,time
+        if not 1<=maximum<=4 or idle_seconds<=0:raise ValueError('invalid session pool')
+        self._connect=connect;self._max=maximum;self._idle_seconds=idle_seconds
+        self._clock=monotonic or time.monotonic
+        self._lock=threading.Lock();self._idle=[];self._leased=0;self._closed=False
+
+    @staticmethod
+    def _close(entry):
+        # Closing is best effort, and must not hide an upload exception.
+        with contextlib.suppress(Exception):entry[1].__exit__(None,None,None)
+
+    @contextlib.contextmanager
+    def connect(self,destination):
+        import json
+        # The lookup key is a fingerprint; no credentials are persisted.
+        key=hashlib.sha256(json.dumps(destination,sort_keys=True,separators=(',',':')).encode()).digest()
+        entry=None;discard=[]
+        with self._lock:
+            if self._closed:raise RuntimeError('backup session pool closed')
+            if self._leased>=self._max:raise RuntimeError('backup session capacity exceeded')
+            now=self._clock()
+            retained=[]
+            for candidate in self._idle:
+                if now-candidate[3]>=self._idle_seconds:discard.append(candidate)
+                elif entry is None and candidate[0]==key:entry=candidate
+                else:retained.append(candidate)
+            self._idle=retained
+            if entry is None and len(self._idle)+self._leased>=self._max and self._idle:
+                discard.append(self._idle.pop(0))
+            self._leased+=1
+        for candidate in discard:self._close(candidate)
+        healthy=False
+        try:
+            if entry is None:
+                cm=self._connect(destination)
+                client=cm.__enter__()
+                entry=(key,cm,client,self._clock())
+            yield entry[2]
+            healthy=True
+        finally:
+            with self._lock:
+                self._leased-=1
+                keep=entry is not None and healthy and not self._closed
+                if keep:self._idle.append((*entry[:3],self._clock()))
+            if entry is not None and not keep:self._close(entry)
+
+    def expire(self):
+        with self._lock:
+            now=self._clock();expired=[e for e in self._idle if now-e[3]>=self._idle_seconds]
+            self._idle=[e for e in self._idle if now-e[3]<self._idle_seconds]
+        for entry in expired:self._close(entry)
+
+    def close(self):
+        with self._lock:
+            self._closed=True;entries=self._idle;self._idle=[]
+        for entry in entries:self._close(entry)
+
+    def __enter__(self):return self
+    def __exit__(self,*_):self.close()

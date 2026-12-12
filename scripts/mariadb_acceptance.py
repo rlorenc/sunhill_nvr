@@ -43,7 +43,18 @@ MANDATORY=('test_fresh_schema_setup_and_snapshot_roundtrip','test_native_archive
            'test_native_malformed_duration_does_not_hide_stale_recording',
            'test_native_index_verification_compares_identity_and_missing_paths',
            'test_native_parallel_export_claim_and_defer',
-           'test_native_adaptive_backup_limit_and_pressure_deferral')
+           'test_native_adaptive_backup_limit_and_pressure_deferral',
+           'test_native_export_reservation_survives_defer_and_reconnect',
+           'test_native_durable_backup_queue_reconnect_and_retry',
+           'test_native_scoped_metadata_without_full_index',
+           'test_native_independent_export_row_operations',
+           'test_native_parallel_camera_publication_and_sequence_reservation',
+           'test_native_publication_feeds_backup_queue_after_index_commit',
+           'test_native_heartbeat_independent_of_global_export_lock',
+           'test_native_scoped_historical_commit_while_other_camera_locked',
+           'test_native_parallel_index_checkpoint_busy_camera',
+           'test_native_distinct_backup_incidents_and_total_budget',
+           'test_native_reservation_cleanup_keeps_queued_and_running')
 
 
 def require_isolated():

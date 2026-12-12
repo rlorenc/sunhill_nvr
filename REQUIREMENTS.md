@@ -1,5 +1,17 @@
 # Wymagania Sunhill NVR
 
+## 3.0.16 - decyzja użytkownika
+
+Równoległa indeksacja historyczna i dynamiczna współbieżność, asynchroniczne przygotowanie rotacji, niezależne incydenty backupu, sprzątanie osieroconych rezerwacji i diagnostyka fragmentacji MariaDB. Bez puli połączeń MariaDB i zmian max_connections (użytkownik samodzielnie ustala limit), bez panelu i automatycznej modyfikacji historycznych MP4. Zachować funkcjonalność, bezpieczeństwo i zgodność aktualizacji. Odbiór rzeczywisty i stabilizacja pozostają otwarte.
+
+## 3.0.14 - decyzja użytkownika
+
+Połączyć wszystkie punkty wysokiego i krytycznego priorytetu: trwałą kolejkę backupu, reuse sesji FTP/SFTP, ograniczenie blokad i globalnej alokacji ID, niezależną retencję metadanych oraz rzeczywisty odbiór MariaDB/Ubuntu. Zachować bezpieczeństwo i zgodność. Punkty średnie/niskie oraz panel monitoringu odłożone. Niezamknięte warunki opisano w instrukcji wydania.
+
+## 3.0.13 - decyzja użytkownika
+
+Numer 3.0.13 przeznaczyć na dalszą optymalizację backendu: rezerwacje eksportu, trend rotacji, potok sondowania, backup, wspólny budżet i audyt synchronizacji/retencji. Panel wydajności pozostaje odłożony bez terminu. Zachować bezpieczeństwo i dotychczasowe funkcje; zakres wykonany i otwarty opisano w instrukcji wydania.
+
 ## 3.0.12 - decyzja użytkownika
 
 Realizować adaptacyjne procesy pomocnicze: backup, eksport, priorytet nagrywania/rotacji i ograniczenie obciążenia. Zachować bezpieczeństwo, deduplikację, API i dotychczasowe funkcje. Panel monitoringu 3.0.13 pozostaje odłożony bez terminu. Szczegółowy odbiór oraz otwarte ograniczenia w specyfikacji i instrukcji wydania.

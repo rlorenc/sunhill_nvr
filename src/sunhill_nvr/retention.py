@@ -161,7 +161,7 @@ def run(root: Path, identity: MountIdentity | DirectoryIdentity, *, minimum: int
         stop_at_unindexed_above: int | None = None,
         index_missing: Callable[[str,int,os.stat_result],bool] | None = None,
         min_closed_age: float = 30.0,
-        prepare_page=None) -> RetentionResult:
+        prepare_page=None, prepare_ahead=None, commit_ahead=None) -> RetentionResult:
     """Remove oldest completed recordings, failing closed on uncertain conditions.
 
     active must detect any process holding a file open and raise on uncertainty.
@@ -177,7 +177,7 @@ def run(root: Path, identity: MountIdentity | DirectoryIdentity, *, minimum: int
     # Serialize destructive runs independently of the archive coordination lock.
     # The expensive traversal must not prevent recorder publication or indexing.
     worker_lock=lock_file.with_name(lock_file.name+('.preview-scan' if preview else '.rotation-worker'))
-    with exclusive_worker_lock(worker_lock):
+    with exclusive_worker_lock(worker_lock), contextlib.ExitStack() as cleanup:
         if not matches(root,identity) or not mount_guard():raise RuntimeError('archive identity changed')
         before=free(root);remaining=before;selected=[];protected_count=0;protected_bytes=0;unknown_time_count=0;unknown_time_bytes=0
         limited=False;deferred=False;unindexed_seen=False
@@ -196,7 +196,37 @@ def run(root: Path, identity: MountIdentity | DirectoryIdentity, *, minimum: int
                 while page:=list(islice(iterator,16)):
                     indexed_count+=prepare_page(page)
                     yield from page
-            source=prepared(source)
+            if prepare_ahead is None:
+                source=prepared(source)
+            else:
+                # At most one future page. The first page is prepared normally;
+                # subsequent pages use a separate, thread-owned DB connection.
+                # Do not keep a speculative probe alive after this cycle ends.
+                from concurrent.futures import ThreadPoolExecutor
+                import threading
+                def pipelined(source):
+                    nonlocal indexed_count
+                    iterator=iter(source)
+                    page=list(islice(iterator,16))
+                    if not page:return
+                    indexed_count+=prepare_page(page)
+                    stop=threading.Event()
+                    with ThreadPoolExecutor(max_workers=1,thread_name_prefix='rotation-lookahead') as pool:
+                        future=None
+                        try:
+                            while page:
+                                following=list(islice(iterator,16))
+                                future=pool.submit(prepare_ahead,following,stop.is_set) if following else None
+                                yield from page
+                                page=following
+                                if future is not None:
+                                    prepared_page=future.result()
+                                    indexed_count+=commit_ahead(prepared_page) if commit_ahead is not None else prepared_page
+                        finally:
+                            stop.set()
+                            if future is not None:future.cancel()
+                source=pipelined(source)
+            cleanup.callback(source.close)
         for index,recording in enumerate(source):
             # A preview inspects the complete archive but does not delete; avoid
             # spawning a mount probe for every file. Actual deletion still
@@ -289,5 +319,11 @@ def run(root: Path, identity: MountIdentity | DirectoryIdentity, *, minimum: int
                     changed_count+=1;deferred=True;continue
                 finally:
                     if fd is not None:os.close(fd)
+        # Stop any speculative probes before the final space measurement.
+        cleanup.close()
         if not matches(root,identity) or not mount_guard():raise RuntimeError('archive identity changed')
+        if not preview:
+            remaining=free(root)
+            if not matches(root,identity) or not mount_guard():raise RuntimeError('archive identity changed')
+            limited=limited and remaining>=goal
         return RetentionResult(before,remaining,tuple(selected),preview,not needs_rotation or remaining>=target,protected_count,protected_bytes,unknown_time_count,unknown_time_bytes,limited,deferred,unindexed_count,indexed_count,index_failed_count,busy_count,active_count,changed_count,goal)

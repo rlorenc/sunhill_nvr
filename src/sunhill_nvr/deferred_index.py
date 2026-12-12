@@ -1,15 +1,35 @@
 """Bounded, asynchronous fast path for already published recordings.
 
 The published MP4 is the durable source of truth. Independent thread-owned
-sessions replay disjoint pages of durable hints. SQL archive serialization
-still protects the recording highwater and cross-domain consistency, but a
-whole page uses one transaction instead of one per segment.
+sessions replay camera-disjoint pages of durable hints. Shared archive and
+per-camera locks preserve the global reconciliation contract. The sequence
+reservation commits separately before the recording batch.
 """
 from __future__ import annotations
 import contextlib
 import logging
 import threading
 from . import database, retention, workers, pending_index
+
+
+def camera_partitions(pending, parallelism):
+    """Keep a camera on one worker within each bounded window.
+
+    Marker names are path hashes, so naive interleaving sends the same camera
+    to multiple workers and needlessly contends on its InnoDB lock. Read the
+    small hint for routing only; replay reopens and validates it. Invalid or
+    vanished hints stay eligible for the existing recovery path.
+    """
+    if not pending:return []
+    groups={}
+    for entry in pending:
+        try:camera=pending_index.read(entry)[0].split('/',1)[0];key=('camera',camera)
+        except (OSError,ValueError,TypeError,KeyError):key=('invalid',str(entry))
+        groups.setdefault(key,[]).append(entry)
+    queues=[[] for _ in range(min(parallelism,len(groups)))]
+    for key,items in sorted(groups.items(),key=lambda item:(-len(item[1]),item[0])):
+        min(queues,key=len).extend(items)
+    return [queue for queue in queues if queue]
 
 
 class DeferredIndex:
@@ -60,8 +80,8 @@ class DeferredIndex:
                         start=cursor%len(pending)
                         window=(pending[start:]+pending[:start])[:self.capacity]
                         cursor=(start+len(window))%len(pending)
-                        count=min(self.parallelism,len(window))
-                        threads=[threading.Thread(target=self._partition,args=(window[i::count],),name=f'recorder-index-{i}',daemon=True) for i in range(count)]
+                        partitions=camera_partitions(window,self.parallelism)
+                        threads=[threading.Thread(target=self._partition,args=(part,),name=f'recorder-index-{i}',daemon=True) for i,part in enumerate(partitions)]
                         for thread in threads:thread.start()
                         for thread in threads:
                             while thread.is_alive() and not self.stop.is_set():thread.join(timeout=0.2)

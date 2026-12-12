@@ -2,6 +2,7 @@
 from __future__ import annotations
 from .mariadb_runtime import Connection
 import math
+import hashlib
 import logging
 import os
 import stat
@@ -35,6 +36,54 @@ def store_recording(db, rid, values, exists, *, advance_sequence=True):
         # monotonic invariant in the MariaDB transaction without a trigger.
         if advance_sequence and db.execute('UPDATE archive_recording_sequence SET highwater=GREATEST(highwater,?) WHERE id=1',(rid,)).rowcount!=1:
             raise RuntimeError('recording sequence missing')
+
+
+# The durable highwater is part of schema revision 1 and its backup/restore
+# contract. Reserve only the necessary IDs in a separate short transaction;
+# if a later commit fails, unused IDs remain burned, never reassigned.
+MAX_RECORDING_ID=9_999_999_999_999
+
+
+def reserve_publication_ids(db,count):
+    if type(count) is not int or not 1<=count<=64 or db.in_transaction:
+        raise ValueError('invalid recording ID reservation')
+    with db:
+        db.begin();db.lock_shared('archive')
+        row=db.execute('SELECT highwater FROM archive_recording_sequence WHERE id=1 FOR UPDATE').fetchone()
+        if row is None:raise RuntimeError('recording sequence missing')
+        maximum=db.execute('SELECT COALESCE(MAX(id),0) FROM recordings').fetchone()[0]
+        start=max(row[0],maximum)
+        if start<0 or start+count>MAX_RECORDING_ID:raise RuntimeError('recording identity limit reached')
+        if db.execute('UPDATE archive_recording_sequence SET highwater=? WHERE id=1',(start+count,)).rowcount!=1:
+            raise RuntimeError('recording sequence missing')
+    # Do not expose IDs before commit; unknown commit burns a possible range.
+    return range(start+1,start+count+1)
+
+
+def publication_camera_lock(db, cameras):
+    """Sorted per-camera InnoDB rows, including deleted/historical cameras.
+
+    Use an internal settings namespace so schema and rollback stay compatible.
+    Never take authorization or an exclusive archive lock after these rows.
+    """
+    keys=sorted({'archive-publish-lock:'+hashlib.sha256(camera.encode()).hexdigest() for camera in cameras})
+    if not db.in_transaction:raise RuntimeError('publication transaction required')
+    for key in keys:
+        # UPDATE of an existing row (even unchanged) acquires its X lock.
+        sql.settings_set(db,key,'1')
+
+
+def insert_recording_rows(db, rows):
+    """One parameterized SQL statement per bounded batch, including BIGINT,
+    DOUBLE and nullable UTC fields; Connector/C executemany may fall back to
+    scalar calls for these types. Never use an ambiguous duplicate upsert.
+    """
+    if not rows:return
+    if not 1<=len(rows)<=64 or any(len(row)!=10 for row in rows):raise ValueError('invalid recording insert batch')
+    query='INSERT INTO recordings(id,relative_path,camera,local_time,utc_first,utc_second,duration,file_size,mtime_ns,generation) VALUES '
+    query+=','.join('(?,?,?,?,?,?,?,?,?,?)' for _ in rows)
+    if db.execute(query,tuple(value for row in rows for value in row)).rowcount!=len(rows):
+        raise RuntimeError('incomplete recording insert')
 
 
 @dataclass(frozen=True)
@@ -107,20 +156,31 @@ def refresh(db: Connection, root: Path, timezone_name: str, *,
                     return
         started=time.monotonic()
         with (commit_guard() if commit_guard is not None else contextlib.nullcontext()):
-            sql.begin_write(db,'archive')
+            # Scoped historical scans never prune or change generation. Use
+            # the same lock order and durable ID reservation as publication.
+            scoped=camera is not None and not complete_scan and isinstance(db,Connection)
+            reserved=iter(())
+            if scoped:
+                if any(item[1]!=camera for item in items):raise RuntimeError('mixed historical camera batch')
+                missing=len(items)-len(known_rows(items))
+                if missing:reserved=iter(reserve_publication_ids(db,missing))
+                db.begin()
+            else:sql.begin_write(db,'archive')
             try:
+                if scoped:
+                    db.lock_shared('archive');publication_camera_lock(db,[camera])
                 if not mount_check():raise RuntimeError('archive mount changed during reconciliation')
                 if gen is None:
                     gen=db.execute('SELECT generation FROM archive_scan_state WHERE id=1').fetchone()[0]
                     if complete_scan:
                         gen+=1
                         db.execute('UPDATE archive_scan_state SET generation=? WHERE id=1',(gen,))
-                highwater=db.execute('SELECT GREATEST(highwater,(SELECT COALESCE(MAX(id),0) FROM recordings)) FROM archive_recording_sequence WHERE id=1').fetchone()[0]
+                highwater=None
                 # Read identities once under the same archive domain lock;
                 # no stale pre-probe cache is trusted for allocation.
                 known=known_rows(items)
-                initial_highwater=highwater
-                identities=[];generation_only=[]
+                initial_highwater=None
+                identities=[];generation_only=[];inserts=[]
                 for item in items:
                     try:
                         verified_info=verify_file(item)
@@ -136,20 +196,29 @@ def refresh(db: Connection, root: Path, timezone_name: str, *,
                         accepted+=1
                         if not item[11]:unchanged_count+=1
                         continue
-                    if existing_id is None:
+                    if existing_id is None and scoped:
+                        rid=next(reserved,None)
+                        if rid is None:raise RuntimeError('historical allocation changed; retry unit')
+                        inserts.append((rid,*item[:8],gen))
+                    elif existing_id is None:
+                        if highwater is None:
+                            highwater=db.execute('SELECT GREATEST(highwater,(SELECT COALESCE(MAX(id),0) FROM recordings)) FROM archive_recording_sequence WHERE id=1').fetchone()[0]
+                            initial_highwater=highwater
                         if highwater>=9_999_999_999_999:raise RuntimeError('recording identity limit reached')
                         highwater+=1
-                    rid=existing_id if existing_id is not None else highwater
-                    store_recording(db,rid,(*item[:8],gen),existing_id is not None,advance_sequence=False)
+                    if not scoped or existing_id is not None:
+                        rid=existing_id if existing_id is not None else highwater
+                        store_recording(db,rid,(*item[:8],gen),existing_id is not None,advance_sequence=False)
                     identities.append((item[0],item[8],item[9],item[10]))
                     if on_verified is not None and item[11]:on_verified(root/item[0],verified_info)
                     accepted+=1
                     if not item[11]:unchanged_count+=1
+                if inserts:insert_recording_rows(db,inserts)
                 if generation_only:
                     marks=','.join('?' for _ in generation_only)
                     if db.execute('UPDATE recordings SET generation=? WHERE id IN ('+marks+')',(gen,*generation_only)).rowcount!=len(generation_only):
                         raise RuntimeError('recording identity changed')
-                if highwater!=initial_highwater and db.execute('UPDATE archive_recording_sequence SET highwater=GREATEST(highwater,?) WHERE id=1',(highwater,)).rowcount!=1:
+                if highwater is not None and highwater!=initial_highwater and db.execute('UPDATE archive_recording_sequence SET highwater=GREATEST(highwater,?) WHERE id=1',(highwater,)).rowcount!=1:
                     raise RuntimeError('recording sequence missing')
                 if identities:
                     db.executemany('INSERT INTO recording_identity(relative_path,device,inode,ctime_ns) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE device=VALUES(device),inode=VALUES(inode),ctime_ns=VALUES(ctime_ns)',identities)
@@ -257,13 +326,13 @@ def refresh(db: Connection, root: Path, timezone_name: str, *,
 
 
 def index_published_batch(db: Connection, root: Path, timezone_name: str, entries, *, mount_check, strict=False):
-    """Commit a bounded set of pre-probed closed files under one archive lock.
+    """Commit pre-probed files with shared archive and sorted camera locks.
 
-    Callers hold the shared filesystem archive/index guard. Probe work is
-    outside this function and outside the write transaction. Invalidated
-    physical candidates are skipped (strict single-file callers still fail).
-    The recording highwater is allocated and advanced once per transaction.
-    No acknowledgement before the successful commit.
+    Legacy scans/protection still hold the exclusive archive domain. Reserve
+    missing IDs in a short committed transaction, so disjoint camera commits
+    no longer hold a global sequence lock throughout file validation/writes.
+    Re-read existing rows under camera locks; duplicate allocations may be
+    burned, not reused. Callers still hold the filesystem index guard.
     """
     entries=list(entries)
     if not 1<=len(entries)<=64:raise ValueError('invalid published batch size')
@@ -296,13 +365,25 @@ def index_published_batch(db: Connection, root: Path, timezone_name: str, entrie
                 if strict:raise
                 logging.info('Published index candidate invalidated: %s (%s)',path.name,type(error).__name__)
         if not prepared:return set()
-        sql.begin_write(db,'archive')
+        names=[item[3][0] for item in prepared]
+        if db.in_transaction:raise RuntimeError('publication requires idle connection')
+        def existing_rows():
+            return dict(db.execute('SELECT relative_path,id FROM recordings WHERE relative_path IN ('+','.join('?' for _ in names)+')',names))
+        # Read before reserving; all paths are physically pinned. Concurrent
+        # insertion can reduce the needed count, but never consume another
+        # transaction's IDs. Unexpected absence defers rather than acquiring
+        # the sequence lock while holding camera locks.
+        predicted=existing_rows()
+        count=len(names)-len(predicted)
+        reserved=iter(reserve_publication_ids(db,count) if count else ())
+        db.begin()
         try:
+            db.lock_shared('archive')
+            publication_camera_lock(db,[item[3][1] for item in prepared])
             if not mount_check():raise RuntimeError('archive mount changed')
             gen=db.execute('SELECT generation FROM archive_scan_state WHERE id=1').fetchone()[0]
-            names=[item[3][0] for item in prepared]
-            existing=dict(db.execute('SELECT relative_path,id FROM recordings WHERE relative_path IN ('+','.join('?' for _ in names)+')',names))
-            highwater=None;initial=None;identities=[];audio=[];committed=set()
+            existing=existing_rows()
+            identities=[];audio=[];committed=set();inserts=[]
             for path,fd,expected,values,has_audio in prepared:
                 try:
                     if fingerprint(os.fstat(fd))!=expected or fingerprint(path.lstat())!=expected or expected[-1]!=1:
@@ -312,16 +393,14 @@ def index_published_batch(db: Connection, root: Path, timezone_name: str, entrie
                     continue
                 relative=values[0];rid=existing.get(relative)
                 if rid is None:
-                    if highwater is None:
-                        highwater=db.execute('SELECT GREATEST(highwater,(SELECT COALESCE(MAX(id),0) FROM recordings)) FROM archive_recording_sequence WHERE id=1').fetchone()[0]
-                        initial=highwater
-                    highwater+=1;rid=highwater
-                    if rid>9_999_999_999_999:raise RuntimeError('recording identity limit reached')
-                store_recording(db,rid,(*values,gen),relative in existing,advance_sequence=False)
+                    rid=next(reserved,None)
+                    if rid is None:raise RuntimeError('recording allocation changed; retry on new batch')
+                    inserts.append((rid,*values,gen))
+                else:
+                    store_recording(db,rid,(*values,gen),True,advance_sequence=False)
                 identities.append((relative,str(expected[0]),str(expected[1]),str(expected[4])))
                 audio.append((relative,has_audio));committed.add(relative)
-            if highwater is not None and highwater!=initial and db.execute('UPDATE archive_recording_sequence SET highwater=GREATEST(highwater,?) WHERE id=1',(highwater,)).rowcount!=1:
-                raise RuntimeError('recording sequence missing')
+            insert_recording_rows(db,inserts)
             if identities:
                 db.executemany('INSERT INTO recording_identity(relative_path,device,inode,ctime_ns) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE device=VALUES(device),inode=VALUES(inode),ctime_ns=VALUES(ctime_ns)',identities)
                 db.executemany('INSERT INTO recording_stream_info(relative_path,has_audio) VALUES(?,?) ON DUPLICATE KEY UPDATE has_audio=VALUES(has_audio)',audio)
