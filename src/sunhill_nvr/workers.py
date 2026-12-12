@@ -203,7 +203,12 @@ def index_once(config,db, *, full: bool=True, now: float | None=None, camera=Non
             logging.warning('AI archive reconciliation deferred: %s',type(exc).__name__)
     observations={}
     max_mtime=int(now+300)*1_000_000_000
-    for (slug,) in db.execute("SELECT cameras.slug FROM cameras JOIN camera_details ON camera_details.camera_id=cameras.id WHERE cameras.enabled=1 AND camera_details.record_mode ='rtsp'"):
+    # Historical work is already scoped by camera/day. Do not query the
+    # latest audio status of every other camera on each unit completion.
+    camera_query="SELECT cameras.slug FROM cameras JOIN camera_details ON camera_details.camera_id=cameras.id WHERE cameras.enabled=1 AND camera_details.record_mode ='rtsp'"
+    camera_params=()
+    if camera is not None:camera_query+=' AND cameras.slug=?';camera_params=(camera,)
+    for (slug,) in db.execute(camera_query,camera_params):
         latest=db.execute('''SELECT r.mtime_ns,s.has_audio FROM recordings r LEFT JOIN recording_stream_info s ON s.relative_path=r.relative_path
             WHERE r.camera=? AND r.mtime_ns<=? ORDER BY r.mtime_ns DESC,r.id DESC LIMIT 1''',(slug,max_mtime)).fetchone()
         if latest is not None and latest[1] is not None:observations[slug]=(latest[0],bool(latest[1]))
@@ -263,7 +268,7 @@ def retention_once(config,db,*,preview: bool=True) -> retention.RetentionResult:
             return storage_check()
         if not guard():raise WorkerError('archive mount mismatch')
         marker=identify(config.archive)
-        from . import backup, pending_index, rotation_metadata
+        from . import backup, pending_index, rotation_metadata, priority_index
         from .rotation import physical_candidates
         def is_protected(relative):
             if protection.is_protected(db,relative):return True
@@ -276,6 +281,11 @@ def retention_once(config,db,*,preview: bool=True) -> retention.RetentionResult:
         # and the emergency recorder cutoff unchanged.
         trigger=retention.rotation_trigger(minimum,buffer)
         emergency=max(1,min(minimum,10_000_000_000))
+        activity=detector(config,'archive')
+        previous_cycle=rotation_service.last_cycle(db) if not preview else None
+        def goal(free):
+            incoming=rotation_service.incoming_bytes(previous_cycle,free)
+            return retention.adaptive_cycle_target(free,minimum,buffer,emergency,incoming=incoming)
         def note_remove(relative):
             removed.append(relative)
             with db:
@@ -283,15 +293,17 @@ def retention_once(config,db,*,preview: bool=True) -> retention.RetentionResult:
         result=retention.run(config.archive,marker,minimum=trigger,
                              target=minimum+buffer,
                              lock_file=config.archive_lock,protected=is_protected,
-                             active=detector(config,'archive'),preview=preview,mount_guard=guard,timezone_name=config.timezone,
+                             active=activity,preview=preview,mount_guard=guard,timezone_name=config.timezone,
                              on_remove=note_remove if not preview else None,
                              verified_index=(lambda relative,info:pending_index.indexed(db,relative,info)),
-                             cycle_goal=lambda free:retention.cycle_target(free,minimum,buffer,emergency),
+                             cycle_goal=goal,
                              # A partial index cannot establish chronological completeness.
                              # Stream physical date partitions; leave the indexed path
                              # available for a future independently verified release.
                              candidates=lambda:physical_candidates(config.archive,timezone_name=config.timezone),
                              stop_at_unindexed_above=minimum,
+                             index_missing=lambda relative,fd,info:priority_index.verify(config,db,relative,fd,info,guard=guard),
+                             prepare_page=lambda page:priority_index.prefetch(config,db,page,guard=guard,activity=activity),
                              before_remove=lambda relative:rotation_metadata.remember(db,config.archive,marker,relative))
         if not preview:
             try:
@@ -300,25 +312,50 @@ def retention_once(config,db,*,preview: bool=True) -> retention.RetentionResult:
             except (retention.RetentionBusy,RuntimeError,*database.DB_ERRORS) as exc:
                 logging.warning('AI rotation reconciliation deferred: %s',type(exc).__name__)
                 if database.is_transient(exc):raise
-            # Lock contention is not exhaustion of candidates. Above the
-            # configured reserve, retry without toggling the HA health state.
-            if result.deferred and result.after>=minimum:
-                logging.info('Rotation deferred by archive contention: files=%d free=%d',len(removed),result.after)
+            # Report progress independently of the HA health state. A short
+            # deferral or a real net gain above the recorder emergency cutoff
+            # is not an exhausted rotation. Below that cutoff alert promptly.
+            if result.before<trigger:
+                cycle=rotation_service.describe_cycle(result,minimum,buffer,emergency,previous=previous_cycle)
+                rotation_service.save_cycle(db,cycle)
+                logging.info('Rotation cycle: %s',json.dumps(cycle,separators=(',',':')))
+            else:
+                cycle=None
+                if previous_cycle and previous_cycle.get('status') not in ('complete','idle'):
+                    rotation_service.save_cycle(db,{'status':'idle','updated':int(time.time()),'before':result.before,'after':result.after,'minimum':minimum,'target':minimum+buffer})
+            if result.deferred and result.after>=minimum and not result.reached_target and not result.selected:
                 return result
-            # A deliberately bounded pass with space above the emergency
-            # cutoff is progress, not an exhausted rotation. Recheck next tick.
-            if result.limited:
-                logging.info('Rotation batch limited: files=%d before=%d after=%d target=%d',len(removed),result.before,result.after,minimum+buffer)
             state='rotation_ok' if result.reached_target or (result.limited and result.after>=emergency) else 'rotation_blocked'
+            if cycle and cycle['status'] in ('progress','deferred') and result.after>=emergency:
+                # Preserve the last confirmed HA state; do not generate a
+                # failure or recovery for a transient, unfinished operation.
+                rotation_service.record(db,'rotation_ok',before=result.before,after=result.after,files=len(removed),
+                                        protected_count=result.protected_count,protected_bytes=result.protected_bytes,
+                                        history_state='rotation_'+cycle['status'],update_health=False)
+                return result
             previous=db.execute("SELECT state FROM system_health WHERE name='rotation'").fetchone()
             if result.before<trigger or (previous and previous[0]!=state):
                 rotation_service.record(db,state,before=result.before,after=result.after,files=len(removed),
                                         protected_count=result.protected_count,protected_bytes=result.protected_bytes)
         return result
     except retention.RetentionBusy:raise
-    except Exception:
+    except Exception as error:
         if not preview:
-            rotation_service.record(db,'rotation_error',files=len(removed))
+            # Never reuse a session after a database error, nor replay an
+            # unlink/commit whose outcome is unknown. The next cycle opens a
+            # new session and existing durable intents reconcile the unlink.
+            try:
+                if isinstance(error,database.DB_ERRORS) or database.is_transient(error):
+                    with contextlib.closing(database.open_db(database.target(config))) as fresh:
+                        transient=database.is_transient(error)
+                        rotation_service.save_cycle(fresh,{'status':'deferred' if transient else 'error','reason':type(error).__name__,
+                            'updated':int(time.time()),'files':len(removed)})
+                        if not transient:rotation_service.record(fresh,'rotation_error',files=len(removed))
+                else:
+                    rotation_service.save_cycle(db,{'status':'error','reason':type(error).__name__,'updated':int(time.time()),'files':len(removed)})
+                    rotation_service.record(db,'rotation_error',files=len(removed))
+            except Exception:
+                logging.warning('Cannot record rotation failure; original error retained',exc_info=True)
         raise
 
 
@@ -413,6 +450,11 @@ def health_once(config,db) -> None:
     except (OSError,ValueError,RuntimeError):
         health_service.storage_unavailable(db)
     health_service.deliver(db)
+    # Optional bounded history maintenance never touches video or backup data.
+    from . import history_retention
+    try:history_retention.prune(db)
+    except (ValueError,RuntimeError,*database.DB_ERRORS) as exc:
+        logging.warning('History retention deferred: %s',type(exc).__name__)
 
 def clocks_once(config,db, *, should_stop=lambda:False) -> None:
     """Check ONVIF clocks separately so slow cameras do not delay health checks."""

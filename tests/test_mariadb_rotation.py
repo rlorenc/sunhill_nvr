@@ -84,3 +84,59 @@ class RotationNativeTests(NativeCase):
                 self.assertEqual(reopened.execute('SELECT camera FROM recordings ORDER BY camera').fetchall(),[('cam',),('other',)])
                 self.assertTrue(workers.index_coverage_ready(reopened,cfg,self.marker))
         self.assertEqual(calls,['cam','other','cam'])
+
+    def test_native_priority_rotation_empty_index_preserves_pending_backup(self):
+        """Real InnoDB + real synthetic MP4, with no prior recording rows."""
+        import shutil,subprocess,time
+        from datetime import timedelta
+        from types import SimpleNamespace
+        from sunhill_nvr import backup,priority_index,rotation,security,workers
+        source=self.root.parent/'synthetic.mp4'
+        subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','color=s=64x64:r=5','-t','1','-c:v','libx264','-threads','1',str(source)],check=True,timeout=20)
+        start=datetime.fromtimestamp(int(time.time())-7200,timezone.utc)
+        paths=[]
+        for camera,offset in [('cam',0),('other',60),('cam',120)]:
+            stamp=start+timedelta(seconds=offset)
+            path=self.root/camera/stamp.strftime('%Y/%m/%d')/stamp.strftime('%H%M%S.mp4')
+            path.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(source,path);os.utime(path,(1,1));paths.append(path)
+        cfg=SimpleNamespace(archive=self.root,archive_lock=self.root.parent/'lock',timezone='UTC',database=self.root.parent/'state')
+        token='A'*43
+        with self.db:
+            self.db.execute('INSERT INTO system_settings(`key`,value) VALUES(?,?)',(backup.TOKEN_KEY,security.token_hash(token)))
+        data={'event_id':'priority-test','cameras':[1],'start':start.isoformat(),'end':(start+timedelta(seconds=2)).isoformat(),
+              'destination':{'protocol':'ftp','host':'backup.example','username':'alarm','password':'test-only','directory':'/archive'}}
+        backup.enqueue(self.db,cfg.database,'Bearer '+token,data)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM recordings').fetchone(),(0,))
+        self.assertFalse(backup.protected(self.db,str(paths[0].relative_to(self.root))))
+        activity=lambda _:False
+        result=retention.run(self.root,self.marker,minimum=5,target=10,lock_file=cfg.archive_lock,
+            protected=lambda path:backup.protected(self.db,path),active=activity,free=lambda _:0 if paths[1].exists() else 10,
+            preview=False,candidates=lambda:rotation.physical_candidates(self.root,timezone_name='UTC'),
+            prepare_page=lambda page:priority_index.prefetch(cfg,self.db,page,guard=lambda:True,activity=activity),
+            index_missing=lambda path,fd,info:priority_index.verify(cfg,self.db,path,fd,info,guard=lambda:True),
+            verified_index=lambda path,info:pending_index.indexed(self.db,path,info),
+            before_remove=lambda path:rotation_metadata.remember(self.db,self.root,self.marker,path))
+        self.assertTrue(result.reached_target);self.assertEqual(result.selected,(str(paths[1].relative_to(self.root)),))
+        self.assertTrue(paths[0].exists());self.assertTrue(backup.protected(self.db,str(paths[0].relative_to(self.root))))
+        self.assertTrue(paths[2].exists());self.assertFalse(paths[1].exists())
+        self.assertEqual(result.indexed_count,3)
+
+    def test_native_rotation_reconnect_after_killed_session(self):
+        """Kill only our disposable test session, not the database server."""
+        from types import SimpleNamespace
+        import mariadb
+        from sunhill_nvr import database,rotation_service,workers
+        cfg=SimpleNamespace(archive=self.root,archive_lock=self.root.parent/'lock',timezone='UTC',mariadb=self.target,
+                            minimum_free=100,free_buffer=100)
+        connection_id=self.db.execute('SELECT CONNECTION_ID()').fetchone()[0]
+        def interrupt(*args,**kwargs):
+            with contextlib.closing(mariadb.connect(unix_socket=self.target.unix_socket,user='root',autocommit=True)) as raw,contextlib.closing(raw.cursor()) as cursor:
+                cursor.execute('KILL CONNECTION '+str(int(connection_id)))
+            self.db.execute('SELECT 1').fetchone()
+            self.fail('killed connection unexpectedly survived')
+        with patch.object(workers,'storage_guard',return_value=lambda:True),patch.object(workers,'detector',return_value=lambda _:False),patch.object(retention,'run',side_effect=interrupt):
+            with self.assertRaises(database.DB_ERRORS):workers.retention_once(cfg,self.db,preview=False)
+        with contextlib.closing(database.open_db(self.target)) as reopened:
+            self.assertEqual(rotation_service.last_cycle(reopened)['status'],'deferred')
+            self.assertEqual(reopened.execute('SELECT COUNT(*) FROM rotation_history').fetchone(),(0,))
+            self.assertEqual(reopened.execute('SELECT 1').fetchone(),(1,))

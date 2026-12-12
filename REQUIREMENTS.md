@@ -1,5 +1,17 @@
 # Wymagania Sunhill NVR
 
+## 3.0.12 - decyzja użytkownika
+
+Realizować adaptacyjne procesy pomocnicze: backup, eksport, priorytet nagrywania/rotacji i ograniczenie obciążenia. Zachować bezpieczeństwo, deduplikację, API i dotychczasowe funkcje. Panel monitoringu 3.0.13 pozostaje odłożony bez terminu. Szczegółowy odbiór oraz otwarte ograniczenia w specyfikacji i instrukcji wydania.
+
+## 3.0.11 - decyzja użytkownika
+
+Realizować połączony zakres dawnej 3.0.13 i 3.0.14: odporność nagrywania, PTS/DTS, indeksacja i retencja danych. Zachować oryginały, funkcjonalność, ochronę nagrań i deduplikację. 3.0.12 pozostaje optymalizacją pozostałych workerów. Nie realizować na razie panelu wydajności (3.0.13).
+
+## 3.0.10 - decyzja użytkownika
+
+Połączyć dawną 3.0.10 (rotacja) i 3.0.12 (współbieżność MariaDB). Usunąć zbędne blokowanie rotacji przez niepełny indeks, zapewnić bezpieczny powrót po restarcie MariaDB, zachować ochronę i wszystkie funkcje, dynamiczne parametry panelu. Następna 3.0.11 łączy nagrywanie/PTS i retencję, 3.0.12 pozostałe workery; panel wydajności odłożony bez terminu.
+
 ## 3.0.8 - decyzja użytkownika (poz. 28, 35, 50, 62–72)
 
 Przeprowadzić szerszą optymalizację rotacji, retencji metadanych i indeksacji oraz audyt współbieżności i rozrostu MariaDB. Zachować dynamiczne progi panelu, wszystkie dotychczasowe zabezpieczenia i funkcje, nie wprowadzać niezależnego limitu wieku danych.

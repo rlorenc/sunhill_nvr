@@ -243,7 +243,7 @@ def montage_plan(db,request):
     return ExportPlan(tuple(segments),tuple(gaps)),metadata
 
 def run_one(db: Connection, archive_root: Path, export_root: Path, *,
-            archive_lock: Path, minimum_free: int=10_000_000_000, free=None, mount_guard=None) -> int | None:
+            archive_lock: Path, minimum_free: int=10_000_000_000, free=None, mount_guard=None, max_running: int=1, should_yield=None, encoder_threads: int | None=None) -> int | None:
     """Process one export while retaining a shared archive lock and bounded FDs.
 
     Retention must use the same lock path in exclusive mode. Recorders and other
@@ -251,9 +251,18 @@ def run_one(db: Connection, archive_root: Path, export_root: Path, *,
     """
     mount_guard=mount_guard or (lambda:True)
     if not mount_guard():raise ExportError('archive mount unavailable')
-    job=jobs.claim(db)
-    if job is None:return None
-    output=None;published=False;lockfd=None;failure_reason=['generic']
+    # Do not let a queued job consume its lease while waiting for rotation.
+    lockfd=os.open(archive_lock,os.O_CREAT|os.O_RDWR|getattr(os,'O_NOFOLLOW',0),0o600)
+    job=None
+    try:
+        try:fcntl.flock(lockfd,fcntl.LOCK_SH|fcntl.LOCK_NB)
+        except BlockingIOError:return None
+        if should_yield is not None and should_yield():return None
+        job=jobs.claim(db,max_running=max_running)
+        if job is None:return None
+    finally:
+        if job is None:os.close(lockfd)
+    output=None;published=False;failure_reason=['generic'];yielded=[False]
     try:
         def authorized():
             row=db.execute('SELECT id,username,role,enabled FROM users WHERE id=?',(job.user_id,)).fetchone()
@@ -270,10 +279,10 @@ def run_one(db: Connection, archive_root: Path, export_root: Path, *,
         if not montage and policy not in ('skip','black'):raise ValueError('invalid gap policy')
         if export_root.is_symlink() or not export_root.is_dir():raise ExportError('export directory unavailable')
         free=free or (lambda path:space_for(path).free_for_service)
+        if should_yield is not None and should_yield():
+            yielded[0]=True;raise ExportError('export deferred')
         if free(export_root)<=minimum_free:
             failure_reason[0]='disk_space';raise ExportError('insufficient free space')
-        lockfd=os.open(archive_lock,os.O_CREAT|os.O_RDWR|getattr(os,'O_NOFOLLOW',0),0o600)
-        fcntl.flock(lockfd,fcntl.LOCK_SH)
         if not mount_guard():
             failure_reason[0]='storage';raise ExportError('archive mount unavailable')
         result,metadata=montage_plan(db,job.request) if montage else plan(db,job.camera_id,start,end)
@@ -296,10 +305,13 @@ def run_one(db: Connection, archive_root: Path, export_root: Path, *,
             global_progress=min(.99,(completed[0]+progress)/total_operations)
             if not authorized():failure_reason[0]='permission';return False
             if not mount_guard():failure_reason[0]='storage';return False
+            if should_yield is not None and should_yield():yielded[0]=True;return False
             if free(export_root)<=minimum_free:failure_reason[0]='disk_space';return False
             live=jobs.heartbeat(db,job,global_progress)
             if not live and jobs.cancel_requested(db,job.id):failure_reason[0]='cancelled'
             return live
+        options={'montage':True} if montage else {}
+        if encoder_threads is not None:options['encoder_threads']=encoder_threads
         with tempfile.TemporaryDirectory(prefix='.sunhill-job-',dir=export_root) as temp:
             intermediate=[]
             for index,group in enumerate(groups):
@@ -319,7 +331,7 @@ def run_one(db: Connection, archive_root: Path, export_root: Path, *,
                             fds.append(fd);sources[relative]=fd;before[fd]=(info.st_size,info.st_mtime_ns,info.st_ino,info.st_dev,info.st_ctime_ns)
                         cuts.append(Cut(sources[relative],event.offset,event.duration))
                     destination=output if len(groups)==1 else Path(temp)/f'part-{index}.mp4'
-                    export(cuts,destination,keep_running=keep_running,**({'montage':True} if montage else {}))
+                    export(cuts,destination,keep_running=keep_running,**options)
                     if len(groups)==1:published=True
                     for fd in fds:
                         after=os.fstat(fd)
@@ -333,7 +345,7 @@ def run_one(db: Connection, archive_root: Path, export_root: Path, *,
                 finally:
                     for fd in fds:os.close(fd)
             if len(groups)>1:
-                export_many(intermediate,output,keep_running=keep_running,**({'montage':True,'max_inputs':4} if montage else {}))
+                export_many(intermediate,output,keep_running=keep_running,**({**options,'max_inputs':4} if montage else options))
                 published=True
         # The final encoder can return after its last periodic check. Do not
         # mark output ready if the disk or archive changed in that window.
@@ -350,6 +362,10 @@ def run_one(db: Connection, archive_root: Path, export_root: Path, *,
             # durable job/lease and ordinary cleanup reconcile it later.
             raise
         if output is not None and published:output.unlink(missing_ok=True)
+        if yielded[0]:
+            if jobs.defer(db,job):return job.id
+            # A cancellation during yielding still wins; fail is token guarded.
+            jobs.fail(db,job,reason='disk_space');return job.id
         if failure_reason[0]=='generic':
             if isinstance(error,AmbiguousRecordingError):failure_reason[0]='ambiguous_time'
             elif isinstance(error,NoRecordingsError):failure_reason[0]='no_recordings'

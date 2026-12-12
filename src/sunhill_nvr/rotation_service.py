@@ -9,20 +9,75 @@ from . import health_service,retention,sql_dialect as sql
 
 
 def record(db: Connection, state: str, *, before: int | None=None, after: int | None=None,
-           files: int=0, protected_count: int=0, protected_bytes: int=0, now: int | None=None) -> None:
+           files: int=0, protected_count: int=0, protected_bytes: int=0, now: int | None=None,
+           history_state=None, update_health=True) -> None:
     if state not in ('rotation_ok','rotation_blocked','rotation_error') or min(files,protected_count,protected_bytes)<0:
         raise ValueError('invalid rotation record')
+    history_state=state if history_state is None else history_state
+    if history_state not in (state,'rotation_progress','rotation_deferred'):raise ValueError('invalid history state')
     now=int(time.time()) if now is None else now
     with db:
         sql.begin_write(db,'authorization')
         last=db.execute('SELECT created,state,files_count,protected_count FROM rotation_history ORDER BY id DESC LIMIT 1').fetchone()
         # Repeated failures with no deletions get a periodic entry, not one per minute.
-        if not last or files or (state,protected_count)!=(last[1],last[3]) or now<last[0] or now-last[0]>=900:
+        if not last or files or (history_state,protected_count)!=(last[1],last[3]) or now<last[0] or now-last[0]>=900:
             db.execute('INSERT INTO rotation_history(created,state,before_bytes,after_bytes,files_count,protected_count,protected_bytes) VALUES(?,?,?,?,?,?,?)',
-                       (now,state,before,after,files,protected_count,protected_bytes))
+                       (now,history_state,before,after,files,protected_count,protected_bytes))
             cutoff=db.execute('SELECT id FROM rotation_history ORDER BY id DESC LIMIT 1 OFFSET 9999').fetchone()
             if cutoff:db.execute('DELETE FROM rotation_history WHERE id<?',(cutoff[0],))
-        health_service.rotation_state(db,state,now=now)
+        if update_health:health_service.rotation_state(db,state,now=now)
+
+
+CYCLE_KEY='rotation_last_cycle_3_0_10'
+
+
+def last_cycle(db):
+    row=db.execute('SELECT value FROM system_settings WHERE `key`=?',(CYCLE_KEY,)).fetchone()
+    try:
+        data=json.loads(row[0]) if row else None
+        return data if isinstance(data,dict) else None
+    except (ValueError,TypeError,IndexError):return None
+
+
+def incoming_bytes(previous, free, *, now=None):
+    """Infer the net consumption since the previous completed cycle.
+
+    Do not extrapolate stale or invalid measurements. This is a conservative
+    reserve allowance for one poll, not a per-file deletion limit.
+    """
+    now=time.time() if now is None else now
+    try:
+        elapsed=now-previous['updated'];after=previous['after']
+        if type(after) is not int or after<0 or not 1<=elapsed<=900:return 0
+        return int(max(0,after-free)*min(1,retention.ROTATION_INTERVAL/elapsed))
+    except (TypeError,KeyError,ValueError,OverflowError):return 0
+
+
+def describe_cycle(result,minimum,buffer,emergency,*,previous=None,now=None):
+    now=int(time.time()) if now is None else int(now)
+    net=result.after-result.before
+    since=now
+    if previous and previous.get('status') in ('deferred','blocked'):
+        stamp=previous.get('deferred_since')
+        if type(stamp) is int and 0<=stamp<=now:since=stamp
+    # Short contention above the emergency cutoff is not exhaustion. If
+    # stalled below the configured reserve, escalate after four nominal polls.
+    # A true shortage with no eligible candidates is immediately blocked.
+    if result.reached_target:status='complete'
+    elif net>0 and result.selected and result.after>=emergency:status='progress'
+    elif (result.deferred and result.after>=emergency and
+          (result.after>=minimum or (result.busy_count>0 and now-since<4*retention.ROTATION_INTERVAL))):status='deferred'
+    else:status='blocked'
+    return {'status':status,'updated':now,'deferred_since':since if status in ('deferred','blocked') and result.deferred else None,'before':result.before,'after':result.after,
+            'minimum':minimum,'target':minimum+buffer,'goal':result.goal,'net':net,
+            'files':len(result.selected),'protected':result.protected_count,'unknown_time':result.unknown_time_count,
+            'unindexed':result.unindexed_count,'priority_indexed':result.indexed_count,'index_failed':result.index_failed_count,
+            'busy':result.busy_count,'active':result.active_count,'changed':result.changed_count}
+
+
+def save_cycle(db,cycle):
+    with db:
+        sql.settings_set(db,CYCLE_KEY,json.dumps(cycle,separators=(',',':'),allow_nan=False))
 
 
 def enqueue_preview(db: Connection,user_id: int, *, now: int | None=None, authorize=None, on_enqueue=None) -> int:

@@ -124,21 +124,22 @@ def audit(db, day, zone, as_of, camera=None):
             yield {'id':rid,'camera':slug,'path':path,'issues':['invalid_or_unresolved_timestamp']}
 
 
-def inspect_anomaly(db, config, anomaly, *, apply=False):
+def inspect_anomaly(db, config, anomaly, *, apply=False, packets=False):
     """Probe a single indexed file; repair only corroborated durations.
 
     The archive lock and pinned descriptor protect against rotation, and a
     compare-and-swap prevents overwriting a concurrently changed index row.
     No MP4 is opened for writing.
     """
-    import os
+    import os,contextlib
     from . import workers, retention, media, sql_dialect as sql
     from .files import open_confined, recorded_identity, acquire_shared
     result=dict(anomaly)
     try:
         guard=workers.storage_guard(db,config.archive)
         if not guard() or (apply and not workers.writes_permitted()):raise RuntimeError('archive unavailable or maintenance')
-        with retention.shared_archive_lock(config.archive_lock):
+        # Read-only packet diagnostics pin one inode, not the global archive.
+        with (retention.shared_archive_lock(config.archive_lock) if apply else contextlib.nullcontext()):
             row=db.execute('''SELECT r.relative_path,r.utc_first,r.utc_second,r.duration,r.file_size,r.mtime_ns,i.device,i.inode,i.ctime_ns
                 FROM recordings r LEFT JOIN recording_identity i ON i.relative_path=r.relative_path WHERE r.id=?''',(anomaly['id'],)).fetchone()
             if not row or row[0]!=anomaly['path'] or row[3]!=anomaly.get('indexed_duration_s'):raise RuntimeError('index changed')
@@ -151,9 +152,16 @@ def inspect_anomaly(db, config, anomaly, *, apply=False):
                 inspection=media.probe(fd)
                 result['container']={k:inspection.get('format',{}).get(k) for k in ('start_time','duration')}
                 result['streams']=[{k:x.get(k) for k in ('index','codec_type','codec_name','start_time','duration')} for x in inspection.get('streams',[])]
+                if packets:
+                    from .recording_quality import inspect_packets
+                    import subprocess
+                    try:result['packet_sample']=inspect_packets(fd)
+                    except (OSError,ValueError,KeyError,subprocess.SubprocessError) as exc:result['packet_sample_error']=type(exc).__name__
                 corrected=verified_video_duration(path,first,second,raw,mtime,inspection)
                 result['verified_duration_s']=corrected
                 result['repair_status']='unresolved' if corrected is None else 'candidate'
+                after=os.fstat(fd)
+                if not guard() or (after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns,after.st_nlink)!=(before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns,1):raise RuntimeError('file or archive changed during inspection')
                 if apply and corrected is not None:
                     with retention.index_mutation_lock(config.archive_lock),db:
                         sql.begin_write(db,'archive')
@@ -187,6 +195,7 @@ def main():
     parser.add_argument('--camera',help='optional camera slug')
     modes=parser.add_mutually_exclusive_group()
     modes.add_argument('--probe',action='store_true',help='read-only FFprobe inspection of suspect files on selected date')
+    modes.add_argument('--packet-probe',action='store_true',help='bounded read-only initial packet PTS/DTS sample for suspect files')
     modes.add_argument('--repair-index',action='store_true',help='explicitly repair corroborated index durations; never modify MP4 files')
     parser.add_argument('--limit',type=int,default=50,help='maximum suspect files probed per invocation (1-1000)')
     parser.add_argument('--config',type=Path,default=Path('/opt/sunhill-nvr/config/config.json'))
@@ -201,10 +210,10 @@ def main():
 
         anomalies=list(audit(db,args.date,zone,as_of,args.camera))
         total=len(anomalies)
-        if args.probe or args.repair_index:
+        if args.probe or args.repair_index or args.packet_probe:
             selected=[a for a in anomalies if a.get('start_local','').startswith(args.date.isoformat()+'T')]
             total=len(selected)
-            anomalies=[inspect_anomaly(db,config,a,apply=args.repair_index) for a in selected[:args.limit]]
+            anomalies=[inspect_anomaly(db,config,a,apply=args.repair_index,packets=args.packet_probe) for a in selected[:args.limit]]
         print(json.dumps({'server_time':datetime.fromtimestamp(as_of,zone).isoformat(),'timezone':config.timezone,
                           'date':args.date.isoformat(),'total_anomalies':total,'anomalies':anomalies},ensure_ascii=False,indent=2))
 

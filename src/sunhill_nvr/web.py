@@ -449,6 +449,7 @@ class Application:
             state=db.execute("SELECT state,changed_at FROM system_health WHERE name='rotation'").fetchone()
             rows=db.execute('SELECT created,state,before_bytes,after_bytes,files_count,protected_count,protected_bytes FROM rotation_history ORDER BY id DESC LIMIT 100').fetchall()
             return '200 OK',{'state':state[0] if state else 'unknown','changed_at':state[1] if state else None,
+                             'cycle':rotation_service.last_cycle(db),
                              'history':[{'created':r[0],'state':r[1],'before':r[2],'after':r[3],'files_count':r[4],
                                          'protected_count':r[5],'protected_bytes':r[6]} for r in rows]},[]
         if url=='/api/system/health' and method=='GET':

@@ -1900,10 +1900,17 @@ $('camera-form').addEventListener('submit',async(event)=>{event.preventDefault()
 $('camera-manual-form').addEventListener('submit',async(event)=>{event.preventDefault();try{const result=await api('/api/cameras','POST',formData(event.target));event.target.reset();await Promise.all([refreshCameras(),refreshAdmin()]);openAdminCamera(result.id);notify('Kamera dodana.');}catch(e){notify(e.message);}});
 $('user-form').addEventListener('submit',async(event)=>{event.preventDefault();try{await api('/api/users','POST',formData(event.target));event.target.reset();await refreshAdmin();notify('Użytkownik dodany.');}catch(e){notify(e.message);}});
 async function refreshRotation(){
-  const data=await api('/api/rotation'),labels={unknown:'Brak zapisanych operacji',rotation_ok:'Rotacja działa poprawnie',rotation_blocked:'Nie udało się odzyskać wymaganego miejsca',rotation_error:'Błąd rotacji'};
+  const data=await api('/api/rotation'),labels={unknown:'Brak zapisanych operacji',rotation_ok:'Rotacja działa poprawnie',rotation_blocked:'Nie udało się odzyskać wymaganego miejsca',rotation_error:'Błąd rotacji',rotation_progress:'Odzyskiwanie miejsca w toku',rotation_deferred:'Rotacja odroczona'};
   const latest=data.history[0];let status=labels[data.state]||'Brak danych';
   if(data.state==='rotation_blocked'&&latest&&latest.state==='rotation_blocked'&&latest.protected_count)
     status+=`. Pominięto ${latest.protected_count} chronionych plików (${(latest.protected_bytes/1e9).toFixed(2)} GB).`;
+  const cycle=data.cycle;
+  if(cycle&&Number.isFinite(cycle.updated)&&Date.now()/1000-cycle.updated<900){
+    const states={error:'Błąd rotacji',idle:'Rotacja działa poprawnie',progress:'Odzyskiwanie miejsca w toku',deferred:'Rotacja odroczona',blocked:'Nie udało się odzyskać wymaganego miejsca',complete:'Odzyskano wymagane miejsce'};
+    status=states[cycle.status]||status;
+    if(cycle.reason)status+=` (${cycle.reason})`;
+    if(Number.isFinite(cycle.unindexed))status+=` | bez indeksu: ${cycle.unindexed}, doindeksowano: ${cycle.priority_indexed}, błędy indeksu: ${cycle.index_failed}, blokady: ${cycle.busy}, aktywne: ${cycle.active}, zmienione: ${cycle.changed}, chronione: ${cycle.protected}, nieznany czas: ${cycle.unknown_time}`;
+  }
   $('rotation-state').textContent=status;const box=$('rotation-history');box.replaceChildren();
   for(const item of data.history){const before=item.before===null?'-':(item.before/1e9).toFixed(2)+' GB',after=item.after===null?'-':(item.after/1e9).toFixed(2)+' GB';box.append(element('p',`${new Date(item.created*1000).toLocaleString('pl-PL')} | ${labels[item.state]||item.state} | usunięto: ${item.files_count} | wolne: ${before} do ${after} | chronione: ${item.protected_count} (${(item.protected_bytes/1e9).toFixed(2)} GB)`));}
   if(!data.history.length)box.append(element('p','Brak historii rotacji.'));

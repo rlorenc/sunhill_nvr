@@ -36,7 +36,14 @@ MANDATORY=('test_fresh_schema_setup_and_snapshot_roundtrip','test_native_archive
            'test_http_retry_and_redirect_does_not_forward_token',
            'test_native_indexed_rotation_and_durable_metadata_retry',
            'test_native_range_cleanup_preserves_overlapping_recording_and_ha',
-           'test_native_index_checkpoint_survives_reconnect_and_busy_camera')
+           'test_native_index_checkpoint_survives_reconnect_and_busy_camera',
+           'test_native_priority_rotation_empty_index_preserves_pending_backup',
+           'test_native_rotation_reconnect_after_killed_session',
+           'test_native_history_retention_and_checkpoint',
+           'test_native_malformed_duration_does_not_hide_stale_recording',
+           'test_native_index_verification_compares_identity_and_missing_paths',
+           'test_native_parallel_export_claim_and_defer',
+           'test_native_adaptive_backup_limit_and_pressure_deferral')
 
 
 def require_isolated():

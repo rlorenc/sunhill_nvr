@@ -23,3 +23,20 @@ EXPLAIN SELECT utc_first,id,relative_path FROM recordings WHERE camera=@audit_ca
 EXPLAIN SELECT utc_second,id,relative_path FROM recordings WHERE camera=@audit_camera AND utc_second IS NOT NULL AND utc_first IS NOT NULL ORDER BY utc_second,id LIMIT 64;
 EXPLAIN SELECT utc_first,utc_second,duration FROM recordings WHERE camera=@audit_camera AND utc_first>=@audit_start AND utc_first<@audit_end;
 EXPLAIN SELECT utc_first,utc_second,duration FROM recordings WHERE camera=@audit_camera AND utc_second>=@audit_start AND utc_second<@audit_end;
+-- 3.0.10: bounded batch lookup and rotation diagnostics.
+SET @audit_path=(SELECT relative_path FROM recordings ORDER BY id LIMIT 1);
+EXPLAIN SELECT r.relative_path,r.file_size,r.mtime_ns,i.device,i.inode,i.ctime_ns
+FROM recordings r JOIN recording_identity i ON r.relative_path=i.relative_path
+WHERE r.relative_path IN (@audit_path);
+EXPLAIN SELECT 1 FROM protected_files WHERE relative_path=@audit_path;
+EXPLAIN SELECT r.utc_first,r.utc_second,r.duration,j.`start`,j.`end`
+FROM backup_jobs j JOIN backup_cameras c ON c.job_id=j.id
+JOIN recordings r ON r.camera=c.slug AND r.relative_path=@audit_path
+WHERE j.status IN ('queued','running','retrying','waiting') AND j.expires>UNIX_TIMESTAMP()
+AND NOT EXISTS(SELECT 1 FROM backup_files f WHERE f.job_id=j.id AND f.relative_path=r.relative_path);
+SELECT value AS latest_rotation_cycle FROM system_settings WHERE `key`='rotation_last_cycle_3_0_10';
+-- 3.0.11: optional retention policy, exact orphan counts for administrative use.
+SELECT `key`,value FROM system_settings WHERE `key` LIKE 'history_retention_3_0_11:%' ORDER BY `key`;
+SELECT COUNT(*) AS orphan_recording_identities FROM recording_identity i LEFT JOIN recordings r ON r.relative_path=i.relative_path WHERE r.id IS NULL;
+SELECT COUNT(*) AS orphan_stream_info FROM recording_stream_info s LEFT JOIN recordings r ON r.relative_path=s.relative_path WHERE r.id IS NULL;
+SELECT COUNT(*) AS inactive_failed_exports_eligible_for_age_policy FROM export_jobs WHERE status='failed' AND result_name IS NULL AND worker IS NULL AND lease_until IS NULL;

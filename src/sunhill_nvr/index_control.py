@@ -9,6 +9,34 @@ from . import sql_dialect as sql
 
 KEY='archive_index_status'
 RECENT_INTERVAL=300
+WIDE_INTERVAL=1800
+
+
+class RecentDates:
+    """Live publication is event driven; scan today's files frequently and
+    retain a slower sweep of older recent directories for external imports."""
+    def __init__(self):self.next_wide=0.0
+
+    def select(self,zone,*,now=None,monotonic=None):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        now=time.time() if now is None else now
+        monotonic=time.monotonic() if monotonic is None else monotonic
+        today=datetime.fromtimestamp(now,ZoneInfo(zone)).date()
+        wide=monotonic>=self.next_wide
+        return {today+timedelta(days=n) for n in ((-2,-1,0,1) if wide else (0,1))},wide
+
+    def complete(self,wide,*,monotonic=None):
+        if wide:self.next_wide=(time.monotonic() if monotonic is None else monotonic)+WIDE_INTERVAL
+
+
+def recent_scan(config,db,schedule,*,should_stop):
+    from . import workers
+    dates,wide=schedule.select(config.timezone)
+    result=workers.index_once(config,db,full=False,dates=dates,should_stop=should_stop)
+    if not (result.interrupted or result.failed or result.skipped or result.empty_deferred):schedule.complete(wide)
+    return result
+
 
 
 def read(db):
@@ -119,10 +147,11 @@ def run(config,db,*,automatic,should_stop):
     if not checkpoint(state='running',error=None,**base):return None
     stop=StopPoll(lambda:read(db),ident,lambda:should_stop() or not workers.writes_permitted())
     next_recent=time.monotonic()+RECENT_INTERVAL;next_progress=0.0
+    recent_dates=RecentDates()
     def recent():
         nonlocal next_recent
         if time.monotonic()>=next_recent and not stop(force=True):
-            try:workers.index_once(config,db,full=False,should_stop=stop)
+            try:recent_scan(config,db,recent_dates,should_stop=stop)
             except retention.RetentionBusy:logging.info('Sunhill recent index deferred by archive contention')
             except Exception as exc:
                 if database.is_transient(exc):raise

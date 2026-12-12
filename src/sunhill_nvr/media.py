@@ -48,13 +48,16 @@ def probe(path: Path | int, *, ffprobe: str = 'ffprobe', timeout: float = 60) ->
 
 def export(cuts: Sequence[Cut], output: Path, *, ffmpeg: str = 'ffmpeg',
            ffprobe: str = 'ffprobe', timeout: int | None = None, max_cuts: int = 128,
-           keep_running: Callable[[float], bool] | None = None, montage: bool = False) -> None:
+           keep_running: Callable[[float], bool] | None = None, montage: bool = False, encoder_threads: int | None = None) -> None:
     """Create exactly one MP4 with sound. Do not replace an existing file.
 
     All cuts are transcoded for compatibility and frame-accurate boundaries.
     Audio-less segments get silence. Black segments get silent black video.
     Intermediate failures leave no output file. Output must be in a private export directory.
     """
+    if encoder_threads is not None and (type(encoder_threads) is not int or not 1<=encoder_threads<=16):raise ValueError('invalid thread budget')
+    thread_budget=(min(2,encoder_threads) if encoder_threads is not None else 2) if montage else encoder_threads
+    decoder_budget=1 if encoder_threads is not None else thread_budget
     if not cuts or len(cuts) > max_cuts:
         raise ValueError('invalid number of cuts')
     if timeout is not None and timeout <= 0:
@@ -105,13 +108,13 @@ def export(cuts: Sequence[Cut], output: Path, *, ffmpeg: str = 'ffmpeg',
         raise ValueError('invalid export directory')
     # Files opened by FFmpeg are explicitly provided by the caller, never a concat list.
     args = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-n', '-progress', 'pipe:1', '-stats_period', '1']
-    if montage:args+=['-filter_complex_threads','2']
+    if thread_budget is not None:args+=['-filter_complex_threads',str(thread_budget)]
     inputs = []
     for cut in cuts:
         if cut.source is None:
             inputs.append(None)
         else:
-            if montage:args += ['-threads','2']
+            if decoder_budget is not None:args += ['-threads',str(decoder_budget)]
             args += ['-ss', f'{cut.start:.6f}', '-t', f'{cut.duration:.6f}', '-protocol_whitelist', 'file,pipe', '-i', _source_argument(cut.source)]
             inputs.append(len([x for x in inputs if x is not None]))
     graph = []
@@ -137,7 +140,7 @@ def export(cuts: Sequence[Cut], output: Path, *, ffmpeg: str = 'ffmpeg',
     args += ['-filter_complex', ';'.join(graph), '-map', '[outv]', '-map', '[outa]',
              '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-c:a', 'aac',
              '-t', f'{total_seconds:.6f}', '-movflags', '+faststart']
-    if montage:args += ['-threads','2']
+    if thread_budget is not None:args += ['-threads',str(thread_budget)]
     fd, temporary = tempfile.mkstemp(prefix='.sunhill-export-', suffix='.mp4', dir=output.parent)
     os.close(fd)
     # mkstemp reserves the pathname. FFmpeg must be allowed to overwrite this private file.
@@ -192,7 +195,7 @@ def export(cuts: Sequence[Cut], output: Path, *, ffmpeg: str = 'ffmpeg',
 
 
 def export_many(cuts: Sequence[Cut], output: Path, *, max_inputs: int = 16,
-                keep_running: Callable[[float], bool] | None = None, montage: bool = False) -> None:
+                keep_running: Callable[[float], bool] | None = None, montage: bool = False, encoder_threads: int | None = None) -> None:
     """Join many cuts by rendering bounded batches in private storage.
 
     Adjacent missing sections are merged. The caller holds all source descriptors
@@ -205,8 +208,10 @@ def export_many(cuts: Sequence[Cut], output: Path, *, max_inputs: int = 16,
         if cut.source is None and merged and merged[-1].source is None:
             merged[-1]=Cut(None,0,merged[-1].duration+cut.duration)
         else:merged.append(cut)
+    options={'montage':True} if montage else {}
+    if encoder_threads is not None:options['encoder_threads']=encoder_threads
     if len(merged)<=max_inputs:
-        return export(merged,output,keep_running=keep_running,**({'montage':True} if montage else {}))
+        return export(merged,output,keep_running=keep_running,**options)
     import math
     count=len(merged);operations=1
     while count>max_inputs:
@@ -226,14 +231,14 @@ def export_many(cuts: Sequence[Cut], output: Path, *, max_inputs: int = 16,
             next_pass=[]
             for index,group in enumerate(groups):
                 part=Path(directory)/f'pass-{iteration}-{index}.mp4'
-                export(group,part,keep_running=report,**({'montage':True} if montage else {}))
+                export(group,part,keep_running=report,**options)
                 completed[0]+=1
                 if not report(0):raise MediaError('FFmpeg export stopped')
                 # Retain the logical timeline, not the container duration
                 # (which can include encoder padding and frame rounding).
                 next_pass.append(Cut(part,0,math.fsum(c.duration for c in group)))
             work=next_pass;iteration+=1
-        export(work,output,keep_running=report,**({'montage':True} if montage else {}))
+        export(work,output,keep_running=report,**options)
 
 
 def frame(source: Path | int, offset: float, *, thumbnail: bool = True,

@@ -80,7 +80,13 @@ def render(config: Config, *, rtsp_only: bool=True) -> dict[str,str]:
         ('go2rtc','/opt/sunhill-nvr/bin/go2rtc -config /opt/sunhill-nvr/control/current/go2rtc.json',(state,)),
     ]:
         units[f'sunhill-{name}.service']=worker(name,command,config,write_paths=paths,root=(name=='activity'))
-    units['sunhill-backup.service']=units['sunhill-backup.service'].replace('Restart=on-failure','Nice=5\nIOWeight=50\nRestart=on-failure')
+    # Relative weights (not quotas) preserve unused capacity for auxiliary
+    # work and let the kernel favor recording/rotation during contention.
+    priorities={'recorder':(0,300,300),'retention':(0,200,200),
+                'backup':(5,50,50),'export':(8,40,40)}
+    for name,(nice,cpu,io) in priorities.items():
+        key=f'sunhill-{name}.service'
+        units[key]=units[key].replace('Restart=on-failure',f'Nice={nice}\nCPUWeight={cpu}\nIOWeight={io}\nRestart=on-failure',1)
     units['sunhill-go2rtc.service']=units['sunhill-go2rtc.service'].replace('ExecStart=/opt/sunhill-nvr/bin/go2rtc', 'ExecCondition=/usr/bin/test -s /opt/sunhill-nvr/control/current/go2rtc.json\nExecStart=/opt/sunhill-nvr/bin/go2rtc')
     # The privileged controller is timer-driven and must run once, not forever.
     controller=worker('controller',py+' control-rtsp-once',config,write_paths=(state,config.control_state,Path('/run')),root=True)

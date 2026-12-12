@@ -1,4 +1,4 @@
-"""Persistent, single-worker export queue (storage layer only)."""
+"""Persistent, lease-based export queue (storage layer only)."""
 from __future__ import annotations
 from .mariadb_runtime import Connection
 import json
@@ -54,18 +54,18 @@ class Job:
     request: dict
     lease_token: str
 
-def claim(db: Connection, *, now: int | None = None, lease_seconds: int = 120) -> Job | None:
+def claim(db: Connection, *, now: int | None = None, lease_seconds: int = 120, max_running: int = 1) -> Job | None:
     """Claim one job. A dedicated transactional lock serializes competing workers."""
     now = int(time.time()) if now is None else now
-    if not 10 <= lease_seconds <= 3600:
-        raise ValueError('invalid lease')
+    if not 10 <= lease_seconds <= 3600 or type(max_running) is not int or not 1<=max_running<=2:
+        raise ValueError('invalid lease or concurrency')
     sql.begin_write(db,'export')
     try:
         db.execute("""UPDATE export_jobs SET status='failed',error=CASE WHEN EXISTS
           (SELECT 1 FROM export_cancel_requests c WHERE c.job_id=export_jobs.id)
           THEN 'Anulowano eksport' ELSE 'Przerwany eksport' END,
           worker=NULL,lease_until=NULL,updated=? WHERE status='running' AND lease_until<=?""",(now,now))
-        if db.execute("SELECT 1 FROM export_jobs WHERE status='running' LIMIT 1").fetchone():
+        if db.execute("SELECT COUNT(*) FROM export_jobs WHERE status='running'").fetchone()[0]>=max_running:
             db.commit(); return None
         row=db.execute("SELECT id,user_id,camera_id,request_json FROM export_jobs WHERE status='queued' ORDER BY created,id LIMIT 1").fetchone()
         if not row:
@@ -161,3 +161,19 @@ def fail(db: Connection, job: Job, *, now: int | None = None, reason: str = 'gen
             worker=NULL,lease_until=NULL,updated=? WHERE id=? AND status='running' AND worker=? AND lease_until>?""",
             (FAILURE_MESSAGES['cancelled'],FAILURE_MESSAGES[reason],now,job.id,job.lease_token,now))
         return c.rowcount == 1
+
+
+def defer(db: Connection, job: Job, *, now: int | None = None) -> bool:
+    """Return only our live, unpublished attempt to the queue. Never replay a commit.
+
+    Caller must remove its own temporary/output files before releasing the lease.
+    Cancellation and lease expiry take precedence over a resource-pressure retry.
+    """
+    now=int(time.time()) if now is None else now
+    with db:
+        sql.ensure_write(db,'export')
+        c=db.execute("""UPDATE export_jobs SET status='queued',worker=NULL,lease_until=NULL,
+          progress=0,result_name=NULL,error=NULL,updated=? WHERE id=? AND status='running'
+          AND worker=? AND lease_until>? AND NOT EXISTS
+          (SELECT 1 FROM export_cancel_requests c WHERE c.job_id=export_jobs.id)""",(now,job.id,job.lease_token,now))
+        return c.rowcount==1

@@ -18,7 +18,7 @@ from typing import Callable
 from zoneinfo import ZoneInfo
 from .media import probe,MediaError
 from .recorder import SLUG,prepare_days,publish_closed_segment,recording_command,validate_staging_parts
-from . import fd_mount,staging_cleanup
+from . import fd_mount,staging_cleanup,recording_quality
 from .activity_rpc import ActivityUnavailable,ActivityPathUnavailable
 from .retention import publication_gate
 from .publication_probe import PublicationProbes,PENDING
@@ -43,6 +43,7 @@ class ProcessState:
     segment_seconds: int = 300
     hevc: bool = False
     planned_stop: bool = False
+    timestamp_failures: int = 0
 
 def probe_rtsp_codec(slug: str) -> str | None:
     """Bounded probe of the same local main alias; failure never blocks recording."""
@@ -74,6 +75,7 @@ class Supervisor:
         self.inspect=inspect or probe
         self.codec_probe=codec_probe
         self.untagged_retry=set()
+        self.timestamp_retry=set()
         self.archive_lock=archive_lock
         self.monotonic=monotonic or time.monotonic
         if type(segment_watchdog_seconds) is not int or segment_watchdog_seconds < 30:
@@ -156,12 +158,18 @@ class Supervisor:
                     except ProcessLookupError:pass
                     state.stopping_at=now
         self.untagged_retry.intersection_update(configured_cameras)
+        self.timestamp_retry.intersection_update(configured_cameras)
         starting=sorted(slug for slug in cameras if slug not in self.running and now>=self.next_attempt.get(slug,0))
         hints={}
         to_probe=[slug for slug in starting if slug not in self.untagged_retry]
         if self.codec_probe is not None and to_probe:
             with ThreadPoolExecutor(max_workers=min(8,len(to_probe))) as pool:
-                hints=dict(zip(to_probe,pool.map(self.codec_probe,to_probe)))
+                def safe_codec(slug):
+                    try:return self.codec_probe(slug)
+                    except Exception as error:
+                        logging.warning('Camera codec probe failed: camera=%s error=%s',slug,type(error).__name__)
+                        return None
+                hints=dict(zip(to_probe,pool.map(safe_codec,to_probe)))
         for slug in starting:
             require_mount()
             session=secrets.token_hex(16)
@@ -175,7 +183,7 @@ class Supervisor:
             self.preparation_failures.discard(slug)
             audio=self.audio_modes.get(slug,'copy')
             hevc=hints.get(slug)=='hevc'
-            command=recording_command(slug,self.staging,session=session,audio=audio,segment_seconds=segment_seconds,hevc=hevc)
+            command=recording_command(slug,self.staging,session=session,audio=audio,segment_seconds=segment_seconds,hevc=hevc,generate_pts=slug in self.timestamp_retry)
             require_mount()
             try:
                 process=self.spawn(command)
@@ -336,9 +344,24 @@ class Supervisor:
                     current_process=self.running.get(slug)
                     parts=candidate.relative_to(self.staging).parts
                     if current_process and len(parts)==6 and parts[1]==current_process.session and current_process.process.poll() is None:
-                        current_process.last_segment_at=self.monotonic()
-                        self.process_failures.discard(slug)
-                        self.failures[slug]=0
+                        anomaly=recording_quality.publication_anomaly(candidate.name,signature[3],inspection,now=now,segment_seconds=current_process.segment_seconds)
+                        if anomaly is None:
+                            current_process.last_segment_at=self.monotonic()
+                            current_process.timestamp_failures=0
+                            self.process_failures.discard(slug)
+                            self.failures[slug]=0
+                        else:
+                            current_process.timestamp_failures+=1
+                            if current_process.timestamp_failures==1:
+                                logging.warning('Recording timestamp overrun: camera=%s container=%.3fs wall=%.3fs; original retained',slug,anomaly['container'],anomaly['wall'])
+                            if current_process.timestamp_failures>=2 and current_process.stopping_at is None:
+                                self.timestamp_retry.add(slug)
+                                if anomaly['audio_tail']:self.audio_modes[slug]='aac'
+                                self.process_failures.add(slug)
+                                logging.warning('Restarting recorder after repeated timestamp overruns: camera=%s',slug)
+                                try:current_process.process.terminate()
+                                except ProcessLookupError:pass
+                                current_process.stopping_at=now
                     streams=inspection.get('streams') if isinstance(inspection,dict) else None
                     if slug in cameras and isinstance(streams,list) and all(isinstance(item,dict) for item in streams):
                         has_audio=any(item.get('codec_type')=='audio' for item in streams)

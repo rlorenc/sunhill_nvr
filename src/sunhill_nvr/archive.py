@@ -256,41 +256,87 @@ def refresh(db: Connection, root: Path, timezone_name: str, *,
     return report(should_stop())
 
 
-def index_published(db: Connection, root: Path, path: Path, timezone_name: str,
-                    signature: tuple[int,int,int,int], inspection: dict, *, mount_check) -> None:
-    """Index only a supervisor-verified, already atomically published RTSP file.
+def index_published_batch(db: Connection, root: Path, timezone_name: str, entries, *, mount_check, strict=False):
+    """Commit a bounded set of pre-probed closed files under one archive lock.
 
-    Caller holds the shared archive lock. Normal scan policies are unchanged.
+    Callers hold the shared filesystem archive/index guard. Probe work is
+    outside this function and outside the write transaction. Invalidated
+    physical candidates are skipped (strict single-file callers still fail).
+    The recording highwater is allocated and advanced once per transaction.
+    No acknowledgement before the successful commit.
     """
+    entries=list(entries)
+    if not 1<=len(entries)<=64:raise ValueError('invalid published batch size')
     if not mount_check():raise RuntimeError('archive mount unavailable')
-    relative=str(path.relative_to(root))
-    streams=inspection.get('streams')
-    if not isinstance(streams,list) or not all(isinstance(x,dict) for x in streams) or not any(x.get('codec_type')=='video' for x in streams):raise ValueError('invalid streams')
-    fd,info=open_confined(root,relative)
-    try:
-        if (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns)!=signature:raise ValueError('published file changed')
-        recording=recording_info(root,path,strict=True)
-        if recording is None or (recording.device,recording.inode,recording.size,recording.mtime_ns,recording.ctime_ns)!=(info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns):raise ValueError('invalid published recording')
-        zone=ZoneInfo(timezone_name)
-        times=(recording.utc_timestamp,) if recording.utc_timestamp is not None else utc_candidates(recording.timestamp,zone)
-        duration=index_duration(relative,times[0].isoformat() if times else None,times[1].isoformat() if len(times)>1 else None,info.st_mtime_ns,inspection)
-        local=recording.utc_timestamp.astimezone(zone).replace(tzinfo=None) if recording.utc_timestamp is not None else recording.timestamp
+    zone=ZoneInfo(timezone_name)
+    prepared=[];seen=set()
+    def fingerprint(info):
+        return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns,info.st_nlink)
+    with contextlib.ExitStack() as handles:
+        for path,signature,inspection,expected_ctime_ns in entries:
+            try:
+                relative=str(path.relative_to(root))
+                if relative in seen:raise ValueError('duplicate published path')
+                seen.add(relative)
+                streams=inspection.get('streams')
+                if not isinstance(streams,list) or not all(isinstance(x,dict) for x in streams) or not any(x.get('codec_type')=='video' for x in streams):raise ValueError('invalid streams')
+                fd,info=open_confined(root,relative);handles.callback(os.close,fd)
+                expected=fingerprint(info)
+                if expected[:4]!=signature or (expected_ctime_ns is not None and expected[4]!=expected_ctime_ns):raise ValueError('published file changed')
+                recording=recording_info(root,path,strict=True)
+                if recording is None or (recording.device,recording.inode,recording.size,recording.mtime_ns,recording.ctime_ns)!=expected[:5]:raise ValueError('invalid published recording')
+                times=(recording.utc_timestamp,) if recording.utc_timestamp is not None else utc_candidates(recording.timestamp,zone)
+                first=times[0].isoformat() if times else None
+                second=times[1].isoformat() if len(times)>1 else None
+                duration=index_duration(relative,first,second,info.st_mtime_ns,inspection)
+                local=recording.utc_timestamp.astimezone(zone).replace(tzinfo=None) if recording.utc_timestamp is not None else recording.timestamp
+                values=(relative,path.relative_to(root).parts[0],local.isoformat(),first,second,duration,info.st_size,info.st_mtime_ns)
+                prepared.append((path,fd,expected,values,int(any(x.get('codec_type')=='audio' for x in streams))))
+            except (OSError,ValueError,TypeError,KeyError) as error:
+                if strict:raise
+                logging.info('Published index candidate invalidated: %s (%s)',path.name,type(error).__name__)
+        if not prepared:return set()
         sql.begin_write(db,'archive')
         try:
             if not mount_check():raise RuntimeError('archive mount changed')
-            final=path.lstat()
-            if (final.st_dev,final.st_ino,final.st_size,final.st_mtime_ns,final.st_ctime_ns,final.st_nlink)!=(info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns,1):raise ValueError('published recording changed')
             gen=db.execute('SELECT generation FROM archive_scan_state WHERE id=1').fetchone()[0]
-            existing=db.execute('SELECT id FROM recordings WHERE relative_path=?',(relative,)).fetchone()
-            rid=existing[0] if existing else db.execute('SELECT GREATEST(highwater,(SELECT COALESCE(MAX(id),0) FROM recordings)) FROM archive_recording_sequence WHERE id=1').fetchone()[0]+1
-            if rid>9_999_999_999_999:raise RuntimeError('recording identity limit reached')
-            store_recording(db,rid,(relative,path.relative_to(root).parts[0],local.isoformat(),times[0].isoformat() if times else None,times[1].isoformat() if len(times)>1 else None,duration,info.st_size,info.st_mtime_ns,gen),existing is not None)
-            sql.upsert(db,'recording_identity',('relative_path','device','inode','ctime_ns'),('relative_path',),('device','inode','ctime_ns'),(relative,str(info.st_dev),str(info.st_ino),str(info.st_ctime_ns)))
-            sql.upsert(db,'recording_stream_info',('relative_path','has_audio'),('relative_path',),('has_audio',),(relative,int(any(x.get('codec_type')=='audio' for x in streams))))
+            names=[item[3][0] for item in prepared]
+            existing=dict(db.execute('SELECT relative_path,id FROM recordings WHERE relative_path IN ('+','.join('?' for _ in names)+')',names))
+            highwater=None;initial=None;identities=[];audio=[];committed=set()
+            for path,fd,expected,values,has_audio in prepared:
+                try:
+                    if fingerprint(os.fstat(fd))!=expected or fingerprint(path.lstat())!=expected or expected[-1]!=1:
+                        raise ValueError('published recording changed')
+                except (OSError,ValueError):
+                    if strict:raise
+                    continue
+                relative=values[0];rid=existing.get(relative)
+                if rid is None:
+                    if highwater is None:
+                        highwater=db.execute('SELECT GREATEST(highwater,(SELECT COALESCE(MAX(id),0) FROM recordings)) FROM archive_recording_sequence WHERE id=1').fetchone()[0]
+                        initial=highwater
+                    highwater+=1;rid=highwater
+                    if rid>9_999_999_999_999:raise RuntimeError('recording identity limit reached')
+                store_recording(db,rid,(*values,gen),relative in existing,advance_sequence=False)
+                identities.append((relative,str(expected[0]),str(expected[1]),str(expected[4])))
+                audio.append((relative,has_audio));committed.add(relative)
+            if highwater is not None and highwater!=initial and db.execute('UPDATE archive_recording_sequence SET highwater=GREATEST(highwater,?) WHERE id=1',(highwater,)).rowcount!=1:
+                raise RuntimeError('recording sequence missing')
+            if identities:
+                db.executemany('INSERT INTO recording_identity(relative_path,device,inode,ctime_ns) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE device=VALUES(device),inode=VALUES(inode),ctime_ns=VALUES(ctime_ns)',identities)
+                db.executemany('INSERT INTO recording_stream_info(relative_path,has_audio) VALUES(?,?) ON DUPLICATE KEY UPDATE has_audio=VALUES(has_audio)',audio)
             if not mount_check():raise RuntimeError('archive mount changed')
             db.commit()
-        except BaseException:db.rollback();raise
-    finally:os.close(fd)
+            return committed
+        except BaseException:
+            with contextlib.suppress(Exception):db.rollback()
+            raise
+
+
+def index_published(db: Connection, root: Path, path: Path, timezone_name: str,
+                    signature: tuple[int,int,int,int], inspection: dict, *, mount_check, expected_ctime_ns=None) -> None:
+    """Single verified publication; retain its strict error contract."""
+    index_published_batch(db,root,timezone_name,[(path,signature,inspection,expected_ctime_ns)],mount_check=mount_check,strict=True)
 
 
 def prune_missing(db,root,*,mount_check,commit_guard,should_stop=lambda:False,batch_size=64):

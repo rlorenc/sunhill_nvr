@@ -7,8 +7,10 @@ import time
 import logging
 from dataclasses import dataclass
 from pathlib import Path
+from itertools import islice
 from typing import Callable
 from .files import open_confined,try_exclusive
+from .activity_rpc import ActivityPathUnavailable
 from .rotation import list_recordings,unlink_confined,prune_empty_parents
 from .storage import MountIdentity,DirectoryIdentity,matches,space_for
 from .timeline import utc_candidates
@@ -44,6 +46,19 @@ def cycle_target(before: int, minimum: int, buffer: int, emergency: int) -> int:
     return target if goal>=rotation_trigger(minimum,buffer) else goal
 
 
+def adaptive_cycle_target(before: int, minimum: int, buffer: int, emergency: int, *, incoming: int = 0) -> int:
+    """Catch up faster below the configured reserve, with a measured allowance.
+
+    incoming is an estimate of bytes consumed between polls, not a deletion
+    authorization. Actual statvfs values determine when to stop, and the
+    configured full target is never exceeded except by the last whole file.
+    """
+    goal=cycle_target(before,minimum,buffer,emergency)
+    if before<minimum:
+        goal=max(goal,minimum+max(minimum-before,rotation_step(minimum,buffer)))
+    return min(minimum+buffer,goal+max(0,incoming))
+
+
 @dataclass(frozen=True)
 class RetentionResult:
     before: int
@@ -57,6 +72,13 @@ class RetentionResult:
     unknown_time_bytes: int = 0
     limited: bool = False
     deferred: bool = False
+    unindexed_count: int = 0
+    indexed_count: int = 0
+    index_failed_count: int = 0
+    busy_count: int = 0
+    active_count: int = 0
+    changed_count: int = 0
+    goal: int | None = None
 
 @contextlib.contextmanager
 def exclusive_worker_lock(lock_file: Path):
@@ -136,7 +158,10 @@ def run(root: Path, identity: MountIdentity | DirectoryIdentity, *, minimum: int
         cycle_goal: Callable[[int],int] | None = None,
         candidates: Callable[[],object] | None = None,
         before_remove: Callable[[str],None] | None = None,
-        stop_at_unindexed_above: int | None = None) -> RetentionResult:
+        stop_at_unindexed_above: int | None = None,
+        index_missing: Callable[[str,int,os.stat_result],bool] | None = None,
+        min_closed_age: float = 30.0,
+        prepare_page=None) -> RetentionResult:
     """Remove oldest completed recordings, failing closed on uncertain conditions.
 
     active must detect any process holding a file open and raise on uncertainty.
@@ -156,6 +181,7 @@ def run(root: Path, identity: MountIdentity | DirectoryIdentity, *, minimum: int
         if not matches(root,identity) or not mount_guard():raise RuntimeError('archive identity changed')
         before=free(root);remaining=before;selected=[];protected_count=0;protected_bytes=0;unknown_time_count=0;unknown_time_bytes=0
         limited=False;deferred=False;unindexed_seen=False
+        unindexed_count=indexed_count=index_failed_count=busy_count=active_count=changed_count=0
         needs_rotation=before<minimum
         goal=target if preview or cycle_goal is None else cycle_goal(before)
         if not 0<=goal<=target:raise ValueError('invalid cycle goal')
@@ -163,6 +189,14 @@ def run(root: Path, identity: MountIdentity | DirectoryIdentity, *, minimum: int
             if not matches(root,identity) or not mount_guard():raise RuntimeError('archive identity changed')
             return RetentionResult(before,before,(),preview,True)
         source = candidates() if candidates is not None and not preview else list_recordings(root,timezone_name=timezone_name)
+        if prepare_page is not None and not preview:
+            def prepared(source):
+                nonlocal indexed_count
+                iterator=iter(source)
+                while page:=list(islice(iterator,16)):
+                    indexed_count+=prepare_page(page)
+                    yield from page
+            source=prepared(source)
         for index,recording in enumerate(source):
             # A preview inspects the complete archive but does not delete; avoid
             # spawning a mount probe for every file. Actual deletion still
@@ -186,27 +220,43 @@ def run(root: Path, identity: MountIdentity | DirectoryIdentity, *, minimum: int
                     fd,info=open_confined(root,relative)
                     snapshot=(recording.device,recording.inode,recording.size,recording.mtime_ns,recording.ctime_ns)
                     def current(info):return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
-                    if current(info)!=snapshot:continue
-                    if not try_exclusive(fd):continue
-                    # Never scan /proc or take the global lock for an unindexed
-                    # file. The per-file lock is nonblocking; revalidate after
-                    # acquiring the global lock before deleting anything.
+                    if current(info)!=snapshot:changed_count+=1;continue
+                    if not try_exclusive(fd):busy_count+=1;deferred=True;continue
+                    # A missing identity is not authorization to delete. Probe the
+                    # pinned inode without the global archive lock; commit under
+                    # the ordinary index guard, then recheck all protections.
                     if verified_index is not None and not verified_index(relative,info):
-                        if not preview and not unindexed_seen:
-                            logging.warning('Rotation encountered oldest unindexed recording: %s',relative)
-                            unindexed_seen=True
-                        if stop_at_unindexed_above is not None and remaining>=stop_at_unindexed_above and not preview:
-                            deferred=True;break
-                        continue
+                        unindexed_count+=1
+                        recovered=False
+                        if not preview and index_missing is not None:
+                            if time.time()-info.st_mtime<min_closed_age:
+                                active_count+=1;deferred=True
+                            elif active(recording.path):
+                                active_count+=1;deferred=True
+                            else:
+                                try:recovered=index_missing(relative,fd,info)
+                                except RetentionBusy:busy_count+=1;deferred=True
+                                if recovered:indexed_count+=1
+                                else:index_failed_count+=1
+                        if not recovered:
+                            if not preview and not unindexed_seen:
+                                logging.info('Rotation candidate requires verified index: %s',relative)
+                                unindexed_seen=True
+                            if stop_at_unindexed_above is not None and remaining>=stop_at_unindexed_above and not preview:
+                                deferred=True;break
+                            continue
                     if not preview:
                         try:locks.enter_context(rotation_archive_lock(lock_file))
-                        except RetentionBusy:deferred=True;break
-                    if active(recording.path) or protected(relative):continue
+                        except RetentionBusy:busy_count+=1;deferred=True;break
+                    if active(recording.path):active_count+=1;deferred=True;continue
+                    if protected(relative):
+                        protected_count+=1;protected_bytes+=recording.size;continue
                     if not preview and verified_index is not None and not verified_index(relative,info):
-                        if stop_at_unindexed_above is not None and remaining>=stop_at_unindexed_above:deferred=True;break
+                        changed_count+=1;deferred=True
+                        if stop_at_unindexed_above is not None and remaining>=stop_at_unindexed_above:break
                         continue
                     if not matches(root,identity) or not mount_guard():raise RuntimeError('archive identity changed')
-                    if current(os.fstat(fd))!=snapshot:continue
+                    if current(os.fstat(fd))!=snapshot:changed_count+=1;continue
                     if not preview:
                         if before_remove:before_remove(relative)
                         unlink_confined(root,recording.path,expected_device=info.st_dev,expected_inode=info.st_ino,
@@ -235,9 +285,9 @@ def run(root: Path, identity: MountIdentity | DirectoryIdentity, *, minimum: int
                                 goal=max(goal,cycle_goal(remaining))
                             if remaining>=goal:
                                 limited=True;break
-                except FileNotFoundError:
-                    continue
+                except (FileNotFoundError,ActivityPathUnavailable):
+                    changed_count+=1;deferred=True;continue
                 finally:
                     if fd is not None:os.close(fd)
         if not matches(root,identity) or not mount_guard():raise RuntimeError('archive identity changed')
-        return RetentionResult(before,remaining,tuple(selected),preview,not needs_rotation or remaining>=target,protected_count,protected_bytes,unknown_time_count,unknown_time_bytes,limited,deferred)
+        return RetentionResult(before,remaining,tuple(selected),preview,not needs_rotation or remaining>=target,protected_count,protected_bytes,unknown_time_count,unknown_time_bytes,limited,deferred,unindexed_count,indexed_count,index_failed_count,busy_count,active_count,changed_count,goal)

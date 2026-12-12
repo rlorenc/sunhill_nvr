@@ -675,7 +675,8 @@ def set_state(db,jid,state, *, error=None,next_attempt=None,report=None,now=None
             if state=='retrying' and error=='destination unavailable':notification(db,jid,'backup_destination_unavailable',now)
 
 
-def process(config,db,jid, *, connect=backup_transport.connect,send_file=upload_file,now=None):
+def process(config,db,jid, *, connect=backup_transport.connect,send_file=upload_file,now=None,transfer_limit=MAX_TRANSFERS):
+    if type(transfer_limit) is not int or not 1<=transfer_limit<=MAX_TRANSFERS:raise ValueError('invalid transfer limit')
     now=int(time.time()) if now is None else now
     row=db.execute('SELECT event_id,`start`,`end`,expires,credentials,attempts,status FROM backup_jobs WHERE id=?',(jid,)).fetchone()
     if not row or row[6] not in ACTIVE:return
@@ -694,17 +695,20 @@ def process(config,db,jid, *, connect=backup_transport.connect,send_file=upload_
         retry_rows={p:(t,n) for p,t,n in db.execute('SELECT relative_path,next_attempt,attempts FROM backup_attempts WHERE job_id=?',(jid,))}
         delayed={p:t for p,(t,_) in retry_rows.items()}
         ready=[item for item in candidates if delayed.get(item[1],0)<=now]
-        errors=[]
+        errors=[];deferred=[]
         if ready:
-            with ThreadPoolExecutor(max_workers=MAX_TRANSFERS) as pool:
-                tasks=[(item,pool.submit(send_file,config,jid,eid,d,item,connect=connect)) for item in ready[:MAX_TRANSFERS]]
+            with ThreadPoolExecutor(max_workers=transfer_limit) as pool:
+                tasks=[(item,pool.submit(send_file,config,jid,eid,d,item,connect=connect)) for item in ready[:transfer_limit]]
                 for item,task in tasks:
                     try:
                         task.result()
                         with db:db.execute('DELETE FROM backup_attempts WHERE job_id=? AND relative_path=?',(jid,item[1]))
-                    except SegmentBusy:
-                        # Another job owns the transfer; do not treat it as a failure.
-                        with db:sql.upsert(db,'backup_attempts',('job_id','relative_path','next_attempt','attempts'),('job_id','relative_path'),('next_attempt','attempts'),(jid,item[1],int(time.time())+2,0))
+                    except (SegmentBusy,StoragePressure,RetentionBusy):
+                        # Capacity/lock deferral is not a failed transfer. Preserve
+                        # any prior failure count and delay retry.
+                        previous=retry_rows.get(item[1],(0,0))[1]
+                        deferred.append(int(time.time())+2)
+                        with db:sql.upsert(db,'backup_attempts',('job_id','relative_path','next_attempt','attempts'),('job_id','relative_path'),('next_attempt','attempts'),(jid,item[1],deferred[-1],previous))
                     except Exception as exc:
                         if database.is_transient(exc):raise
                         errors.append(type(exc).__name__)
@@ -717,6 +721,8 @@ def process(config,db,jid, *, connect=backup_transport.connect,send_file=upload_
                 if len(errors)==len(tasks) and any(e not in ('FileNotFoundError','ValueError','RetentionBusy') for e in errors):
                     raise backup_transport.TransferError('file upload failed')
                 set_state(db,jid,'retrying',error='one or more source files unavailable',next_attempt=int(time.time()));return
+            if len(deferred)==len(tasks):
+                set_state(db,jid,'waiting',next_attempt=min(deferred));return
             set_state(db,jid,'running',next_attempt=int(time.time()));return
         # Prioritize actual source uploads; remote recovery is only needed
         # once no local transfer is ready. It must not delay recent footage.
@@ -742,6 +748,8 @@ def process(config,db,jid, *, connect=backup_transport.connect,send_file=upload_
         incident,scope=job_scope(db,jid)
         with connect(d) as client:client.upload(manifest_path(d,jid,eid,incident,scope),Reader(io.BytesIO(raw),check),len(raw),check)
         check();set_state(db,jid,'completed' if report['coverage'] and all(c['complete'] for c in report['coverage']) else 'incomplete',report=report)
+    except (StoragePressure,RetentionBusy,SegmentBusy):
+        set_state(db,jid,'waiting',next_attempt=int(time.time())+2)
     except Exception as exc:
         # Do not misclassify a database outage as missing camera/FTP data.
         if database.is_transient(exc):raise
@@ -765,7 +773,9 @@ def loop(config, *, once=False):
                         if needs_recovery:
                             recover_claims(db);needs_recovery=False
                         row=db.execute("SELECT id FROM backup_jobs WHERE status IN ('queued','running','retrying','waiting') AND (next_attempt<=? OR expires<=?) ORDER BY next_attempt,updated,created,id LIMIT 1",(int(time.time()),int(time.time()))).fetchone()
-                        if row:process(config,db,row[0])
+                        if row:
+                            from .auxiliary_budget import current
+                            process(config,db,row[0],transfer_limit=current(config,db).backup)
                         elif not once:stop.wait(1)
                 elif not once:stop.wait(1)
             except Exception as exc:

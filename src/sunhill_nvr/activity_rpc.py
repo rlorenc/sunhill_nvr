@@ -7,6 +7,7 @@ import os
 import socket
 import stat
 import struct
+import threading
 from pathlib import Path
 from .activity_helper import handle
 from .proc_scan import snapshot
@@ -21,13 +22,15 @@ class ActivityPathUnavailable(ActivityUnavailable):
     """A path failed validation; a batch can be retried individually."""
 
 _last_warning={}
+_warning_lock=threading.Lock()
 
 def warn_failure(error):
     kind=type(error).__name__
     now=time.monotonic()
-    if now-_last_warning.get(kind,float('-inf'))>=60:
+    with _warning_lock:
+        if now-_last_warning.get(kind,float('-inf'))<60:return
         _last_warning[kind]=now
-        logging.warning('Activity check failed: %s: %s',kind,error)
+    logging.warning('Activity check failed: %s: %s',kind,error)
 
 
 def peer_uid(connection) -> int:
@@ -88,11 +91,22 @@ def serve(socket_path: Path, *, allowed_uid: int, socket_gid: int, archive: Path
     server=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
     try:
         server.bind(str(socket_path));os.chown(socket_path,0,socket_gid);os.chmod(socket_path,0o660);server.listen(16)
+        # Bound concurrent requests and never reuse an activity snapshot. A
+        # slow client or rotation check need not monopolize publication. Each
+        # authenticated peer still receives a fresh complete /proc scan.
+        slots=threading.BoundedSemaphore(min(2,max(1,os.cpu_count() or 1)))
+        def handle_one(connection):
+            try:
+                with connection:
+                    try:handle_connection(connection,allowed_uid=allowed_uid,archive=archive,staging=staging,exports=exports)
+                    except OSError:pass
+            finally:slots.release()
         while True:
-            connection,_=server.accept()
-            with connection:
-                try:handle_connection(connection,allowed_uid=allowed_uid,archive=archive,staging=staging,exports=exports)
-                except OSError:pass
+            slots.acquire()
+            try:connection,_=server.accept()
+            except BaseException:slots.release();raise
+            try:threading.Thread(target=handle_one,args=(connection,),daemon=True,name='activity-request').start()
+            except BaseException:connection.close();slots.release();raise
     finally:
         server.close()
         try:socket_path.unlink()

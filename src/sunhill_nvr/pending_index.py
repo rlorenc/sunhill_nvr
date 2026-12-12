@@ -106,6 +106,57 @@ def indexed(db,relative,info):
     return row is not None and tuple(row)==(info.st_size,info.st_mtime_ns,str(info.st_dev),str(info.st_ino),str(info.st_ctime_ns))
 
 
+def indexed_many(db,files):
+    """One read for a page of physical identities; never authorize unlink."""
+    if not files:return set()
+    if len(files)>64:raise ValueError('index lookup page too large')
+    rows=db.execute('SELECT r.relative_path,r.file_size,r.mtime_ns,i.device,i.inode,i.ctime_ns FROM recordings r JOIN recording_identity i ON r.relative_path=i.relative_path WHERE r.relative_path IN ('+','.join('?' for _ in files)+')',list(files))
+    matches=set()
+    for path,*row in rows:
+        info=files[path]
+        if tuple(row)==(info.st_size,info.st_mtime_ns,str(info.st_dev),str(info.st_ino),str(info.st_ctime_ns)):matches.add(path)
+    return matches
+
+
+def replay_batch(cfg,db,entries):
+    """Replay independent durable hints in one bounded transaction.
+
+    Invalid/missing hints remain for reconciliation. A replaced marker is
+    never acknowledged. The caller owns its DB session and retry boundary.
+    """
+    if not 1<=len(entries)<=64:raise ValueError('invalid hint page')
+    import logging
+    hints=[]
+    for entry in entries:
+        try:hints.append((entry,*read(entry)))
+        except (OSError,ValueError,TypeError,KeyError) as error:
+            logging.debug('Pending index hint not replayed: %s (%s)',entry.name,type(error).__name__)
+    if not hints:return 0
+    guard=workers.storage_guard(db,cfg.archive)
+    ready=[];acknowledgements=[]
+    with retention.wait_index_write_guard(cfg.archive_lock,timeout=0.5):
+        if not workers.writes_permitted() or not guard():return 0
+        stats={};usable=[]
+        for entry,relative,signature,inspection,identity in hints:
+            try:
+                fd,info=open_confined(cfg.archive,relative);os.close(fd)
+            except (OSError,ValueError):continue
+            stats[relative]=info;usable.append((entry,relative,signature,inspection,identity,info))
+        known=indexed_many(db,stats)
+        for entry,relative,signature,inspection,identity,info in usable:
+            if relative in known:
+                acknowledgements.append((entry,identity));continue
+            if (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns)!=signature:continue
+            ready.append((cfg.archive/relative,signature,inspection,info.st_ctime_ns))
+        committed=archive.index_published_batch(db,cfg.archive,cfg.timezone,ready,mount_check=guard) if ready else set()
+        for entry,relative,signature,inspection,identity,info in usable:
+            if relative in committed:acknowledgements.append((entry,identity))
+    # The marker inode comparison protects a newer publication even after
+    # releasing the archive guard. No filesystem sync inside a SQL lock.
+    for entry,identity in acknowledgements:ack(entry,identity)
+    return len(acknowledgements)
+
+
 def replay(cfg,db,entry):
     relative,signature,inspection,identity=read(entry)
     guard=workers.storage_guard(db,cfg.archive)

@@ -312,6 +312,23 @@ class BackupTests(NativeCase):
     result=self.finish(jid);self.assertEqual(result['status'],'completed');self.assertEqual(result['manifest']['files'][0]['remote_path'],stored[0]);self.assertEqual(result['reused_files'],0);self.assertEqual(len([p for p in self.uploads if p.endswith('.mp4')]),1)
 
 
+ def test_native_adaptive_backup_limit_and_pressure_deferral(self):
+    for i in range(3):self.add(offset=i*60,name=f'120{i:02d}0.mp4')
+    jid=self.incident('event-1',end=(self.start+timedelta(seconds=180)).isoformat())
+    calls=[]
+    def pressure(*args,**kwargs):
+        calls.append(args[4][1]);raise backup.StoragePressure()
+    backup.process(self.config,self.db,jid,connect=self.connect,send_file=pressure,transfer_limit=1)
+    self.assertEqual(len(calls),1)
+    self.assertEqual(self.db.execute('SELECT attempts FROM backup_attempts WHERE job_id=?',(jid,)).fetchall(),[(0,)])
+    self.assertTrue(backup.protected(self.db,calls[0]))
+    self.assertEqual(backup.status(self.db,jid)['status'],'waiting')
+    with self.db:self.db.execute('UPDATE backup_attempts SET next_attempt=0 WHERE job_id=?',(jid,))
+    self.process(jid,transfer_limit=2)
+    self.assertEqual(backup.status(self.db,jid)['files'],2)
+    self.process(jid,transfer_limit=1)
+    self.assertEqual(backup.status(self.db,jid)['files'],3)
+
  def test_distinct_segments_keep_four_concurrent_transfers(self):
     for i in range(4):self.add(offset=i*60,name=f'120{i:02d}0.mp4')
     jid=self.incident('event-1',end=(self.start+timedelta(seconds=240)).isoformat());d=backup.destination(self.data['destination'])

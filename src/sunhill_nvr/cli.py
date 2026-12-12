@@ -73,35 +73,82 @@ def sleep_interruptibly(interval: float, stopping: list[bool], *, monotonic=time
         sleep(min(1.0,remaining))
 
 def export_loop(config, *, interval: float=3.0, once: bool=False) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from . import auxiliary_budget
+    from .storage import space_for
     stopping=[False]
     next_cleanup=0.0
     def stop(signum,frame):stopping[0]=True
     if not once:
         signal.signal(signal.SIGTERM,stop);signal.signal(signal.SIGINT,stop)
-    while not stopping[0]:
-        # A candidate may start before its health check commits the update.
-        # Never claim jobs or delete output while that database can roll back.
-        if not workers.writes_permitted():
-            if once:return
-            sleep_interruptibly(1,stopping);continue
-        try:
+
+    def run_slot(limit):
+        # Each thread owns its connection, mount verification and job lease.
+        with contextlib.closing(database.open_db(database.target(config))) as db:
+            if stopping[0] or not workers.writes_permitted():return None
+            minimum,_=workers.storage_limits(db,config)
+            try:guard=workers.storage_guard(db,config.archive)
+            except (OSError,ValueError,RuntimeError):
+                if once:raise
+                return None
+            if not guard():return None
+            live_limit=min(limit,auxiliary_budget.current(config,db).export)
+            if not live_limit:return None
+            limits=[minimum,0.0]
+            def should_yield():
+                if stopping[0] or not workers.writes_permitted():return True
+                now=time.monotonic()
+                if now>=limits[1]:
+                    limits[:]=[workers.storage_limits(db,config)[0],now+2]
+                return space_for(config.archive).free_for_service<=limits[0]
+            return run_one(db,config.archive,config.exports,archive_lock=config.archive_lock,
+                           minimum_free=minimum,mount_guard=guard,max_running=live_limit,
+                           should_yield=should_yield,encoder_threads=max(1,min(4,auxiliary_budget.sample().cpus//(2*live_limit))))
+
+    def cleanup(db):
+        cleanup_stale_temporary(db,config.exports,active=lambda path:activity_rpc.query(config.activity_socket,'exports',[str(path.relative_to(config.exports))])[0])
+
+    if once:
+        if workers.writes_permitted() and run_slot(1) is None:
             with contextlib.closing(database.open_db(database.target(config))) as db:
-                minimum,_=workers.storage_limits(db,config)
-                try:guard=workers.storage_guard(db,config.archive)
-                except (OSError,ValueError,RuntimeError):
-                    if once:raise
-                    sleep_interruptibly(interval,stopping);continue
-                result=run_one(db,config.archive,config.exports,archive_lock=config.archive_lock,minimum_free=minimum,mount_guard=guard)
-                if result is None and time.monotonic()>=next_cleanup and workers.writes_permitted():
-                    cleanup_stale_temporary(db,config.exports,active=lambda path:activity_rpc.query(config.activity_socket,'exports',[str(path.relative_to(config.exports))])[0])
-                    next_cleanup=time.monotonic()+3600
-        except database.DB_ERRORS as error:
-            if once or not database.is_transient(error):raise
-            logging.warning('Export queue database busy; retrying: %s',error)
-            sleep_interruptibly(interval,stopping)
-            continue
-        if once:return
-        if result is None:sleep_interruptibly(interval,stopping)
+                if workers.writes_permitted():cleanup(db)
+        return
+    # Poll admission while encoders run; a finished slot need not wait for
+    # another long export. The persistent DB lock enforces the global cap.
+    with ThreadPoolExecutor(max_workers=2,thread_name_prefix='sunhill-export') as pool:
+        active=set()
+        try:
+            while not stopping[0]:
+                for task in tuple(active):
+                    if not task.done():continue
+                    active.remove(task)
+                    try:task.result()
+                    except Exception as error:
+                        # One broken job/session must not stop another encoder.
+                        # Uncertain DB outcomes remain for lease reconciliation.
+                        logging.warning('Export worker will reconcile on next cycle: %s',type(error).__name__)
+                if workers.writes_permitted():
+                    try:
+                        with contextlib.closing(database.open_db(database.target(config))) as db:
+                            limit=auxiliary_budget.current(config,db).export
+                            ready=db.execute("SELECT 1 FROM export_jobs WHERE status='queued' OR (status='running' AND lease_until<=?) LIMIT 1",(int(time.time()),)).fetchone()
+                            if ready and limit>len(active):
+                                for _ in range(limit-len(active)):active.add(pool.submit(run_slot,limit))
+                            elif not ready and not active and time.monotonic()>=next_cleanup:
+                                cleanup(db);next_cleanup=time.monotonic()+3600
+                    except database.DB_ERRORS as error:
+                        if not database.is_transient(error):raise
+                        logging.warning('Export scheduler database busy; retrying: %s',type(error).__name__)
+                    except OSError:
+                        logging.warning('Export scheduler storage unavailable; retrying')
+                sleep_interruptibly(interval,stopping)
+        finally:
+            # Even a fatal scheduler exception asks encoders to relinquish
+            # their leases before joining the pool.
+            stopping[0]=True
+            for task in active:
+                try:task.result()
+                except Exception:logging.warning('Export worker stopped with an error')
 
 def periodic(config, action, interval: float, *, once: bool=False, cancellable: bool=False) -> None:
     stopping=[False]
@@ -347,6 +394,7 @@ def main(argv=None) -> int:
     if args.command=='index-worker':
         next_full=[0.0];next_recent=[0.0]
         from . import index_control
+        recent_dates=index_control.RecentDates()
         def index_action(cfg,db,*,should_stop):
             with workers.retention.exclusive_worker_lock(cfg.archive_lock.with_name('index-worker.lock')):
                 full=time.monotonic()>=next_full[0]
@@ -357,7 +405,7 @@ def main(argv=None) -> int:
                         next_full[0]=time.monotonic()+(6*3600 if index_control.read(db)['state']=='done' else index_control.RECENT_INTERVAL)
                         next_recent[0]=time.monotonic()+index_control.RECENT_INTERVAL
                 elif args.once or time.monotonic()>=next_recent[0]:
-                    workers.index_once(cfg,db,full=False,should_stop=should_stop)
+                    index_control.recent_scan(cfg,db,recent_dates,should_stop=should_stop)
                     next_recent[0]=time.monotonic()+index_control.RECENT_INTERVAL
         periodic(config,index_action,60,once=args.once,cancellable=True);return 0
     if args.command=='health-worker':

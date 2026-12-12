@@ -4,7 +4,6 @@ from .mariadb_runtime import Connection
 import json
 import secrets
 import time
-import math
 from . import monitor, archive_time, sql_dialect as sql
 
 DEFAULT_STALE_AFTER=900
@@ -40,16 +39,14 @@ def update(db: Connection, *, now: int | None = None, stale_after: int = 900) ->
             # largest camera timestamp. Otherwise a single file dated in the
             # future masks recovery after the camera clock is corrected.
             # For legacy repeated hours retain the conservative later candidate.
-            row=db.execute("""SELECT COALESCE(utc_second,utc_first),duration
+            row=db.execute("""SELECT utc_first,utc_second,duration,relative_path,mtime_ns
                 FROM recordings WHERE camera=? AND utc_first IS NOT NULL
                 ORDER BY mtime_ns DESC,id DESC LIMIT 1""",(slug,)).fetchone()
             last=None
             if row and row[0] is not None:
                 try:
-                    duration=float(row[1]);end=math.floor(archive_time.epoch(row[0]))+duration
-                    if not math.isfinite(duration) or not 0<duration<=86400 or not math.isfinite(end) or not -62135596800<=end<=253402300799:
-                        raise ValueError('invalid recording timestamp')
-                    last=int(end)
+                    from .recording_quality import recording_end
+                    last=recording_end(row[3],row[0],row[1],row[2],row[4],now)
                 except (ValueError,TypeError,OverflowError,OSError):pass
             status=monitor.camera_status(enabled=bool(enabled) and mode!='none',reachable=None,last_recording=last,now=now,stale_after=effective_stale,started=started)
             try:previous=monitor.State(old) if old else None
