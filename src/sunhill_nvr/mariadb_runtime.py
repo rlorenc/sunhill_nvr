@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import re
 import threading
+from itertools import groupby, islice
 from decimal import Decimal
 
 LOCK_DOMAINS = ('archive', 'export', 'backup', 'authorization')
@@ -182,10 +183,22 @@ class Connection:
             raise ValueError('unsupported batch SQL')
         if not self._active:
             self.begin()
-        # Connector/C batch binding may require identical NULL masks/types.
-        # Keep individual executions in the same transaction for correctness.
-        for row in params:
-            self._query(sql, row).close()
+        # Connector/C infers binding types from the first row. Keep contiguous
+        # compatible rows together, preserving order (including duplicate keys).
+        # NULL, bool, exotic types and wide integers retain the scalar path.
+        # Do not retry a partially executed native batch after any error.
+        def signature(row):
+            if not isinstance(row,(tuple,list)) or not row:return None
+            if any(type(v) not in (str,bytes,int) or
+                   (type(v) is int and not 0<=v<=2**31-1) for v in row):return None
+            return tuple(type(v) for v in row)
+        for kind,group in groupby(params,key=signature):
+            if kind is None:
+                for row in group:self._query(sql,row).close()
+                continue
+            while rows:=list(islice(group,64)):
+                if len(rows)==1:self._query(sql,rows[0]).close()
+                else:self._query(sql,rows,many=True).close()
 
     def commit(self):
         self._check()

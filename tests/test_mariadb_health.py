@@ -252,4 +252,31 @@ class HealthTests(NativeCase):
                 barrier.wait(timeout=5);operation(connection)
         with ThreadPoolExecutor(max_workers=4) as pool:list(pool.map(report,range(4)))
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM pending_notifications').fetchone()[0],1)
+ def test_publication_contention_enqueues_only_sustained_failure_and_recovery(self):
+    import datetime as dt,tempfile
+    from unittest.mock import patch
+    from sunhill_nvr import retention,workers
+    from sunhill_nvr.supervisor import Supervisor
+    with self.db:
+        self.db.executemany('INSERT INTO system_settings VALUES (?,?)',[('ha_url','http://192.0.2.1:8123'),('ha_token','test-token'),('ha_enabled','1')])
+    clock=[0];now=dt.datetime(2026,12,11,15,tzinfo=dt.timezone.utc).timestamp()
+    with tempfile.TemporaryDirectory() as t:
+        root=Path(t);stage=root/'stage';archive_root=root/'archive';stage.mkdir();archive_root.mkdir();lock=root/'archive.lock'
+        file=stage/'cam/2026/12/11/20261211T160000+0100.mp4';file.parent.mkdir(parents=True);file.write_bytes(b'closed fixture')
+        worker=Supervisor(stage,archive_root,active=lambda _:False,archive_lock=lock,inspect=lambda _:{},monotonic=lambda:clock[0])
+        def tick(value):
+            clock[0]=value
+            with patch('sunhill_nvr.supervisor.PUBLICATION_LOCK_WAIT_SECONDS',0):
+                worker.tick(set(),now+value,segment_seconds=900)
+            workers.update_recorder_faults(self.db,worker.corrupt_cameras,blocked=worker.blocked_cameras,now=int(now+value))
+        def events():return self.db.execute('SELECT state FROM pending_notifications ORDER BY id').fetchall()
+        with retention.exclusive_worker_lock(lock):
+            tick(0);tick(29);self.assertEqual(events(),[])
+            tick(30);tick(35);self.assertEqual(events(),[('recording_publish_error',)])
+            self.assertTrue(file.exists())
+        tick(36);tick(40);self.assertFalse(file.exists())
+        self.assertEqual(events(),[('recording_publish_error',),('recording_publish_cleared',)])
+        sent=[]
+        self.assertEqual(health_service.deliver(self.db,send=lambda *a,**kw:sent.append((kw['camera_id'],kw['state']))),2)
+        self.assertEqual(sent,[('cam','recording_publish_error'),('cam','recording_publish_cleared')]);self.assertEqual(events(),[])
 if __name__=='__main__':unittest.main()

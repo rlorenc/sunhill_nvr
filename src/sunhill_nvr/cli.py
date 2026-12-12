@@ -214,7 +214,7 @@ def mariadb_recorder_loop(config):
     from .recorder_control import RecorderControl
     from .deferred_index import DeferredIndex
     from .storage_paths import guard_for_location
-    worker=workers.recorder_supervisor(config)
+    worker=workers.recorder_supervisor(config,probe_workers=4)
     stopping=[False]
     def stop(signum,frame):stopping[0]=True
     signal.signal(signal.SIGTERM,stop);signal.signal(signal.SIGINT,stop)
@@ -251,7 +251,7 @@ def mariadb_recorder_loop(config):
             sleep_interruptibly(5,stopping)
     finally:
         try:worker.stop_all()
-        finally:control.close();deferred.close()
+        finally:worker.close();control.close();deferred.close()
 
 
 def control_rtsp_once(config, service_user: str='sunhill') -> None:
@@ -345,7 +345,7 @@ def main(argv=None) -> int:
         from . import backup
         backup.loop(config,once=args.once);return 0
     if args.command=='index-worker':
-        next_full=[0.0]
+        next_full=[0.0];next_recent=[0.0]
         from . import index_control
         def index_action(cfg,db,*,should_stop):
             with workers.retention.exclusive_worker_lock(cfg.archive_lock.with_name('index-worker.lock')):
@@ -353,8 +353,12 @@ def main(argv=None) -> int:
                 state=index_control.read(db)
                 if state['state'] in ('queued','running') or (full and state['state']!='paused'):
                     result=index_control.run(cfg,db,automatic=full,should_stop=should_stop)
-                    if result is not None and not result.interrupted and full and not any(index_control.read(db).get(k) for k in ('camera','start','end')):next_full[0]=time.monotonic()+6*3600
-                else:workers.index_once(cfg,db,full=False,should_stop=should_stop)
+                    if result is not None and not result.interrupted and full and not any(index_control.read(db).get(k) for k in ('camera','start','end')):
+                        next_full[0]=time.monotonic()+(6*3600 if index_control.read(db)['state']=='done' else index_control.RECENT_INTERVAL)
+                        next_recent[0]=time.monotonic()+index_control.RECENT_INTERVAL
+                elif args.once or time.monotonic()>=next_recent[0]:
+                    workers.index_once(cfg,db,full=False,should_stop=should_stop)
+                    next_recent[0]=time.monotonic()+index_control.RECENT_INTERVAL
         periodic(config,index_action,60,once=args.once,cancellable=True);return 0
     if args.command=='health-worker':
         if args.once:periodic(config,workers.health_once,60,once=True);return 0
@@ -371,7 +375,7 @@ def main(argv=None) -> int:
     if args.command=='stream-health-worker':periodic(config,workers.streams_once,300,once=args.once,cancellable=True);return 0
     if args.command=='recorder-worker':recorder_loop(config,once=args.once);return 0
     if args.command=='retention-worker':
-        periodic(config,lambda c,d:workers.retention_once(c,d,preview=not args.apply),60,once=args.once);return 0
+        periodic(config,lambda c,d:workers.retention_once(c,d,preview=not args.apply),workers.retention.ROTATION_INTERVAL if args.apply else 60,once=args.once);return 0
     if args.command=='retention-preview-worker':periodic(config,workers.retention_preview_once,10,once=args.once);return 0
     if args.command=='enroll-storage':
         from .storage_paths import remember_location

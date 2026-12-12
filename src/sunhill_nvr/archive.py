@@ -2,6 +2,7 @@
 from __future__ import annotations
 from .mariadb_runtime import Connection
 import math
+import logging
 import os
 import stat
 import time
@@ -13,12 +14,13 @@ from typing import Callable
 from zoneinfo import ZoneInfo
 from .rotation import iter_recordings,recording_info
 from itertools import islice
+from concurrent.futures import ThreadPoolExecutor
 from .files import open_confined
 from .timeline import utc_candidates
 from .archive_time import index_duration
 from . import sql_dialect as sql
 
-def store_recording(db, rid, values, exists):
+def store_recording(db, rid, values, exists, *, advance_sequence=True):
     """Called under archive write serialization; never overwrite another ID.
 
     Update by both ID and relative path. Avoid MySQL's ambiguous conflict
@@ -31,7 +33,7 @@ def store_recording(db, rid, values, exists):
         db.execute("INSERT INTO recordings(id,relative_path,camera,local_time,utc_first,utc_second,duration,file_size,mtime_ns,generation) VALUES(?,?,?,?,?,?,?,?,?,?)",(rid,*values))
         # the high-water mark is persisted transactionally. Keep the same
         # monotonic invariant in the MariaDB transaction without a trigger.
-        if db.execute('UPDATE archive_recording_sequence SET highwater=GREATEST(highwater,?) WHERE id=1',(rid,)).rowcount!=1:
+        if advance_sequence and db.execute('UPDATE archive_recording_sequence SET highwater=GREATEST(highwater,?) WHERE id=1',(rid,)).rowcount!=1:
             raise RuntimeError('recording sequence missing')
 
 
@@ -54,7 +56,7 @@ def refresh(db: Connection, root: Path, timezone_name: str, *,
             on_verified: Callable[[Path,os.stat_result],None] | None = None,
             on_persist: Callable[[Connection],None] | None = None,
             commit_guard=None, is_open_batch=None, should_stop=lambda:False,
-            progress=None, camera=None, batch_size: int=64, remove_empty=None) -> ScanReport:
+            progress=None, camera=None, batch_size: int=64, remove_empty=None, probe_workers: int=1) -> ScanReport:
     """Stream bounded batches; commit verified records before traversing more.
 
     Full reconciliation only follows a complete scan. Cancellation preserves
@@ -65,47 +67,100 @@ def refresh(db: Connection, root: Path, timezone_name: str, *,
         raise RuntimeError('archive mount unavailable')
     zone=ZoneInfo(timezone_name)
     now=time.time() if now is None else now
-    if min_age_seconds < 0 or not math.isfinite(now) or not 1<=batch_size<=64:
+    if min_age_seconds < 0 or not math.isfinite(now) or not 1<=batch_size<=64 or type(probe_workers) is not int or not 1<=probe_workers<=4:
         raise ValueError('invalid scan parameters')
-    recordings=iter_recordings(root,min_age_seconds=min_age_seconds,now=now,dates=dates,timezone_name=timezone_name,camera=camera)
     accepted=failed=removed=scanned=unchanged_count=skipped=empty_removed=empty_deferred=0
+    def invalid(path):
+        nonlocal failed,scanned
+        failed+=1;scanned+=1
+        if failed<=10:logging.warning('Archive MP4 not indexable: %s',path.relative_to(root))
+    recordings=iter_recordings(root,min_age_seconds=min_age_seconds,now=now,dates=dates,timezone_name=timezone_name,camera=camera,on_invalid=invalid)
     gen=None
+    complete_scan=dates is None and camera is None
     def report(interrupted=False):
         return ScanReport(accepted,failed,removed,scanned,unchanged_count,skipped,interrupted,empty_removed,empty_deferred)
+    def known_rows(items):
+        paths=[item[0] for item in items]
+        return {r[0]:r[1:] for r in db.execute('SELECT r.relative_path,r.id,r.camera,r.local_time,r.utc_first,r.utc_second,r.duration,r.file_size,r.mtime_ns,i.device,i.inode,i.ctime_ns FROM recordings r LEFT JOIN recording_identity i ON i.relative_path=r.relative_path WHERE r.relative_path IN ('+','.join('?' for _ in paths)+')',paths)} if paths else {}
+    def verify_file(item):
+        info=(root/item[0]).lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or
+                (info.st_size,info.st_mtime_ns,str(info.st_dev),str(info.st_ino),str(info.st_ctime_ns))!=item[6:11]):
+            raise ValueError('recording changed before index commit')
+        return info
     def commit(items):
         nonlocal gen,accepted,failed,unchanged_count
         if not mount_check():raise RuntimeError('archive mount changed during scan')
+        # Recent/scoped scans never prune. If all records and identities are
+        # exactly unchanged, there is nothing to write or serialize globally.
+        # Do not use this shortcut for fresh probes (stream info may change).
+        if not complete_scan and all(not item[11] for item in items):
+            known=known_rows(items)
+            if all(item[0] in known and tuple(known[item[0]][1:])==item[1:11] for item in items):
+                try:
+                    for item in items:verify_file(item)
+                except (OSError,ValueError):pass
+                else:
+                    if not mount_check():raise RuntimeError('archive mount changed during scan')
+                    accepted+=len(items);unchanged_count+=len(items)
+                    if progress is not None:progress(report())
+                    return
+        started=time.monotonic()
         with (commit_guard() if commit_guard is not None else contextlib.nullcontext()):
             sql.begin_write(db,'archive')
             try:
                 if not mount_check():raise RuntimeError('archive mount changed during reconciliation')
                 if gen is None:
-                    gen=db.execute('SELECT generation FROM archive_scan_state WHERE id=1').fetchone()[0]+1
-                    db.execute('UPDATE archive_scan_state SET generation=? WHERE id=1',(gen,))
+                    gen=db.execute('SELECT generation FROM archive_scan_state WHERE id=1').fetchone()[0]
+                    if complete_scan:
+                        gen+=1
+                        db.execute('UPDATE archive_scan_state SET generation=? WHERE id=1',(gen,))
                 highwater=db.execute('SELECT GREATEST(highwater,(SELECT COALESCE(MAX(id),0) FROM recordings)) FROM archive_recording_sequence WHERE id=1').fetchone()[0]
+                # Read identities once under the same archive domain lock;
+                # no stale pre-probe cache is trusted for allocation.
+                known=known_rows(items)
+                initial_highwater=highwater
+                identities=[];generation_only=[]
                 for item in items:
                     try:
-                        verified_info=(root/item[0]).lstat()
-                        if (not stat.S_ISREG(verified_info.st_mode) or verified_info.st_nlink!=1 or
-                                (verified_info.st_size,verified_info.st_mtime_ns,str(verified_info.st_dev),str(verified_info.st_ino),str(verified_info.st_ctime_ns))!=item[6:11]):
-                            raise ValueError('recording changed before index commit')
+                        verified_info=verify_file(item)
                     except (OSError,ValueError):
                         failed+=1;continue
-                    existing_id=db.execute('SELECT id FROM recordings WHERE relative_path=?',(item[0],)).fetchone()
+                    existing=known.get(item[0])
+                    existing_id=existing[0] if existing is not None else None
+                    if existing is not None and tuple(existing[1:])==item[1:11]:
+                        # Identical record and identity: refresh the scan marker
+                        # in one set operation instead of rewriting metadata.
+                        if complete_scan:generation_only.append(existing_id)
+                        if on_verified is not None and item[11]:on_verified(root/item[0],verified_info)
+                        accepted+=1
+                        if not item[11]:unchanged_count+=1
+                        continue
                     if existing_id is None:
                         if highwater>=9_999_999_999_999:raise RuntimeError('recording identity limit reached')
                         highwater+=1
-                    rid=existing_id[0] if existing_id else highwater
-                    store_recording(db,rid,(*item[:8],gen),existing_id is not None)
-                    sql.upsert(db,'recording_identity',('relative_path','device','inode','ctime_ns'),('relative_path',),('device','inode','ctime_ns'),(item[0],item[8],item[9],item[10]))
+                    rid=existing_id if existing_id is not None else highwater
+                    store_recording(db,rid,(*item[:8],gen),existing_id is not None,advance_sequence=False)
+                    identities.append((item[0],item[8],item[9],item[10]))
                     if on_verified is not None and item[11]:on_verified(root/item[0],verified_info)
                     accepted+=1
                     if not item[11]:unchanged_count+=1
+                if generation_only:
+                    marks=','.join('?' for _ in generation_only)
+                    if db.execute('UPDATE recordings SET generation=? WHERE id IN ('+marks+')',(gen,*generation_only)).rowcount!=len(generation_only):
+                        raise RuntimeError('recording identity changed')
+                if highwater!=initial_highwater and db.execute('UPDATE archive_recording_sequence SET highwater=GREATEST(highwater,?) WHERE id=1',(highwater,)).rowcount!=1:
+                    raise RuntimeError('recording sequence missing')
+                if identities:
+                    db.executemany('INSERT INTO recording_identity(relative_path,device,inode,ctime_ns) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE device=VALUES(device),inode=VALUES(inode),ctime_ns=VALUES(ctime_ns)',identities)
                 if on_persist is not None:on_persist(db)
                 if not mount_check():raise RuntimeError('archive mount changed during reconciliation')
                 db.commit()
             except BaseException:
                 db.rollback();raise
+        elapsed=time.monotonic()-started
+        if elapsed>=1.0:
+            logging.warning('Archive index batch slow: items=%d unchanged=%d writes=%d lock_and_commit=%.3fs',len(items),len(generation_only),len(identities),elapsed)
         if progress is not None:progress(report())
     while not should_stop():
         group=list(islice(recordings,batch_size))
@@ -134,7 +189,7 @@ def refresh(db: Connection, root: Path, timezone_name: str, *,
             states=is_open_batch(changed)
             if len(states)!=len(changed) or any(type(x) is not bool for x in states):raise RuntimeError('invalid activity response')
             active=dict(zip(changed,states))
-        items=[]
+        items=[];ready=[]
         for r,relative,info,cached,unchanged in candidates:
             if should_stop():break
             scanned+=1
@@ -145,22 +200,40 @@ def refresh(db: Connection, root: Path, timezone_name: str, *,
                     if remove_empty(r.path,info):empty_removed+=1
                     else:empty_deferred+=1
                     continue
-                times=(r.utc_timestamp,) if r.utc_timestamp is not None else utc_candidates(r.timestamp,zone)
-                duration=float(cached[2]) if unchanged else index_duration(relative,times[0].isoformat() if times else None,times[1].isoformat() if len(times)>1 else None,info.st_mtime_ns,inspect_duration(r.path))
-                if not math.isfinite(duration) or duration <= 0 or duration > 86400:raise ValueError('invalid duration')
-                after=r.path.lstat()
-                if (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)!=(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns):raise RuntimeError('file changed')
-                local_time=r.utc_timestamp.astimezone(zone).replace(tzinfo=None) if r.utc_timestamp is not None else r.timestamp
-                items.append((relative,r.path.relative_to(root).parts[0],local_time.isoformat(),times[0].isoformat() if times else None,
-                              times[1].isoformat() if len(times)>1 else None,duration,info.st_size,info.st_mtime_ns,
-                              str(info.st_dev),str(info.st_ino),str(info.st_ctime_ns),not unchanged))
+                ready.append((r,relative,info,cached,unchanged))
             except (OSError,RuntimeError,ValueError,TypeError,KeyError):failed+=1
+        def prepare(candidate, inspection=None):
+            r,relative,info,cached,unchanged=candidate
+            times=(r.utc_timestamp,) if r.utc_timestamp is not None else utc_candidates(r.timestamp,zone)
+            duration=float(cached[2]) if unchanged else index_duration(relative,times[0].isoformat() if times else None,times[1].isoformat() if len(times)>1 else None,info.st_mtime_ns,inspection)
+            if not math.isfinite(duration) or duration<=0 or duration>86400:raise ValueError('invalid duration')
+            after=r.path.lstat()
+            if (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)!=(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns):raise RuntimeError('file changed')
+            local_time=r.utc_timestamp.astimezone(zone).replace(tzinfo=None) if r.utc_timestamp is not None else r.timestamp
+            return (relative,r.path.relative_to(root).parts[0],local_time.isoformat(),times[0].isoformat() if times else None,
+                    times[1].isoformat() if len(times)>1 else None,duration,info.st_size,info.st_mtime_ns,
+                    str(info.st_dev),str(info.st_ino),str(info.st_ctime_ns),not unchanged)
+        # Only the read-only inspection callback crosses threads. DB, callbacks,
+        # deletion, generation and commit all remain on the owning thread.
+        with contextlib.ExitStack() as stack:
+            pool=stack.enter_context(ThreadPoolExecutor(max_workers=probe_workers)) if probe_workers>1 and sum(not row[4] for row in ready)>1 else None
+            for offset in range(0,len(ready),probe_workers):
+                if should_stop():break
+                chunk=ready[offset:offset+probe_workers]
+                futures=[pool.submit(inspect_duration,row[0].path) if pool and not row[4] else None for row in chunk]
+                for row,future in zip(chunk,futures):
+                    try:
+                        result=None if row[4] else future.result() if future else inspect_duration(row[0].path)
+                        items.append(prepare(row,result))
+                    except (OSError,RuntimeError,ValueError,TypeError,KeyError) as exc:
+                        failed+=1
+                        if failed<=10:logging.warning('Archive probe failed: %s (%s)',row[1],type(exc).__name__)
         commit(items)
     if should_stop():return report(True)
-    if gen is None:commit([])
+    if gen is None and complete_scan:commit([])
     # Only an exhaustive traversal may reconcile missing paths. Use keyset
     # batches; never remove a row merely because a probe failed or was skipped.
-    if dates is None and camera is None:
+    if complete_scan:
         last=0
         while not should_stop():
             with (commit_guard() if commit_guard is not None else contextlib.nullcontext()):
@@ -218,3 +291,37 @@ def index_published(db: Connection, root: Path, path: Path, timezone_name: str,
             db.commit()
         except BaseException:db.rollback();raise
     finally:os.close(fd)
+
+
+def prune_missing(db,root,*,mount_check,commit_guard,should_stop=lambda:False,batch_size=64):
+    """After a complete scoped traversal, remove only physically absent rows.
+
+    Bounded keyset batches; no generation rewrite or deletion of media.
+    Files re-published between the read and the transaction are preserved.
+    """
+    last=0;removed=0
+    while not should_stop():
+        rows=db.execute('SELECT id,relative_path FROM recordings WHERE id>? ORDER BY id LIMIT ?',(last,batch_size)).fetchall()
+        if not rows:return removed
+        absent=[]
+        for rid,relative in rows:
+            try:
+                (root/relative).lstat()
+            except FileNotFoundError:absent.append((rid,relative))
+            except (OSError,ValueError,RuntimeError):continue
+        if absent:
+            with commit_guard():
+                sql.begin_write(db,'archive')
+                try:
+                    if not mount_check():raise RuntimeError('archive mount changed')
+                    for rid,relative in absent:
+                        try:
+                            fd,_=open_confined(root,relative);os.close(fd)
+                        except FileNotFoundError:
+                            removed+=db.execute('DELETE FROM recordings WHERE id=? AND relative_path=?',(rid,relative)).rowcount
+                        except (OSError,ValueError,RuntimeError):continue
+                    if not mount_check():raise RuntimeError('archive mount changed')
+                    db.commit()
+                except BaseException:db.rollback();raise
+        last=rows[-1][0]
+    return removed

@@ -2342,6 +2342,7 @@ function renderIndexState(value){
   $('archive-index-pause').disabled=indexActionPending||!['running','queued'].includes(value.state);
   const n=x=>Number(x||0).toLocaleString('pl-PL');
   $('archive-index-counts').textContent='Sprawdzono: '+n(value.scanned)+' | Zapisano / zweryfikowano: '+n(value.accepted)+' | Bez zmian: '+n(value.unchanged)+' | Pominięto (otwarte): '+n(value.skipped)+' | Usunięto pustych: '+n(value.empty_removed)+' | Puste odroczone: '+n(value.empty_deferred)+' | Błędy: '+n(value.failed)+(value.state==='running'&&value.started?' | Średnio: '+n(Math.round((value.scanned||0)/Math.max(1,Date.now()/1000-value.started)))+' plików/s':'');
+  if(Number.isInteger(value.units_total))$('archive-index-counts').textContent+=' | Dni kamer: '+n(value.units_done)+' / '+n(value.units_total)+(value.current_camera?' | '+value.current_camera+' '+(value.current_day||''):'');
 }
 async function pollIndex(){
   if(indexPollPending||indexActionPending||!me||me.role!=='admin'||document.hidden||$('admin-view').hidden||$('archive-index-panel').closest('[data-admin-section]')?.hidden)return;

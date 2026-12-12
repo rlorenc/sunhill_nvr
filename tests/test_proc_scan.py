@@ -1,4 +1,4 @@
-import errno,tempfile,unittest
+import errno,os,tempfile,unittest
 from pathlib import Path
 from sys import path
 from unittest.mock import patch
@@ -37,11 +37,11 @@ class ProcScanTests(unittest.TestCase):
  def test_permission_failure_is_not_treated_as_closed(self):
     with tempfile.TemporaryDirectory() as t:
         root=Path(t);(root/'123456'/'task'/'123456'/'fd').mkdir(parents=True)
-        original=Path.iterdir
+        original=os.scandir
         def guarded(p):
-            if p.name=='fd':raise PermissionError(errno.EACCES,'denied')
+            if Path(p).name=='fd':raise PermissionError(errno.EACCES,'denied')
             return original(p)
-        with patch.object(Path,'iterdir',guarded):
+        with patch.object(os,'scandir',guarded):
             with self.assertRaises(IncompleteScan):snapshot(root)
  def test_restricted_or_unverifiable_proc_mount_is_rejected(self):
     prefix='34 1 0:5 / /proc rw,nosuid,nodev,noexec,relatime - proc proc '

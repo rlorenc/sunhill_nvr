@@ -71,16 +71,17 @@ def snapshot(proc_root: Path = Path('/proc'), *, ignore: set[int] | None = None)
         if not threads and not vanished(process):raise IncompleteScan('process tasks not visible')
         for thread in threads:
             if not thread.name.isdigit():continue
-            try:descriptors=list((thread/'fd').iterdir())
+            try:
+                with os.scandir(thread/'fd') as descriptors:
+                    for descriptor in descriptors:
+                        try:info=descriptor.stat(follow_symlinks=True)
+                        except OSError as exc:
+                            if exc.errno in (errno.ENOENT,errno.ESRCH):continue
+                            raise IncompleteScan('cannot inspect a descriptor') from exc
+                        if stat.S_ISREG(info.st_mode):opened.add((info.st_dev,info.st_ino))
             except OSError as exc:
                 if exc.errno in (errno.ENOENT,errno.ESRCH) and vanished(thread):continue
                 raise IncompleteScan('cannot inspect task descriptors') from exc
-            for descriptor in descriptors:
-                try:info=descriptor.stat()
-                except OSError as exc:
-                    if exc.errno in (errno.ENOENT,errno.ESRCH):continue
-                    raise IncompleteScan('cannot inspect a descriptor') from exc
-                if stat.S_ISREG(info.st_mode):opened.add((info.st_dev,info.st_ino))
     return opened
 
 def in_snapshot(file: Path, opened: set[tuple[int,int]]) -> bool:

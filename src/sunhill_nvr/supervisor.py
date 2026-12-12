@@ -19,6 +19,9 @@ from zoneinfo import ZoneInfo
 from .media import probe,MediaError
 from .recorder import SLUG,prepare_days,publish_closed_segment,recording_command,validate_staging_parts
 from . import fd_mount,staging_cleanup
+from .activity_rpc import ActivityUnavailable,ActivityPathUnavailable
+from .retention import publication_gate
+from .publication_probe import PublicationProbes,PENDING
 
 def same_recording_mount(staging: Path, archive: Path) -> bool:
     flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
@@ -52,10 +55,16 @@ def probe_rtsp_codec(slug: str) -> str | None:
         return json.loads(result.stdout)['streams'][0]['codec_name']
     except (OSError,subprocess.SubprocessError,ValueError,KeyError,IndexError,TypeError):return None
 
+PUBLICATION_GRACE_SECONDS=30
+PUBLICATION_LOCK_WAIT_SECONDS=0.5
+
+class ArchivePublicationBusy(BlockingIOError):pass
+class ArchiveLockUnavailable(RuntimeError):pass
+
 class Supervisor:
     def __init__(self,staging: Path,archive: Path,*,timezone: str='Europe/Warsaw',
                  active: Callable[[Path],bool],spawn=None,inspect=None,archive_lock: Path | None = None,monotonic=None,
-                 segment_watchdog_seconds: int = 1200, codec_probe=None):
+                 segment_watchdog_seconds: int = 1200, codec_probe=None, probe_workers: int=0):
         if staging.is_symlink() or archive.is_symlink() or not staging.is_dir() or not archive.is_dir():
             raise ValueError('recording roots must be available real directories')
         if not same_recording_mount(staging,archive):
@@ -73,6 +82,8 @@ class Supervisor:
         self.next_staging_cleanup=self.monotonic()+3600
         self.probe_failures=OrderedDict()
         self.publish_failures=OrderedDict()
+        self.publication_deferrals={}
+        self.publication_log_at={}
         self.corrupt_cameras=set()
         self.blocked_cameras=set()
         self.preparation_failures=set()
@@ -80,6 +91,7 @@ class Supervisor:
         self.audio_observations={}
         self.running={};self.next_attempt={};self.failures={};self.audio_modes={}
         self.last_tick_wall=None
+        self.publication_probes=PublicationProbes(self.inspect,workers=probe_workers) if probe_workers else None
 
     def tick(self,cameras: set[str],now: float, *, configured_cameras: set[str] | None=None, segment_seconds: int=300, on_published=None, mount_check=None) -> None:
         from .recording_settings import SEGMENT_SECONDS
@@ -179,16 +191,38 @@ class Supervisor:
         require_mount()
         staged={p.name for p in self.staging.iterdir() if p.is_dir() and not p.is_symlink() and SLUG.fullmatch(p.name)}
         unseen=set(self.probe_failures)|set(self.publish_failures)
-        corrupt=set();blocked=set()
-        for slug in staged:
+        corrupt=set();blocked=set();deferred=set();waiting={}
+        def defer(slug,candidate,signature,reason):
+            # A still-growing segment whose activity cannot be checked is
+            # not evidence of failed publication. Time only unchanged files.
+            prior=self.publication_deferrals.get(candidate)
+            timestamp=self.monotonic()
+            first=prior[1] if prior and prior[0]==signature else timestamp
+            elapsed=timestamp-first
+            waiting[candidate]=(signature,first,reason)
+            deferred.add(slug)
+            if elapsed>=PUBLICATION_GRACE_SECONDS:
+                blocked.add(slug)
+                if not prior or prior[2]!=reason or slug not in self.blocked_cameras:
+                    logging.error('Recording publication delayed: camera=%s file=%s reason=%s elapsed=%.1fs',slug,candidate.name,reason,elapsed)
+            elif timestamp-self.publication_log_at.get(slug,float('-inf'))>=60:
+                self.publication_log_at[slug]=timestamp
+                logging.warning('Recording publication deferred: camera=%s file=%s reason=%s',slug,candidate.name,reason)
+        def failed(slug,candidate,signature,previous,error):
+            blocked.add(slug)
+            logging.error('Recording publication failed: camera=%s file=%s error=%s: %s',slug,candidate.name,type(error).__name__,error)
+            failures=min((previous[1] if previous and previous[0]==signature else 0)+1,8)
+            self.publish_failures[candidate]=(signature,failures,self.monotonic()+min(900,15*2**(failures-1)))
+            self.publish_failures.move_to_end(candidate)
+            if len(self.publish_failures)>4096:self.publish_failures.popitem(last=False)
+        candidates=[]
+        for slug in sorted(staged):
             base=self.staging/slug
             if base.is_symlink() or not base.is_dir():continue
             for candidate in base.rglob('*.mp4'):
                 if candidate.is_symlink() or not candidate.is_file():continue
                 unseen.discard(candidate)
                 try:
-                    # Unrelated files are left untouched and never sent to the
-                    # privileged helper, whose rejection is otherwise a hard failure.
                     validate_staging_parts(candidate.relative_to(self.staging).parts)
                     info=candidate.stat();signature=(info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns)
                     previous=self.probe_failures.get(candidate)
@@ -197,11 +231,73 @@ class Supervisor:
                         blocked.add(slug);continue
                     if previous and previous[0]==signature and self.monotonic()<previous[2]:
                         corrupt.add(slug);continue
-                    if self.active(candidate):
+                    candidates.append((slug,candidate,info,signature,previous,publish_failure))
+                except (OSError,ValueError,MediaError):continue
+        def pending_probe(slug,candidate,signature,previous,publish_failure):
+            deferred.add(slug)
+            if previous:corrupt.add(slug)
+            if publish_failure:blocked.add(slug)
+            prior=self.publication_deferrals.get(candidate)
+            if prior and prior[0]==signature:defer(slug,candidate,signature,prior[2])
+        if self.publication_probes is not None:
+            self.publication_probes.retain({item[1]:(*item[3],item[2].st_ctime_ns) for item in candidates})
+            # The privileged helper sees our own FFprobe child as an opener.
+            # Do not cancel an in-flight probe because of its own descriptor.
+            # Recheck activity only after the subprocess has completed.
+            ready=[]
+            for item in candidates:
+                slug,candidate,_,signature,previous,publish_failure=item
+                task=self.publication_probes.tasks.get(candidate)
+                if task is not None and not task[2].done():
+                    pending_probe(slug,candidate,signature,previous,publish_failure)
+                else:ready.append(item)
+            candidates=ready
+            # Collect finished work before submitting more candidates.
+            candidates.sort(key=lambda item:item[1] not in self.publication_probes.tasks)
+        # One fresh snapshot per bounded group; a second individual check
+        # under the archive lock is still mandatory before publication.
+        batch=getattr(self.active,'batch',None)
+        helper_failed=None
+        def checked_batch(paths):
+            try:
+                states=batch(paths)
+                if len(states)!=len(paths) or any(type(value) is not bool for value in states):
+                    raise ActivityUnavailable('invalid activity batch response')
+                return states
+            except ActivityPathUnavailable as error:
+                # Isolate a single invalid path without discarding the other
+                # cameras or reverting every valid file to a separate /proc scan.
+                if len(paths)==1:return [error]
+                mid=len(paths)//2
+                return checked_batch(paths[:mid])+checked_batch(paths[mid:])
+        for offset in range(0,len(candidates),64):
+            group=candidates[offset:offset+64]
+            states=None
+            if batch is not None and helper_failed is None:
+                try:states=checked_batch([item[1] for item in group])
+                except ActivityUnavailable as error:helper_failed=str(error)
+            for i,(slug,candidate,info,signature,previous,publish_failure) in enumerate(group):
+                try:
+                    if helper_failed is not None:
+                        if previous:corrupt.add(slug)
+                        if publish_failure:blocked.add(slug)
+                        defer(slug,candidate,signature,helper_failed);continue
+                    active=states[i] if states is not None else self.active(candidate)
+                    if isinstance(active,ActivityPathUnavailable):raise active
+                    if active:
+                        if self.publication_probes is not None:self.publication_probes.discard(candidate)
                         if previous:corrupt.add(slug)
                         if publish_failure:blocked.add(slug)
                         continue
-                    try:inspection=self.inspect(candidate)
+                    current=candidate.stat()
+                    if (current.st_dev,current.st_ino,current.st_size,current.st_mtime_ns)!=signature:continue
+                    try:
+                        if self.publication_probes is None:inspection=self.inspect(candidate)
+                        else:
+                            inspection=self.publication_probes.request(slug,candidate,(*signature,current.st_ctime_ns))
+                            if inspection is PENDING:
+                                pending_probe(slug,candidate,signature,previous,publish_failure)
+                                continue
                     except (OSError,ValueError,MediaError):
                         corrupt.add(slug)
                         failures=min((previous[1] if previous and previous[0]==signature else 0)+1,8)
@@ -213,22 +309,18 @@ class Supervisor:
                         require_mount()
                         if self.active(candidate):continue
                         current=candidate.stat()
-                        if (current.st_dev,current.st_ino,current.st_size,current.st_mtime_ns)!=signature:
+                        if ((current.st_dev,current.st_ino,current.st_size,current.st_mtime_ns)!=signature or
+                                (self.publication_probes is not None and current.st_ctime_ns!=info.st_ctime_ns)):
                             self.probe_failures.pop(candidate,None)
                             continue
                         require_mount()
                         try:published=publish_closed_segment(self.staging,self.archive,slug,candidate,expected=signature)
-                        except FileNotFoundError:continue
-                        except (OSError,ValueError):
+                        except (OSError,ValueError) as error:
                             try:
                                 current=candidate.stat()
                                 if (current.st_dev,current.st_ino,current.st_size,current.st_mtime_ns)!=signature:continue
                             except OSError:continue
-                            blocked.add(slug)
-                            failures=min((publish_failure[1] if publish_failure and publish_failure[0]==signature else 0)+1,8)
-                            self.publish_failures[candidate]=(signature,failures,self.monotonic()+min(900,15*2**(failures-1)))
-                            self.publish_failures.move_to_end(candidate)
-                            if len(self.publish_failures)>4096:self.publish_failures.popitem(last=False)
+                            failed(slug,candidate,signature,publish_failure,error)
                             continue
                         if on_published is not None:
                             try:on_published(published,signature,inspection)
@@ -252,14 +344,24 @@ class Supervisor:
                         has_audio=any(item.get('codec_type')=='audio' for item in streams)
                         prior=self.audio_observations.get(slug)
                         if prior is None or info.st_mtime_ns>=prior[0]:self.audio_observations[slug]=(info.st_mtime_ns,has_audio)
-                except BlockingIOError:
-                    # Rotation may briefly own the archive lock. Defer this
-                    # segment and do not restart a recorder for publication lag.
-                    blocked.add(slug)
+                except ArchiveLockUnavailable as error:
+                    failed(slug,candidate,signature,publish_failure,error)
+                    continue
+                except ArchivePublicationBusy:
+                    if publish_failure:blocked.add(slug)
+                    defer(slug,candidate,signature,'archive lock busy')
+                    continue
+                except ActivityUnavailable as error:
+                    if previous:corrupt.add(slug)
+                    if publish_failure:blocked.add(slug)
+                    if not isinstance(error,ActivityPathUnavailable):helper_failed=str(error)
+                    defer(slug,candidate,signature,str(error))
                     continue
                 except (OSError,ValueError,MediaError):
                     # Invalid/incomplete files are retained for diagnosis/recovery.
                     continue
+        self.publication_deferrals=waiting
+        self.publication_log_at={slug:at for slug,at in self.publication_log_at.items() if slug in staged}
         for candidate in unseen:
             self.probe_failures.pop(candidate,None);self.publish_failures.pop(candidate,None)
         # RTSP read timeouts do not catch streams that remain connected but
@@ -267,7 +369,7 @@ class Supervisor:
         # Use monotonic time and restart only the affected recorder. A known
         # storage/publication failure must not trigger pointless recorder restarts.
         for slug,state in self.running.items():
-            if (slug not in cameras or slug in blocked or state.stopping_at is not None
+            if (slug not in cameras or slug in blocked or slug in deferred or state.stopping_at is not None
                 or state.process.poll() is not None or state.last_segment_at is None):
                 continue
             if self.monotonic()-state.last_segment_at >= max(self.segment_watchdog_seconds, state.segment_seconds+120 if state.segment_seconds>300 else 0):
@@ -288,6 +390,7 @@ class Supervisor:
 
     def stop_all(self) -> None:
         """Terminate recorders together and use a shared bounded deadline."""
+        if self.publication_probes is not None:self.publication_probes.invalidate()
         states=list(self.running.values())
         for state in states:
             if state.process.poll() is None:
@@ -313,13 +416,35 @@ class Supervisor:
                 raise RuntimeError('recording process did not stop') from exc
         self.running.clear()
 
+    def close(self):
+        if self.publication_probes is not None:self.publication_probes.close()
+
     @contextlib.contextmanager
     def shared_archive_lock(self):
         if self.archive_lock is None:
             yield
             return
-        fd=os.open(self.archive_lock,os.O_CREAT|os.O_RDWR|getattr(os,'O_NOFOLLOW',0),0o600)
-        try:
-            fcntl.flock(fd,fcntl.LOCK_SH|fcntl.LOCK_NB)
+        # Treat permissions/I/O errors opening or locking the coordination
+        # files as real publication faults, not temporary lock contention.
+        with contextlib.ExitStack() as locks:
+            try:
+                fd=os.open(self.archive_lock,os.O_CREAT|os.O_RDWR|getattr(os,'O_NOFOLLOW',0),0o600)
+                locks.callback(os.close,fd)
+                gate=os.open(publication_gate(self.archive_lock),os.O_CREAT|os.O_RDWR|getattr(os,'O_NOFOLLOW',0),0o600)
+                try:
+                    deadline=time.monotonic()+PUBLICATION_LOCK_WAIT_SECONDS
+                    try:fcntl.flock(gate,fcntl.LOCK_SH|fcntl.LOCK_NB)
+                    except BlockingIOError as error:raise ArchivePublicationBusy() from error
+                    # Give the current deletion a bounded chance to finish.
+                    # No new rotation can acquire the exclusive archive lock
+                    # while the publisher holds the intent gate.
+                    while True:
+                        try:fcntl.flock(fd,fcntl.LOCK_SH|fcntl.LOCK_NB);break
+                        except BlockingIOError as error:
+                            remaining=deadline-time.monotonic()
+                            if remaining<=0:raise ArchivePublicationBusy() from error
+                            time.sleep(min(0.02,remaining))
+                finally:os.close(gate)
+            except ArchivePublicationBusy:raise
+            except OSError as error:raise ArchiveLockUnavailable(str(error)) from error
             yield
-        finally:os.close(fd)

@@ -1,6 +1,8 @@
 """Retention policy for recordings, independent of the web application."""
 from __future__ import annotations
 import datetime as dt
+import errno
+import logging
 import os
 import re
 import stat
@@ -61,7 +63,7 @@ def recording_info(root: Path, path: Path, *, strict: bool = False) -> Recording
     except (ValueError, AttributeError):
         return None
 
-def iter_recordings(root: Path, min_age_seconds: int = 900, now: float | None = None, *, dates: set[dt.date] | None = None, timezone_name: str = 'Europe/Warsaw', camera: str | None = None):
+def iter_recordings(root: Path, min_age_seconds: int = 900, now: float | None = None, *, dates: set[dt.date] | None = None, timezone_name: str = 'Europe/Warsaw', camera: str | None = None, on_invalid=None):
     import time
     now = time.time() if now is None else now
     if dates is not None and (not dates or any(not isinstance(day,dt.date) for day in dates)):
@@ -82,6 +84,7 @@ def iter_recordings(root: Path, min_age_seconds: int = 900, now: float | None = 
             except ValueError:return False
         return True
     def failed(exc):
+        if isinstance(exc,FileNotFoundError):return
         raise RuntimeError('archive traversal failed') from exc
     # Ignoring a failed directory could cause a newer recording to be deleted
     # while older recordings in the unreadable part of the archive are missed.
@@ -100,23 +103,30 @@ def iter_recordings(root: Path, min_age_seconds: int = 900, now: float | None = 
                 try:fd_mount.require_same(root_mount,child_fd)
                 finally:os.close(child_fd)
                 safe_dirs.append(d)
-            except fd_mount.MountBoundary:
+            except (fd_mount.MountBoundary,FileNotFoundError):
                 continue
             except OSError as exc:
                 raise RuntimeError('archive directory could not be inspected') from exc
         dirs[:] = safe_dirs
         if len(Path(current).relative_to(root).parts)!=4:continue
         for name in files:
-            if not VIDEO.fullmatch(name):continue
+            if not name.lower().endswith('.mp4'):continue
             p = Path(current) / name
             try:
-                if now - p.lstat().st_mtime < min_age_seconds:
+                info=p.lstat()
+                if now - info.st_mtime < min_age_seconds:
                     continue
             except FileNotFoundError:continue
             except OSError as exc:raise RuntimeError('archive file could not be inspected') from exc
             rec = recording_info(root, p,strict=True)
             if rec and rec.device == root_device and now-rec.mtime_ns/1_000_000_000>=min_age_seconds:
                 yield rec
+            elif on_invalid is not None:
+                # A noncanonical old MP4 is not evidence that metadata may be
+                # removed. Count it as incomplete, unless it vanished meanwhile.
+                try:p.lstat()
+                except FileNotFoundError:continue
+                on_invalid(p)
 
 def list_recordings(root: Path, min_age_seconds: int = 900, now: float | None = None, *, dates: set[dt.date] | None = None, timezone_name: str = 'Europe/Warsaw') -> list[Recording]:
     result=iter_recordings(root,min_age_seconds,now,dates=dates,timezone_name=timezone_name)
@@ -210,3 +220,110 @@ def unlink_confined(root: Path, candidate: Path, *, expected_device: int, expect
     finally:
         for fd in reversed(descriptors):
             os.close(fd)
+
+
+def prune_empty_parents(root: Path, directory: Path, *, mount_guard=lambda:True) -> int:
+    """Remove only canonical date directories, never a camera or archive root.
+
+    Call while holding the exclusive archive lock. Directory descriptors and
+    rmdir (not recursive deletion) protect against symlinks, nested mounts,
+    and files concurrently created by a noncooperating writer.
+    """
+    try:
+        rel=directory.relative_to(root)
+    except ValueError:return 0
+    parts=rel.parts
+    if not 2<=len(parts)<=4 or not CAMERA.fullmatch(parts[0]):return 0
+    if any(not re.fullmatch(r'\d{4}' if i==1 else r'\d{2}',p) for i,p in enumerate(parts[1:],1)):return 0
+    try:dt.date(int(parts[1]),int(parts[2]) if len(parts)>2 else 1,int(parts[3]) if len(parts)>3 else 1)
+    except ValueError:return 0
+    flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
+    fds=[];removed=0
+    try:
+        if not mount_guard():return 0
+        fds.append(os.open(root,flags));identity=fd_mount.identity(fds[0])
+        for part in parts:
+            fds.append(os.open(part,flags,dir_fd=fds[-1]));fd_mount.require_same(identity,fds[-1])
+        for i in range(len(parts)-1,0,-1):
+            if not mount_guard():break
+            opened=os.fstat(fds[i+1]);current=os.stat(parts[i],dir_fd=fds[i],follow_symlinks=False)
+            if not stat.S_ISDIR(current.st_mode) or (opened.st_dev,opened.st_ino)!=(current.st_dev,current.st_ino):break
+            os.rmdir(parts[i],dir_fd=fds[i]);removed+=1
+    except (fd_mount.MountBoundary,fd_mount.MountUnavailable):pass
+    except OSError as exc:
+        if exc.errno not in (errno.ENOENT,errno.ENOTEMPTY,errno.EEXIST,errno.ENOTDIR,errno.ELOOP,errno.EBUSY):
+            logging.warning('Archive empty directory cleanup deferred: %s',type(exc).__name__)
+    finally:
+        for fd in reversed(fds):os.close(fd)
+    return removed
+
+
+def archive_directories(root: Path, *, camera=None, dates=None):
+    """Snapshot canonical directory names only; never enumerate MP4 files.
+
+    Returns day units and leaf year/month folders for periodic empty cleanup.
+    Each directory is opened relative to its verified parent, with no symlinks.
+    """
+    flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
+    days=[];empty=[]
+    fd=os.open(root,flags)
+    try:
+        identity=fd_mount.identity(fd)
+        def visit(parent,parts):
+            children=0
+            with os.scandir(parent) as entries:
+                for entry in entries:
+                    name=entry.name;depth=len(parts)
+                    if depth==0:
+                        if not CAMERA.fullmatch(name) or (camera is not None and name!=camera):continue
+                    elif not re.fullmatch(r'\d{4}' if depth==1 else r'\d{2}',name):continue
+                    child=(*parts,name)
+                    if depth:
+                        try:day=dt.date(int(child[1]),int(child[2]) if depth>=2 else 1,int(child[3]) if depth>=3 else 1)
+                        except ValueError:continue
+                        if dates is not None and not any(d.year==day.year and (depth<2 or d.month==day.month) and (depth<3 or d.day==day.day) for d in dates):continue
+                    try:
+                        child_fd=os.open(name,flags,dir_fd=parent)
+                    except OSError as exc:
+                        if exc.errno in (errno.ENOENT,errno.ENOTDIR,errno.ELOOP):continue
+                        raise
+                    try:
+                        try:fd_mount.require_same(identity,child_fd)
+                        except fd_mount.MountBoundary:continue
+                        children+=1
+                        if depth==3:days.append((child[0],day.isoformat()))
+                        else:visit(child_fd,child)
+                    finally:os.close(child_fd)
+            if 2<=len(parts)<=3 and not children:empty.append('/'.join(parts))
+        visit(fd,())
+    finally:os.close(fd)
+    # Oldest date first, one day per camera before another historical day.
+    return sorted(days,key=lambda x:(x[1],x[0])),sorted(empty)
+
+
+def physical_candidates(root: Path, *, timezone_name='Europe/Warsaw', now=None):
+    """Stream oldest physical candidates without trusting index completeness.
+
+    Directory names partition the archive by local date. An ISO UTC offset
+    has magnitude below 24 h; therefore a file in an unscanned date D cannot
+    precede D-1 00:00 UTC. Keep only the overlapping day window in the heap,
+    with the same DST and tie-break policy as list_recordings. Unknown times
+    are yielded last and are never eligible for destructive rotation.
+    """
+    import heapq
+    import time
+    now=time.time() if now is None else now
+    zone=ZoneInfo(timezone_name)
+    units,_=archive_directories(root)
+    days=sorted({dt.date.fromisoformat(day) for _,day in units})
+    heap=[]
+    unknown=dt.datetime.max.replace(tzinfo=dt.timezone.utc)
+    for day in days:
+        start=dt.datetime.combine(day,dt.time.min,tzinfo=dt.timezone.utc)
+        lower=start-dt.timedelta(days=1) if day>dt.date.min else start
+        while heap and heap[0][0]<lower:
+            yield heapq.heappop(heap)[2]
+        for rec in iter_recordings(root,now=now,dates={day},timezone_name=timezone_name):
+            times=(rec.utc_timestamp,) if rec.utc_timestamp is not None else utc_candidates(rec.timestamp,zone)
+            heapq.heappush(heap,(times[-1] if times else unknown,str(rec.path),rec))
+    while heap:yield heapq.heappop(heap)[2]

@@ -3,16 +3,46 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import os
+import time
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 from .files import open_confined,try_exclusive
-from .rotation import list_recordings,unlink_confined
+from .rotation import list_recordings,unlink_confined,prune_empty_parents
 from .storage import MountIdentity,DirectoryIdentity,matches,space_for
 from .timeline import utc_candidates
 from zoneinfo import ZoneInfo
 
 class RetentionBusy(RuntimeError):pass
+
+ROTATION_INTERVAL = 15
+
+
+def rotation_step(minimum: int, buffer: int) -> int:
+    """Use a fraction of both configured reserves; no fixed byte/file cap."""
+    if minimum<0 or buffer<0:raise ValueError('invalid space threshold')
+    if not buffer:return 0
+    return max(1,min(minimum or buffer,buffer)//10)
+
+
+def rotation_trigger(minimum: int, buffer: int) -> int:
+    return minimum+buffer-rotation_step(minimum,buffer)
+
+
+def cycle_target(before: int, minimum: int, buffer: int, emergency: int) -> int:
+    """Recover a reserve-sized increment, or restore minimum without delay.
+
+    Emergency recovery keeps its original full target. A zero buffer means
+    recovery exactly to the configured minimum, not a zero-size batch.
+    """
+    target=minimum+buffer
+    if before<emergency:return target
+    goal=min(target,max(minimum,before+rotation_step(minimum,buffer)))
+    # Finish the reserve when this pass would leave us above the trigger.
+    # Otherwise the next idle check would intentionally skip the remainder.
+    return target if goal>=rotation_trigger(minimum,buffer) else goal
+
 
 @dataclass(frozen=True)
 class RetentionResult:
@@ -25,6 +55,8 @@ class RetentionResult:
     protected_bytes: int = 0
     unknown_time_count: int = 0
     unknown_time_bytes: int = 0
+    limited: bool = False
+    deferred: bool = False
 
 @contextlib.contextmanager
 def exclusive_worker_lock(lock_file: Path):
@@ -35,6 +67,17 @@ def exclusive_worker_lock(lock_file: Path):
         except BlockingIOError:raise RetentionBusy('another retention worker is running')
         yield
     finally:os.close(fd)
+
+def publication_gate(lock_file: Path) -> Path:
+    return lock_file.with_name(lock_file.name+'.publication-waiter')
+
+@contextlib.contextmanager
+def rotation_archive_lock(lock_file: Path):
+    """Yield to a publisher waiting for the global lock; keep the gate brief."""
+    with contextlib.ExitStack() as locks:
+        with exclusive_worker_lock(publication_gate(lock_file)):
+            locks.enter_context(exclusive_worker_lock(lock_file))
+        yield
 
 @contextlib.contextmanager
 def shared_archive_lock(lock_file: Path):
@@ -64,6 +107,24 @@ def index_write_guard(lock_file: Path):
 
 
 @contextlib.contextmanager
+def wait_index_write_guard(lock_file: Path, *, should_stop=lambda:False, timeout=20.0,
+                           monotonic=time.monotonic, sleep=time.sleep):
+    """Retry only acquisition. Never replay a transaction of unknown outcome."""
+    deadline=monotonic()+timeout
+    delay=0.05
+    with contextlib.ExitStack() as stack:
+        while True:
+            if should_stop():raise RetentionBusy('index wait cancelled')
+            try:
+                stack.enter_context(index_write_guard(lock_file))
+                break
+            except RetentionBusy:
+                remaining=deadline-monotonic()
+                if remaining<=0:raise
+                sleep(min(delay,remaining));delay=min(0.5,delay*2)
+        yield
+
+@contextlib.contextmanager
 def metadata_reconcile_guard(lock_file: Path):
     with shared_archive_lock(lock_file),index_mutation_lock(lock_file,reconciliation=True):yield
 
@@ -71,7 +132,11 @@ def run(root: Path, identity: MountIdentity | DirectoryIdentity, *, minimum: int
         protected: Callable[[str], bool], active: Callable[[Path], bool], preview: bool = True,
         free: Callable[[Path],int] | None = None, mount_guard: Callable[[],bool] | None = None,
         on_remove: Callable[[str],None] | None = None, timezone_name: str = 'Europe/Warsaw',
-        verified_index: Callable[[str,os.stat_result],bool] | None = None) -> RetentionResult:
+        verified_index: Callable[[str,os.stat_result],bool] | None = None,
+        cycle_goal: Callable[[int],int] | None = None,
+        candidates: Callable[[],object] | None = None,
+        before_remove: Callable[[str],None] | None = None,
+        stop_at_unindexed_above: int | None = None) -> RetentionResult:
     """Remove oldest completed recordings, failing closed on uncertain conditions.
 
     active must detect any process holding a file open and raise on uncertainty.
@@ -90,11 +155,15 @@ def run(root: Path, identity: MountIdentity | DirectoryIdentity, *, minimum: int
     with exclusive_worker_lock(worker_lock):
         if not matches(root,identity) or not mount_guard():raise RuntimeError('archive identity changed')
         before=free(root);remaining=before;selected=[];protected_count=0;protected_bytes=0;unknown_time_count=0;unknown_time_bytes=0
+        limited=False;deferred=False;unindexed_seen=False
         needs_rotation=before<minimum
+        goal=target if preview or cycle_goal is None else cycle_goal(before)
+        if not 0<=goal<=target:raise ValueError('invalid cycle goal')
         if not needs_rotation and not preview:
             if not matches(root,identity) or not mount_guard():raise RuntimeError('archive identity changed')
             return RetentionResult(before,before,(),preview,True)
-        for index,recording in enumerate(list_recordings(root,timezone_name=timezone_name)):
+        source = candidates() if candidates is not None and not preview else list_recordings(root,timezone_name=timezone_name)
+        for index,recording in enumerate(source):
             # A preview inspects the complete archive but does not delete; avoid
             # spawning a mount probe for every file. Actual deletion still
             # rechecks immediately before every unlink below.
@@ -109,12 +178,6 @@ def run(root: Path, identity: MountIdentity | DirectoryIdentity, *, minimum: int
             # even after the target is reached or rotation is not necessary.
             if not needs_rotation or remaining>=target:continue
             with contextlib.ExitStack() as locks:
-                if not preview:
-                    try:locks.enter_context(exclusive_worker_lock(lock_file))
-                    except RetentionBusy:
-                        # Give publication, indexing and protection requests priority.
-                        # Resume on the next periodic pass, without skipping ahead.
-                        break
                 fd=None
                 try:
                     # The authenticated activity RPC excludes this caller's PID.
@@ -124,16 +187,36 @@ def run(root: Path, identity: MountIdentity | DirectoryIdentity, *, minimum: int
                     snapshot=(recording.device,recording.inode,recording.size,recording.mtime_ns,recording.ctime_ns)
                     def current(info):return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
                     if current(info)!=snapshot:continue
-                    if not try_exclusive(fd) or active(recording.path) or protected(relative):continue
-                    if verified_index is not None and not verified_index(relative,info):continue
+                    if not try_exclusive(fd):continue
+                    # Never scan /proc or take the global lock for an unindexed
+                    # file. The per-file lock is nonblocking; revalidate after
+                    # acquiring the global lock before deleting anything.
+                    if verified_index is not None and not verified_index(relative,info):
+                        if not preview and not unindexed_seen:
+                            logging.warning('Rotation encountered oldest unindexed recording: %s',relative)
+                            unindexed_seen=True
+                        if stop_at_unindexed_above is not None and remaining>=stop_at_unindexed_above and not preview:
+                            deferred=True;break
+                        continue
+                    if not preview:
+                        try:locks.enter_context(rotation_archive_lock(lock_file))
+                        except RetentionBusy:deferred=True;break
+                    if active(recording.path) or protected(relative):continue
+                    if not preview and verified_index is not None and not verified_index(relative,info):
+                        if stop_at_unindexed_above is not None and remaining>=stop_at_unindexed_above:deferred=True;break
+                        continue
                     if not matches(root,identity) or not mount_guard():raise RuntimeError('archive identity changed')
                     if current(os.fstat(fd))!=snapshot:continue
                     if not preview:
+                        if before_remove:before_remove(relative)
                         unlink_confined(root,recording.path,expected_device=info.st_dev,expected_inode=info.st_ino,
                                         expected_metadata=(info.st_size,info.st_mtime_ns,info.st_ctime_ns))
                         # An unlinked inode releases its blocks only after its last
                         # handle closes. Measure capacity after closing ours.
                         os.close(fd);fd=None
+                        # Publication uses the shared archive lock; we hold exclusive.
+                        # Failure to clean a directory never rolls back the unlink.
+                        prune_empty_parents(root,recording.path.parent,mount_guard=mount_guard)
                         if on_remove:on_remove(relative)
                         remaining=free(root)
                     else:
@@ -141,10 +224,20 @@ def run(root: Path, identity: MountIdentity | DirectoryIdentity, *, minimum: int
                         estimate=min(info.st_size,blocks*512) if type(blocks) is int and blocks>=0 else info.st_size
                         remaining+=estimate
                     selected.append(relative)
-                    if remaining>=target and not preview:break
+                    if not preview:
+                        if remaining>=target:break
+                        if cycle_goal is not None:
+                            # Concurrent writes can push us back below minimum
+                            # or the emergency cutoff. Raise, never lower, the
+                            # goal in that case; do not extend routine batches
+                            # just because a deletion freed extra bytes.
+                            if remaining<before:
+                                goal=max(goal,cycle_goal(remaining))
+                            if remaining>=goal:
+                                limited=True;break
                 except FileNotFoundError:
                     continue
                 finally:
                     if fd is not None:os.close(fd)
         if not matches(root,identity) or not mount_guard():raise RuntimeError('archive identity changed')
-        return RetentionResult(before,remaining,tuple(selected),preview,not needs_rotation or remaining>=target,protected_count,protected_bytes,unknown_time_count,unknown_time_bytes)
+        return RetentionResult(before,remaining,tuple(selected),preview,not needs_rotation or remaining>=target,protected_count,protected_bytes,unknown_time_count,unknown_time_bytes,limited,deferred)

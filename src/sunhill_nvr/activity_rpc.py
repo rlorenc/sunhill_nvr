@@ -1,6 +1,8 @@
 """Length-bounded local Unix RPC for the read-only privileged activity helper."""
 from __future__ import annotations
 import json
+import logging
+import time
 import os
 import socket
 import stat
@@ -8,8 +10,25 @@ import struct
 from pathlib import Path
 from .activity_helper import handle
 from .proc_scan import snapshot
+from . import fd_mount
 
 MAX_REQUEST=16*1024
+
+class ActivityUnavailable(RuntimeError):
+    """Activity could not be established; never treat as closed."""
+
+class ActivityPathUnavailable(ActivityUnavailable):
+    """A path failed validation; a batch can be retried individually."""
+
+_last_warning={}
+
+def warn_failure(error):
+    kind=type(error).__name__
+    now=time.monotonic()
+    if now-_last_warning.get(kind,float('-inf'))>=60:
+        _last_warning[kind]=now
+        logging.warning('Activity check failed: %s: %s',kind,error)
+
 
 def peer_uid(connection) -> int:
     if not hasattr(socket,'SO_PEERCRED'):raise RuntimeError('SO_PEERCRED unavailable')
@@ -48,7 +67,11 @@ def handle_connection(connection, *, allowed_uid: int, archive: Path, staging: P
         pid=peer_pid(connection)
         result=handle(read_message(connection),peer_uid=uid,allowed_uid=allowed_uid,archive=archive,staging=staging,exports=exports,scan=lambda:snapshot(ignore={pid}))
         message={'ok':True,**result}
-    except Exception:
+    except (OSError,ValueError,fd_mount.MountBoundary,fd_mount.MountUnavailable) as error:
+        warn_failure(error)
+        message={'ok':False,'error':'file activity check unavailable','error_code':'path'}
+    except Exception as error:
+        warn_failure(error)
         message={'ok':False,'error':'file activity check unavailable'}
     connection.sendall(json.dumps(message,separators=(',',':')).encode()+b'\n')
 
@@ -78,9 +101,14 @@ def serve(socket_path: Path, *, allowed_uid: int, socket_gid: int, archive: Path
 def query(socket_path: Path, scope: str, paths: list[str], *, timeout: int = 15) -> list[bool]:
     raw=json.dumps({'scope':scope,'paths':paths},separators=(',',':')).encode()+b'\n'
     if len(raw)>MAX_REQUEST:raise ValueError('request too large')
-    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as connection:
-        connection.settimeout(timeout);connection.connect(str(socket_path));connection.sendall(raw)
-        response=read_message(connection)
+    try:
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as connection:
+            connection.settimeout(timeout);connection.connect(str(socket_path));connection.sendall(raw)
+            response=read_message(connection)
+    except (OSError,ValueError) as error:
+        raise ActivityUnavailable(f'file activity check unavailable: {type(error).__name__}') from error
+    if response.get('ok') is False and response.get('error_code')=='path':
+        raise ActivityPathUnavailable('file activity check unavailable: path validation failed')
     if response.get('ok') is not True or not isinstance(response.get('active'),list) or len(response['active'])!=len(paths) or any(type(x) is not bool for x in response['active']):
-        raise RuntimeError('file activity check unavailable')
+        raise ActivityUnavailable('file activity check unavailable: invalid or unsuccessful response')
     return response['active']

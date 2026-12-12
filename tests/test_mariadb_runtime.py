@@ -37,13 +37,18 @@ class FakeCursor:
             if 'sunhill_runtime_locks' in query:self.rows=[tuple(params)]
             elif 'SELECT 1 FROM' in query:self.rows=self.raw.exists[:]
             else:self.rows=[(Decimal('9007199254740993'),)]
+    def executemany(self,query,params):
+        self.raw.batches.append((query,list(params)))
+        if self.raw.error is not None:
+            error,self.raw.error=self.raw.error,None
+            raise error
     def fetchone(self):return self.rows.pop(0) if self.rows else None
     def fetchall(self):rows,self.rows=self.rows,[];return rows
     def close(self):self.closed=True
 
 
 class FakeRaw:
-    def __init__(self):self.actions=[];self.queries=[];self.error=None;self.exists=[];self.cursors=[]
+    def __init__(self):self.actions=[];self.queries=[];self.batches=[];self.error=None;self.exists=[];self.cursors=[]
     def cursor(self, **kw):
         c=FakeCursor(self);self.cursors.append(c);return c
     def begin(self):self.actions.append('begin')
@@ -114,6 +119,22 @@ class OfflineTests(unittest.TestCase):
         self.assertIn('ON DUPLICATE KEY UPDATE',statement)
         self.assertIn('changed_at>VALUES(`changed_at`)+30',statement)
         self.assertLess(statement.index('changed_at=CASE'),statement.index('`state`=VALUES'))
+    def test_bulk_preserves_order_and_uses_bounded_compatible_groups(self):
+        query='INSERT INTO x VALUES (?,?)'
+        rows=[(i,'same') for i in range(130)]+[(None,'null'),(2**40,'wide'),(3,'a'),(4,'b')]
+        with self.db:self.db.executemany(query,iter(rows))
+        self.assertEqual([len(batch) for _,batch in self.raw.batches],[64,64,2,2])
+        self.assertEqual([r for _,batch in self.raw.batches for r in batch],rows[:130]+rows[-2:])
+        self.assertEqual(self.raw.queries,[(query,rows[130]),(query,rows[131])])
+        self.assertEqual(self.raw.actions,['begin','commit'])
+    def test_bulk_timeout_not_replayed(self):
+        self.raw.error=FakeServerError(1205)
+        with self.assertRaises(FakeServerError):
+            with self.db:self.db.executemany('DELETE FROM x WHERE id=?',[(1,),(2,)])
+        self.assertEqual(len(self.raw.batches),1)
+        self.assertFalse(self.raw.queries)
+        self.assertEqual(self.raw.actions,['begin','rollback'])
+        with self.assertRaises(rt.ConnectionUnusable):self.db.execute('SELECT 1')
     def test_thread_affinity(self):
         with ThreadPoolExecutor(1) as pool:
             with self.assertRaises(RuntimeError):pool.submit(self.db.execute,'SELECT 1').result()
@@ -146,6 +167,14 @@ class RealRuntimeTests(unittest.TestCase):
             def connection(_=None):return rt.connect(**options,lock_wait_seconds=2)
             config=SimpleNamespace(database=source,mariadb=target,archive=root,archive_lock=base/'lock',minimum_free=0,free_buffer=0)
             with contextlib.closing(connection()) as db:
+                # Actual connector bulk insertion/update/delete, including
+                # incompatible parameter masks and large integer fallback.
+                with db:
+                    db.executemany('INSERT INTO system_settings(`key`,value) VALUES(?,?)',[(f'bulk_test_{i}',str(i)) for i in range(70)])
+                    db.executemany('UPDATE system_settings SET value=? WHERE `key`=?',[('updated','bulk_test_0'),('updated','bulk_test_1')])
+                    db.executemany('DELETE FROM system_settings WHERE `key`=?',[('bulk_test_68',),('bulk_test_69',)])
+                self.assertEqual(db.execute("SELECT count(*) FROM system_settings WHERE LEFT(`key`,10)='bulk_test_'").fetchone()[0],68)
+                self.assertEqual(db.execute("SELECT count(*) FROM system_settings WHERE LEFT(`key`,10)='bulk_test_' AND value='updated'").fetchone()[0],2)
                 # Actual InnoDB matched-row semantics and per-domain isolation.
                 with db:
                     self.assertEqual(db.execute("UPDATE cameras SET enabled=1 WHERE id=1").rowcount,1)
@@ -255,3 +284,23 @@ class RealRuntimeTests(unittest.TestCase):
                 archive.refresh(db,root,'UTC',inspect_duration=lambda _:60,is_open=lambda _:False,mount_check=lambda:True)
                 self.assertIsNone(db.execute('SELECT id FROM recordings WHERE id=?',(rid,)).fetchone())
                 self.assertGreaterEqual(db.execute('SELECT highwater FROM archive_recording_sequence WHERE id=1').fetchone()[0],rid)
+
+                # Multi-file rebuild and unchanged fast path on the real server.
+                import threading as _threading
+                barrier=_threading.Barrier(2)
+                paths=[]
+                for offset in (120,240):
+                    stamp=start-timedelta(seconds=offset)
+                    file=root/'cam'/stamp.strftime('%Y/%m/%d')/stamp.strftime('%Y%m%dT%H%M%S+0000.mp4')
+                    file.parent.mkdir(parents=True,exist_ok=True);file.write_bytes(b'new-video');paths.append(file)
+                def inspect(_):barrier.wait(5);return 60
+                result=archive.refresh(db,root,'UTC',inspect_duration=inspect,is_open=lambda _:False,mount_check=lambda:True,min_age_seconds=0,probe_workers=2)
+                self.assertEqual((result.accepted,result.failed),(2,0))
+                before=db.execute('SELECT id,relative_path FROM recordings ORDER BY id').fetchall()
+                self.assertEqual(len(before),2)
+                self.assertGreater(before[0][0],rid)
+                self.assertEqual(db.execute('SELECT highwater FROM archive_recording_sequence WHERE id=1').fetchone()[0],before[-1][0])
+                result=archive.refresh(db,root,'UTC',inspect_duration=lambda _:self.fail('unchanged file probed'),is_open=lambda _:False,mount_check=lambda:True,min_age_seconds=0,probe_workers=2)
+                self.assertEqual((result.accepted,result.unchanged,result.failed),(2,2,0))
+                self.assertEqual(db.execute('SELECT id,relative_path FROM recordings ORDER BY id').fetchall(),before)
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM recording_identity').fetchone()[0],2)

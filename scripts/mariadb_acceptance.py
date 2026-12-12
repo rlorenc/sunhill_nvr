@@ -32,7 +32,11 @@ MANDATORY=('test_fresh_schema_setup_and_snapshot_roundtrip','test_native_archive
            'test_real_ha_http_delivery_retry_and_incoming_event_api',
            'test_corrupt_native_snapshot_rolls_back_all_rows',
            'test_concurrent_fault_reports_queue_only_one_transition',
-           'test_http_retry_and_redirect_does_not_forward_token')
+           'test_publication_contention_enqueues_only_sustained_failure_and_recovery',
+           'test_http_retry_and_redirect_does_not_forward_token',
+           'test_native_indexed_rotation_and_durable_metadata_retry',
+           'test_native_range_cleanup_preserves_overlapping_recording_and_ha',
+           'test_native_index_checkpoint_survives_reconnect_and_busy_camera')
 
 
 def require_isolated():

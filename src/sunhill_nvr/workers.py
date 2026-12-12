@@ -122,9 +122,8 @@ def ensure_camera_directories(db,root: Path,guard) -> None:
 def remove_empty_recording(config,db,path,observed,*,guard,active,now):
     """Remove only an old, unprotected, repeatedly verified zero-byte MP4.
 
-    Activity is checked again before opening our own descriptor (the helper
-    detects all open handles, including our own). External writers must not
-    reopen old archive files without coordination, as with normal retention.
+    Keep the per-file lock and repeat the activity/protection checks under the
+    archive lock. Do not start a DB write transaction while waiting for /proc.
     """
     from .rotation import recording_info,unlink_confined
     if observed.st_size!=0 or now-observed.st_mtime<86400 or now-observed.st_ctime<300:
@@ -133,24 +132,27 @@ def remove_empty_recording(config,db,path,observed,*,guard,active,now):
     if recording_info(config.archive,path) is None:return False
     def signature(info):
         return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns,info.st_nlink)
+    fd=None
     try:
-        with retention.exclusive_worker_lock(config.archive_lock):
+        if protection.is_protected(db,relative):return False
+        fd,info=open_confined(config.archive,relative,expected_size=0)
+        if signature(info)!=signature(observed) or not try_exclusive(fd):return False
+        with retention.rotation_archive_lock(config.archive_lock):
             if not rotation_permitted() or not guard():return False
+            if active(path):return False
             with db:
                 sql.begin_write(db,'archive')
-                if protection.is_protected(db,relative) or active(path):return False
-                fd,info=open_confined(config.archive,relative,expected_size=0)
-                try:
-                    if signature(info)!=signature(observed) or not try_exclusive(fd):return False
-                    if not rotation_permitted() or not guard() or signature(os.fstat(fd))!=signature(observed):return False
-                    unlink_confined(config.archive,path,expected_device=info.st_dev,expected_inode=info.st_ino,
-                                     expected_metadata=(0,info.st_mtime_ns,info.st_ctime_ns))
-                    db.execute('DELETE FROM recording_identity WHERE relative_path=?',(relative,))
-                    db.execute('DELETE FROM recording_stream_info WHERE relative_path=?',(relative,))
-                    db.execute('DELETE FROM recordings WHERE relative_path=?',(relative,))
-                    return True
-                finally:os.close(fd)
+                if protection.is_protected(db,relative):return False
+                if not rotation_permitted() or not guard() or signature(os.fstat(fd))!=signature(observed):return False
+                unlink_confined(config.archive,path,expected_device=info.st_dev,expected_inode=info.st_ino,
+                                 expected_metadata=(0,info.st_mtime_ns,info.st_ctime_ns))
+                db.execute('DELETE FROM recording_identity WHERE relative_path=?',(relative,))
+                db.execute('DELETE FROM recording_stream_info WHERE relative_path=?',(relative,))
+                db.execute('DELETE FROM recordings WHERE relative_path=?',(relative,))
+                return True
     except (retention.RetentionBusy,FileNotFoundError):return False
+    finally:
+        if fd is not None:os.close(fd)
 
 
 def index_once(config,db, *, full: bool=True, now: float | None=None, camera=None, dates=None, should_stop=lambda:False, progress=None) -> archive.ScanReport:
@@ -161,7 +163,8 @@ def index_once(config,db, *, full: bool=True, now: float | None=None, camera=Non
     now=time.time() if now is None else now
     today=datetime.fromtimestamp(now,ZoneInfo(config.timezone)).date()
     if not full and dates is None:dates={today+timedelta(days=offset) for offset in (-2,-1,0,1)}
-    probed={};verified_streams={}
+    import threading
+    probed={};verified_streams={};probe_lock=threading.Lock()
     def duration(file):
         # Pass the verified descriptor to FFprobe rather than reopening a
         # mutable path. Reject symlinks, nested mounts and concurrent rotation.
@@ -176,27 +179,26 @@ def index_once(config,db, *, full: bool=True, now: float | None=None, camera=Non
         finally:os.close(fd)
         streams=info.get('streams')
         if isinstance(streams,list) and all(isinstance(item,dict) for item in streams):
-            probed[file]=any(item.get('codec_type')=='audio' for item in streams)
+            with probe_lock:probed[file]=any(item.get('codec_type')=='audio' for item in streams)
         return info
     def verified(file,info):
         verified_streams[str(file.relative_to(config.archive))]=probed.pop(file,None)
     def persist_streams(connection):
         connection.executemany('DELETE FROM recording_stream_info WHERE relative_path=?',
                                ((name,) for name,has_audio in verified_streams.items() if has_audio is None))
-        for name,has_audio in verified_streams.items():
-            if has_audio is not None:sql.upsert(connection,'recording_stream_info',('relative_path','has_audio'),('relative_path',),('has_audio',),(name,int(has_audio)))
+        connection.executemany('INSERT INTO recording_stream_info(relative_path,has_audio) VALUES(?,?) ON DUPLICATE KEY UPDATE has_audio=VALUES(has_audio)',
+                               ((name,int(has_audio)) for name,has_audio in verified_streams.items() if has_audio is not None))
         verified_streams.clear();probed.clear()
     active=detector(config,'archive')
     report=archive.refresh(db,config.archive,config.timezone,inspect_duration=duration,
                            is_open=active,is_open_batch=getattr(active,'batch',None),mount_check=guard,min_age_seconds=30,now=now,dates=dates,on_verified=verified,on_persist=persist_streams,
-                           commit_guard=lambda:retention.index_write_guard(config.archive_lock),camera=camera,should_stop=should_stop,progress=progress,
-                           remove_empty=lambda path,info:remove_empty_recording(config,db,path,info,guard=guard,active=active,now=now))
+                           commit_guard=lambda:retention.wait_index_write_guard(config.archive_lock,should_stop=should_stop),camera=camera,should_stop=should_stop,progress=progress,
+                           remove_empty=lambda path,info:remove_empty_recording(config,db,path,info,guard=guard,active=active,now=now),probe_workers=2)
     if report.interrupted:return report
     if full and camera is None and dates is None and not (report.failed or report.skipped or report.empty_deferred):
         from . import metadata_retention
         try:
-            with retention.metadata_reconcile_guard(config.archive_lock):
-                metadata_retention.reconcile(db,guard=guard,complete=True,now=now)
+            metadata_retention.reconcile_by_camera(db,guard=guard,lock=lambda:retention.metadata_reconcile_guard(config.archive_lock),complete=True,now=now,should_stop=should_stop)
         except (retention.RetentionBusy,RuntimeError,*database.DB_ERRORS) as exc:
             logging.warning('AI archive reconciliation deferred: %s',type(exc).__name__)
     observations={}
@@ -209,8 +211,50 @@ def index_once(config,db, *, full: bool=True, now: float | None=None, camera=Non
     except (*database.DB_ERRORS,ValueError) as error:logging.error('Sunhill audio health error: %s',type(error).__name__)
     return report
 
+def index_coverage_ready(db,config,marker):
+    from .rotation_metadata import storage_token
+    row=db.execute("SELECT value FROM system_settings WHERE `key`=?", ("archive_coverage_3_0_9",)).fetchone()
+    try:return bool(row and json.loads(row[0])==storage_token(config.archive,marker))
+    except (TypeError,ValueError):return False
+
+
+def mark_index_coverage(db,config,*,ready):
+    from .rotation_metadata import storage_token
+    with db:
+        sql.settings_set(db,'archive_coverage_3_0_9',json.dumps(storage_token(config.archive,identify(config.archive)) if ready else None))
+
+
+def cleanup_archive_directory(config,db,relative):
+    from .rotation import prune_empty_parents
+    guard=storage_guard(db,config.archive)
+    try:
+        with retention.rotation_archive_lock(config.archive_lock):
+            if rotation_permitted() and guard():
+                return prune_empty_parents(config.archive,config.archive/relative,mount_guard=guard)
+    except retention.RetentionBusy:pass
+    return 0
+
+
+def finalize_full_index(config,db,*,should_stop):
+    """Reconcile absent indexed paths only after all day units completed.
+
+    No MP4 probing or full filesystem traversal a second time. Revalidate
+    absence under the archive guard, and keep metadata until coverage exists.
+    """
+    guard=storage_guard(db,config.archive)
+    removed=archive.prune_missing(db,config.archive,mount_check=guard,
+        commit_guard=lambda:retention.wait_index_write_guard(config.archive_lock,should_stop=should_stop),should_stop=should_stop)
+    if should_stop():return removed
+    from . import metadata_retention
+    metadata_retention.reconcile_by_camera(db,guard=guard,lock=lambda:retention.metadata_reconcile_guard(config.archive_lock),complete=True,should_stop=should_stop)
+    if not should_stop():
+        if not guard():raise WorkerError('archive changed before index completion')
+        mark_index_coverage(db,config,ready=True)
+    return removed
+
+
 def retention_once(config,db,*,preview: bool=True) -> retention.RetentionResult:
-    removed=[];removed_intervals=[]
+    removed=[]
     if not preview and not rotation_permitted():raise retention.RetentionBusy('rotation paused during maintenance')
     try:
         storage_check=storage_guard(db,config.archive)
@@ -219,7 +263,8 @@ def retention_once(config,db,*,preview: bool=True) -> retention.RetentionResult:
             return storage_check()
         if not guard():raise WorkerError('archive mount mismatch')
         marker=identify(config.archive)
-        from . import backup, pending_index
+        from . import backup, pending_index, rotation_metadata
+        from .rotation import physical_candidates
         def is_protected(relative):
             if protection.is_protected(db,relative):return True
             if not backup.protected(db,relative):return False
@@ -227,30 +272,44 @@ def retention_once(config,db,*,preview: bool=True) -> retention.RetentionResult:
             # emergency recording space. Active uploads independently release FD.
             return space_for(config.archive).free_for_service>recording_minimum_free(db,config)+1_000_000_000
         minimum,buffer=storage_limits(db,config)
-        # Start reclaiming halfway through the buffer. The configured reserve
-        # triggers rotation; it is not the emergency recorder cutoff.
-        trigger=minimum+buffer//2
+        # Small reclaim cycles near the target; keep the configured reserve
+        # and the emergency recorder cutoff unchanged.
+        trigger=retention.rotation_trigger(minimum,buffer)
+        emergency=max(1,min(minimum,10_000_000_000))
         def note_remove(relative):
             removed.append(relative)
             with db:
-                row=db.execute('SELECT camera,utc_first,utc_second,duration FROM recordings WHERE relative_path=?',(relative,)).fetchone()
-                if row:removed_intervals.append(row)
                 db.execute('DELETE FROM recordings WHERE relative_path=?',(relative,))
         result=retention.run(config.archive,marker,minimum=trigger,
                              target=minimum+buffer,
                              lock_file=config.archive_lock,protected=is_protected,
                              active=detector(config,'archive'),preview=preview,mount_guard=guard,timezone_name=config.timezone,
                              on_remove=note_remove if not preview else None,
-                             verified_index=(lambda relative,info:pending_index.indexed(db,relative,info)))
+                             verified_index=(lambda relative,info:pending_index.indexed(db,relative,info)),
+                             cycle_goal=lambda free:retention.cycle_target(free,minimum,buffer,emergency),
+                             # A partial index cannot establish chronological completeness.
+                             # Stream physical date partitions; leave the indexed path
+                             # available for a future independently verified release.
+                             candidates=lambda:physical_candidates(config.archive,timezone_name=config.timezone),
+                             stop_at_unindexed_above=minimum,
+                             before_remove=lambda relative:rotation_metadata.remember(db,config.archive,marker,relative))
         if not preview:
-            if removed_intervals:
-                from . import metadata_retention
-                try:
-                    with retention.metadata_reconcile_guard(config.archive_lock):
-                        metadata_retention.reconcile(db,guard=guard,removed=removed_intervals)
-                except (retention.RetentionBusy,RuntimeError,*database.DB_ERRORS) as exc:
-                    logging.warning('AI rotation reconciliation deferred: %s',type(exc).__name__)
-            state='rotation_ok' if result.reached_target else 'rotation_blocked'
+            try:
+                rotation_metadata.drain(db,config.archive,marker,guard=guard,lock=lambda:retention.metadata_reconcile_guard(config.archive_lock),
+                                        allow_metadata=index_coverage_ready(db,config,marker))
+            except (retention.RetentionBusy,RuntimeError,*database.DB_ERRORS) as exc:
+                logging.warning('AI rotation reconciliation deferred: %s',type(exc).__name__)
+                if database.is_transient(exc):raise
+            # Lock contention is not exhaustion of candidates. Above the
+            # configured reserve, retry without toggling the HA health state.
+            if result.deferred and result.after>=minimum:
+                logging.info('Rotation deferred by archive contention: files=%d free=%d',len(removed),result.after)
+                return result
+            # A deliberately bounded pass with space above the emergency
+            # cutoff is progress, not an exhausted rotation. Recheck next tick.
+            if result.limited:
+                logging.info('Rotation batch limited: files=%d before=%d after=%d target=%d',len(removed),result.before,result.after,minimum+buffer)
+            state='rotation_ok' if result.reached_target or (result.limited and result.after>=emergency) else 'rotation_blocked'
             previous=db.execute("SELECT state FROM system_health WHERE name='rotation'").fetchone()
             if result.before<trigger or (previous and previous[0]!=state):
                 rotation_service.record(db,state,before=result.before,after=result.after,files=len(removed),
@@ -272,8 +331,8 @@ def retention_preview_once(config,db) -> None:
     except retention.RetentionBusy:
         return
 
-def recorder_supervisor(config) -> Supervisor:
-    return Supervisor(config.staging,config.archive,timezone=config.timezone,active=detector(config,'staging'),archive_lock=config.archive_lock,codec_probe=probe_rtsp_codec)
+def recorder_supervisor(config, *, probe_workers=0) -> Supervisor:
+    return Supervisor(config.staging,config.archive,timezone=config.timezone,active=detector(config,'staging'),archive_lock=config.archive_lock,codec_probe=probe_rtsp_codec,probe_workers=probe_workers)
 
 def update_recorder_faults(db, corrupt: set[str], *, blocked: set[str] | None=None,
                            staging: set[str] | None=None, process: set[str] | None=None, now: int | None=None) -> None:

@@ -5,10 +5,10 @@ import json
 import logging
 import secrets
 import time
-from dataclasses import asdict
 from . import sql_dialect as sql
 
 KEY='archive_index_status'
+RECENT_INTERVAL=300
 
 
 def read(db):
@@ -33,6 +33,13 @@ def request(db,camera=None,start=None,end=None):
     scope(db,camera,start,end)
     current=read(db)
     if current['state'] in ('queued','running'):return current
+    if current.get('plan_version')==1 and all(current.get(k)==v for k,v in (('camera',camera),('start',start),('end',end))):
+        if current['state']=='paused' or (current['state']=='error' and current.get('unit_errors')):
+            if current['state']=='error':
+                current['pending_units'].extend(item['unit'] for item in current['unit_errors'])
+                current['unit_errors']=[]
+                for status in current.get('camera_progress',{}).values():status['failed']=0
+            current.update(state='queued',updated=int(time.time()));save(db,current);return current
     value={'id':secrets.token_hex(16),'state':'queued','camera':camera,'start':start,'end':end,'updated':int(time.time())}
     save(db,value)
     return value
@@ -56,8 +63,33 @@ def update(db,job_id,**fields):
     return True
 
 
+
+class StopPoll:
+    """Bound DB status reads; shutdown/maintenance are still checked every time."""
+    def __init__(self,read_state,job_id,external_stop,*,monotonic=time.monotonic):
+        self.read_state=read_state;self.job_id=job_id;self.external_stop=external_stop
+        self.monotonic=monotonic;self.next_poll=float('-inf');self.stopped=False
+
+    def __call__(self,*,force=False):
+        if self.stopped or self.external_stop():return True
+        now=self.monotonic()
+        if force or now>=self.next_poll:
+            state=self.read_state()
+            self.stopped=state.get('id')!=self.job_id or state['state']!='running'
+            self.next_poll=self.monotonic()+0.25
+        return self.stopped
+
+COUNTERS=('scanned','accepted','unchanged','failed','skipped','removed','empty_removed','empty_deferred')
+
+
+def totals(base,report=None):
+    return {k:int(base.get(k,0))+(getattr(report,k) if report is not None else 0) for k in COUNTERS}
+
+
 def run(config,db,*,automatic,should_stop):
-    from . import workers
+    from . import workers, retention, database, archive
+    from .rotation import archive_directories
+    from .rotation_metadata import storage_token
     with db:
         sql.begin_write(db,'authorization')
         job=read(db)
@@ -65,26 +97,108 @@ def run(config,db,*,automatic,should_stop):
             if not automatic or job['state']=='paused':return None
             job=request(db)
     ident=job['id']
-    if not update(db,ident,state='running',scanned=0,accepted=0,unchanged=0,failed=0,skipped=0,removed=0,empty_removed=0,empty_deferred=0,started=int(time.time()),error=None):return None
-    def stop():
-        if should_stop() or not workers.writes_permitted():return True
-        current=read(db)
-        return current.get('id')!=ident or current['state']!='running'
-    next_recent=time.monotonic()+60
-    def progress(report):
+    full=not any(job.get(k) for k in ('camera','start','end'))
+    guard=workers.storage_guard(db,config.archive)
+    marker=storage_token(config.archive,workers.identify(config.archive))
+    dates=scope(db,job.get('camera'),job.get('start'),job.get('end'))
+    if job.get('plan_version')!=1 or job.get('storage')!=marker:
+        if full:workers.mark_index_coverage(db,config,ready=False)
+        workers.ensure_camera_directories(db,config.archive,guard)
+        pending,empty=archive_directories(config.archive,camera=job.get('camera'),dates=dates)
+        if not guard():raise RuntimeError('archive changed during index planning')
+        pending=[list(unit) for unit in pending]
+        job.update(plan_version=1,storage=marker,pending_units=pending,completed_units=[],empty_dirs=empty,
+                   unit_errors=[],committed_counts=totals({}),camera_progress={},started=int(time.time()))
+    pending=list(job['pending_units']);completed=list(job['completed_units']);empty=list(job.get('empty_dirs',[]))
+    failures=list(job.get('unit_errors',[]));base=totals(job.get('committed_counts',{}));by_camera=dict(job.get('camera_progress',{}))
+    def checkpoint(**fields):
+        return update(db,ident,plan_version=1,storage=marker,pending_units=pending,completed_units=completed,
+                      empty_dirs=empty,unit_errors=failures,committed_counts=base,camera_progress=by_camera,
+                      units_total=len(pending)+len(completed)+len(failures),units_done=len(completed),
+                      started=job['started'],**fields)
+    if not checkpoint(state='running',error=None,**base):return None
+    stop=StopPoll(lambda:read(db),ident,lambda:should_stop() or not workers.writes_permitted())
+    next_recent=time.monotonic()+RECENT_INTERVAL;next_progress=0.0
+    def recent():
         nonlocal next_recent
-        update(db,ident,**asdict(report))
-        # A large historical import must not starve normal recording indexing.
-        # RTSP segments still enter via index_published independently.
-        if time.monotonic()>=next_recent and not stop():
+        if time.monotonic()>=next_recent and not stop(force=True):
             try:workers.index_once(config,db,full=False,should_stop=stop)
-            except Exception as exc:logging.error('Sunhill recent index error: %s',type(exc).__name__)
-            next_recent=time.monotonic()+60
-    try:
-        dates=scope(db,job.get('camera'),job.get('start'),job.get('end'))
-        result=workers.index_once(config,db,camera=job.get('camera'),dates=dates,should_stop=stop,progress=progress)
-        if not result.interrupted:update(db,ident,state='done',finished=int(time.time()),**asdict(result))
-        return result
-    except Exception as exc:
-        update(db,ident,state='error',error=type(exc).__name__)
-        raise
+            except retention.RetentionBusy:logging.info('Sunhill recent index deferred by archive contention')
+            except Exception as exc:
+                if database.is_transient(exc):raise
+                logging.exception('Sunhill recent index error')
+            next_recent=time.monotonic()+RECENT_INTERVAL
+    def progress(report):
+        nonlocal next_progress
+        if time.monotonic()>=next_progress:
+            if not update(db,ident,**totals(base,report)):stop.stopped=True;return
+            next_progress=time.monotonic()+1.0
+        recent()
+    # One date per camera before the next date. Commit each unit independently;
+    # the current unit may replay after a crash, but earlier units never do.
+    attempted=0;limit=len(pending);consecutive_busy=0
+    while pending and attempted<limit and not stop():
+        slug,day=pending[0];unit=[slug,day];attempted+=1
+        if not guard():raise RuntimeError('archive changed during index job')
+        if not update(db,ident,current_camera=slug,current_day=day,error=None):return None
+        next_progress=0.0
+        try:
+            result=workers.index_once(config,db,camera=slug,dates={date.fromisoformat(day)},should_stop=stop,progress=progress)
+            if result.interrupted or stop():return result
+        except retention.RetentionBusy:
+            # Keep durable queue and give the next camera/day a chance. Never
+            # discard committed batches or mark this scan as failed/done.
+            if stop():return archive.ScanReport(**base,interrupted=True)
+            pending.append(pending.pop(0));consecutive_busy+=1
+            if not checkpoint(error='RetentionBusy',**base):return None
+            if consecutive_busy>=3:break
+            continue
+        except Exception as exc:
+            if database.is_transient(exc):raise
+            logging.exception('Sunhill historical index unit failed: %s %s',slug,day)
+            result=None
+            failures.append({'unit':unit,'error':type(exc).__name__})
+        consecutive_busy=0
+        if result is not None:
+            if result.failed or result.skipped or result.empty_deferred:
+                failures.append({'unit':unit,'error':'IncompleteScan','counts':totals({},result)})
+            else:
+                base=totals(base,result);completed.append(unit)
+        pending.pop(0)
+        status=dict(by_camera.get(slug,{'done':0,'failed':0}))
+        field='done' if result is not None and not (result.failed or result.skipped or result.empty_deferred) else 'failed'
+        status[field]+=1;by_camera[slug]=status
+        if not checkpoint(error=None,**base):return None
+        # No file traversal: rmdir is atomic and refuses non-empty directories.
+        try:workers.cleanup_archive_directory(config,db,slug+'/'+day.replace('-','/'))
+        except (OSError,RuntimeError):logging.warning('Historical empty directory cleanup deferred')
+        recent()
+    if stop():return archive.ScanReport(**base,interrupted=True)
+    if pending:return archive.ScanReport(**base,interrupted=True)
+    # Clean empty year/month directories found during planning, one lock per
+    # directory; an interruption preserves the remaining maintenance entries.
+    while empty and not stop():
+        try:workers.cleanup_archive_directory(config,db,empty[0])
+        except (OSError,RuntimeError):logging.warning('Historical empty directory cleanup deferred')
+        empty.pop(0)
+        if not checkpoint(**base):return None
+    if stop():return archive.ScanReport(**base,interrupted=True)
+    if failures:
+        summary={k:base[k]+sum(item.get('counts',{}).get(k,0) for item in failures) for k in COUNTERS}
+        checkpoint(state='error',error='IncompleteScan',finished=int(time.time()),**summary)
+        return archive.ScanReport(**summary)
+    if full:
+        # Catch new date directories created during a long scan before declaring
+        # completion. Existing days may still receive new live recordings, which
+        # are indexed independently by the deferred publication worker.
+        fresh,_=archive_directories(config.archive)
+        known={tuple(unit) for unit in completed}
+        pending.extend(list(unit) for unit in fresh if tuple(unit) not in known)
+        if pending:
+            checkpoint(**base);return archive.ScanReport(**base,interrupted=True)
+        try:base['removed']+=workers.finalize_full_index(config,db,should_stop=stop)
+        except retention.RetentionBusy:
+            checkpoint(error='RetentionBusy',**base);return archive.ScanReport(**base,interrupted=True)
+        if stop():return archive.ScanReport(**base,interrupted=True)
+    checkpoint(state='done',error=None,finished=int(time.time()),current_camera=None,current_day=None,**base)
+    return archive.ScanReport(**base)

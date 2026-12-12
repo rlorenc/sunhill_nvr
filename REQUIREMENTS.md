@@ -1,5 +1,21 @@
 # Wymagania Sunhill NVR
 
+## 3.0.8 - decyzja użytkownika (poz. 28, 35, 50, 62–72)
+
+Przeprowadzić szerszą optymalizację rotacji, retencji metadanych i indeksacji oraz audyt współbieżności i rozrostu MariaDB. Zachować dynamiczne progi panelu, wszystkie dotychczasowe zabezpieczenia i funkcje, nie wprowadzać niezależnego limitu wieku danych.
+
+## 3.0.7 - decyzja użytkownika (poz. 62, 65, 66)
+
+Wielkość partii rotacji i próg uruchomienia mają wynikać z bieżącego minimum i bufora ustawionego w panelu oraz rzeczywiście odzyskanych bajtów, bez stałych limitów 8/32 plików i 1 GB. Zachować bezpieczeństwo, pełny podgląd, priorytet nagrywania i powiązanie retencji z nagraniami.
+
+## 3.0.6 - decyzja użytkownika (poz. 50, 62–66, 68–72)
+
+Częstsza rotacja plików i odpowiadających danych MariaDB, w mniejszych partiach zamiast dużych jednorazowych operacji. Zachować skonfigurowane minimum i bufor, priorytet nagrywania, ochronę nagrań, podgląd i wszystkie kontrole bezpieczeństwa; nie wprowadzać niezależnego limitu wieku metadanych. Dobór parametrów początkowych do pomiaru na docelowym serwerze opisano w specyfikacji.
+
+## 3.0.4 - decyzja użytkownika (poz. 28, 30, 35, 63, 67, 76, 77)
+
+Usunąć lawinę alarmów publikacji podczas rotacji i odbudowy indeksu, ograniczyć zbędne skanowanie `/proc`, zachować priorytet nagrywania i wszystkie zabezpieczenia przed publikacją/usuwaniem otwartych plików. Nie zmieniać ustawionych segmentów 900 s, progów miejsca, API, formatu powiadomień, schematu ani innych funkcji. Chwilowa blokada nie jest trwałym błędem; powtarzające się opóźnienie niezmienionego segmentu od 30 s oraz rzeczywiste błędy są zgłaszane. Nie wyłączać alarmów programowo.
+
 ## 3.0.3 - decyzja użytkownika (poz. 41)
 
 Pojedynczy pasek archiwum desktopowego z selektorem czterech sześciogodzinnych zakresów jak w wersji mobilnej. Zachować zdarzenia, ochronę nagrań, luki, podgląd klatek, wybór zakresu eksportu i dotychczasowe przewijanie; zakres automatycznie podąża za czasem odtwarzania. Zastępuje dwa paski 3.0.2; pozostałe funkcje bez zmian.

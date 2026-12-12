@@ -8,6 +8,8 @@ Legacy imports may have unrelated mtimes, so do not use that bound for them.
 """
 from datetime import datetime
 import math
+import logging
+from functools import lru_cache
 import re
 import time
 
@@ -69,6 +71,13 @@ def verified_video_duration(relative, first, second, raw, mtime_ns, inspection):
     except (KeyError,ValueError,TypeError,OverflowError,AttributeError):return None
 
 
+@lru_cache(maxsize=4096)
+def warn_unresolved(relative,mtime_ns,raw,wall):
+    # Retry of an unchanged file must not flood the journal. Keep the actual
+    # duration and the first diagnostic; a modified file produces a new key.
+    logging.getLogger(__name__).warning('archive duration unresolved: %s container=%.3fs wall=%.3fs; original retained',relative,raw,wall)
+
+
 def index_duration(relative, first, second, mtime_ns, inspection):
     """Use the same policy for immediate publication and subsequent scans."""
     import logging
@@ -81,7 +90,7 @@ def index_duration(relative, first, second, mtime_ns, inspection):
     if first and not second and _NATIVE.fullmatch(relative.rsplit('/',1)[-1]):
         wall=int(mtime_ns)/1e9-epoch(first)
         if 0<wall<raw-2:
-            logging.getLogger(__name__).warning('archive duration unresolved: %s container=%.3fs wall=%.3fs; original retained',relative,raw,wall)
+            warn_unresolved(relative,mtime_ns,raw,wall)
     return raw
 
 
