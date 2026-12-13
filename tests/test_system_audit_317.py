@@ -141,7 +141,7 @@ class AuditTests(unittest.TestCase):
                 assert sql.startswith('SELECT '),sql
                 if 'd.recording_since' in sql:rows=[('cam-1',1,'rtsp',now-7200,'stale',now,'unavailable',now,None,None,False,False)]
                 elif 'COUNT(*),MIN(local_time)' in sql:rows=[(0,None,None,0)]
-                elif 'camera_event_options' in sql:rows=[('cam-1',1,0,None,None,0,None,None)]
+                elif 'camera_event_options' in sql:rows=[('cam-1',1,0,None,None,0,None,None,None,None,None)]
                 else:rows=[]
                 return SimpleNamespace(fetchone=lambda:rows[0] if rows else None,fetchall=lambda:rows)
         with patch.object(recording_settings,'segment_seconds',return_value=900),patch.object(health_service,'stale_threshold',return_value=900):

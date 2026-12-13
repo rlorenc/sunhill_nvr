@@ -55,6 +55,18 @@ class AnalyticsTests(NativeCase):
         self.assertEqual(caps.supported(self.db,1),{'motion'})
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM camera_native_capabilities').fetchone()[0],1)
 
+    def test_native_metadata_dense_playhead(self):
+        obj={'id':'1','kind':'person','box':[.1,.2,.3,.4]}
+        import json
+        rows=[(1,stamp,'[]' if stamp==10000 else json.dumps([obj]),'native:cam') for stamp in range(5000,15001,20)]
+        with self.db:self.db.executemany('INSERT INTO camera_metadata_history VALUES(?,?,?,?)',rows)
+        frames=a.history(self.db,1,10000)
+        self.assertEqual(len(frames),128)
+        self.assertEqual(frames[63],{'stamp_ms':10000,'objects':[],'session':'native:cam'})
+        self.assertEqual(frames[64]['stamp_ms'],10020)
+        self.assertEqual(frames[0]['stamp_ms'],8740)
+        self.assertEqual(frames[-1]['stamp_ms'],11280)
+
     def test_live_permissions_single_query(self):
         obj={'id':'1','kind':'person','box':[.1,.2,.3,.4]}
         self.assertTrue(a.snapshot(self.db,1,self.url,1000,[obj],'cam',received=1000))

@@ -123,7 +123,12 @@ def live(db,user,now=None):
     return {str(cid):{'stamp_ms':stamp,'objects':public_objects(raw),'session':session,'received_ms':received,'sampled_at_ms':now} for cid,stamp,raw,session,received in rows}
 
 def history(db,cid,stamp,user=None):
-    return [{'stamp_ms':t,'objects':public_objects(raw),'session':session} for t,raw,session in db.execute("SELECT stamp_ms,objects_json,session FROM camera_metadata_history WHERE camera_id=? AND stamp_ms BETWEEN ? AND ? AND session LIKE 'native:%' ORDER BY stamp_ms LIMIT 64",(cid,stamp-5000,stamp+5000))]
+    # Read each side using the existing (camera_id, stamp_ms) key. A busy
+    # camera must not consume the whole response before reaching the playhead.
+    prefix="SELECT stamp_ms,objects_json,session FROM camera_metadata_history WHERE camera_id=? AND session LIKE 'native:%' AND "
+    before=list(db.execute(prefix+"stamp_ms>=? AND stamp_ms<=? ORDER BY stamp_ms DESC LIMIT 64",(cid,stamp-5000,stamp)))
+    after=list(db.execute(prefix+"stamp_ms>? AND stamp_ms<=? ORDER BY stamp_ms LIMIT 64",(cid,stamp,stamp+5000)))
+    return [{'stamp_ms':t,'objects':public_objects(raw),'session':session} for t,raw,session in list(reversed(before))+after]
 
 
 def overlap(a,b):
@@ -197,56 +202,114 @@ class NativeFusion:
         return newest,objects,session,evidence
 
 
+class MetadataWriter:
+    """One lazy connection owned by a transport thread, discarded on error.
+
+    Never replay a possibly committed observation. A failed DB write is not a
+    camera transport failure; the next observation can reconcile durable state.
+    """
+    def __init__(self,config,cid,source):
+        self.config=config;self.cid=cid;self.source=source;self.db=None
+        self.retry_at=0;self.error=None;self.logged_at=0
+
+    def close(self):
+        if self.db is not None:
+            with contextlib.suppress(Exception):self.db.close()
+            self.db=None
+
+    def call(self,operation):
+        tick=time.monotonic()
+        if tick<self.retry_at:return None
+        try:
+            if self.db is None:self.db=database.open_db(database.target(self.config),busy_ms=1000)
+            result=operation(self.db)
+        except InterruptedError:
+            self.close();raise
+        except (OSError,ValueError,*database.DB_ERRORS) as exc:
+            self.close();self.retry_at=time.monotonic()+1
+            code=getattr(exc,'errno',None);kind=type(exc).__name__
+            signature=(kind,code if type(code) is int else None)
+            if signature!=self.error or tick-self.logged_at>=60:
+                logging.warning('Native metadata camera_id=%s transport=%s database=%s errno=%s',self.cid,self.source,*signature)
+                self.logged_at=tick
+            self.error=signature
+            return None
+        if self.error is not None:
+            logging.info('Native metadata camera_id=%s transport=%s database recovered',self.cid,self.source)
+            self.error=None
+        return result
+
+
 def run_camera(config,cid,url,stop,fingerprint=None):
     # Separate native subscriptions, shared per-camera observation cache.
     # A failed transport must not clear the other transport's latest frame.
     lock=threading.Lock();fusion=NativeFusion();connected=set();published=None
     def stopped():return stop.is_set() or not workers.writes_permitted()
+    diagnostics={}
+    def report(source,phase,exc=None):
+        # Never log exception strings: RTSP URLs and credentials may be embedded.
+        kind=type(exc).__name__ if exc is not None else phase
+        code=getattr(exc,'errno',None)
+        # Known protocol reasons are constant strings, not untrusted replies.
+        safe_reasons={'no native AI Mark data','invalid preview frame','invalid preview offset','preview rejected','unknown BcMedia packet','BcMedia buffer limit','BcMedia frame size','RTSP authentication failed','invalid RTSP transport'}
+        reason=str(exc) if isinstance(exc,(baichuan_metadata.bc.ProtocolError,onvif_metadata.MetadataError)) and str(exc) in safe_reasons else ''
+        key=(source,phase,kind,code if type(code) is int else None,reason);now=time.monotonic()
+        with diagnostic_lock:
+            if now-diagnostics.get(key,-1e9)<60:return
+            if len(diagnostics)>=64:diagnostics.clear()
+            diagnostics[key]=now
+        logging.warning('Native metadata camera_id=%s transport=%s phase=%s error=%s errno=%s reason=%s',cid,source,phase,kind,key[3],reason)
+    diagnostic_lock=threading.Lock()
     def run_source(source,attempt,delay):
-        while not stopped():
-            rate=ObservationRate()
-            def reset(transport):
-                nonlocal rate,session
-                rate=ObservationRate();session=transport+':'+secrets.token_hex(8)
-                with lock:
-                    fusion.forget(source);connected.discard(source)
-            def ready():
-                if stopped():raise InterruptedError()
-                with lock:
-                    if not connected and not fusion.frames:
-                        with contextlib.closing(database.open_db(database.target(config))) as db:
-                            if not status(db,cid,url,'streaming',expected_fingerprint=fingerprint):raise InterruptedError()
-                    connected.add(source)
-            def emit(stamp,objects):
-                nonlocal published
-                if stopped():raise InterruptedError()
-                if not rate.due(time.monotonic(),objects):return
-                with lock:
-                    now=int(time.time()*1000)
-                    result=fusion.update('baichuan' if session.startswith('baichuan:') else 'onvif',session,stamp,objects,now)
-                    if result:
-                        t,items,sid,evidence=result
-                        # Preserve immediate class/identity/source changes while
-                        # limiting steady-state fused publication to the old 5 Hz
-                        # active / 1 Hz idle cadence across both transports.
-                        signature=(sid,observation_signature(items),frozenset(evidence))
-                        tick=time.monotonic()
-                        if published and signature==published[0] and tick-published[1]<(.2 if items else 1):return
-                        with contextlib.closing(database.open_db(database.target(config))) as db:
-                            if snapshot(db,cid,url,t,items,sid,received=now,expected_fingerprint=fingerprint,evidence=evidence):published=(signature,tick)
-            session=''
-            try:attempt(reset,emit,ready)
-            except InterruptedError:
-                stop.set();break
-            except (OSError,ValueError,*database.DB_ERRORS,ET.ParseError,http.client.HTTPException):pass
-            finally:
-                with lock:
-                    fusion.forget(source);connected.discard(source)
-                    if session and not connected and not fusion.frames and not stopped():
-                        try:
-                            with contextlib.closing(database.open_db(database.target(config))) as db:status(db,cid,url,'unavailable',expected_fingerprint=fingerprint)
-                        except (OSError,ValueError,*database.DB_ERRORS):pass
-            if not stopped():stop.wait(delay)
+        writer=MetadataWriter(config,cid,source)
+        failures=0
+        try:
+            while not stopped():
+                rate=ObservationRate();started=time.monotonic();observed=False
+                def reset(transport):
+                    nonlocal rate,session
+                    rate=ObservationRate();session=transport+':'+secrets.token_hex(8)
+                    with lock:
+                        fusion.forget(source);connected.discard(source)
+                def ready():
+                    if stopped():raise InterruptedError()
+                    with lock:
+                        if not connected and not fusion.frames:
+                            result=writer.call(lambda db:status(db,cid,url,'streaming',expected_fingerprint=fingerprint))
+                            if result is False:raise InterruptedError()
+                        connected.add(source)
+                def emit(stamp,objects):
+                    nonlocal published,observed
+                    if stopped():raise InterruptedError()
+                    if not rate.due(time.monotonic(),objects):return
+                    with lock:
+                        now=int(time.time()*1000)
+                        result=fusion.update('baichuan' if session.startswith('baichuan:') else 'onvif',session,stamp,objects,now)
+                        if result:
+                            observed=True
+                            t,items,sid,evidence=result
+                            signature=(sid,observation_signature(items),frozenset(evidence))
+                            tick=time.monotonic()
+                            if published and signature==published[0] and tick-published[1]<(.2 if items else 1):return
+                            if writer.call(lambda db:snapshot(db,cid,url,t,items,sid,received=now,expected_fingerprint=fingerprint,evidence=evidence)):
+                                published=(signature,tick)
+                session=''
+                try:attempt(reset,emit,ready)
+                except InterruptedError:
+                    stop.set();break
+                except (OSError,ValueError,*database.DB_ERRORS,ET.ParseError,http.client.HTTPException) as exc:
+                    if not stopped():report(source,'subscription',exc)
+                finally:
+                    with lock:
+                        fusion.forget(source);connected.discard(source)
+                        if session and not connected and not fusion.frames and not stopped():
+                            try:writer.call(lambda db:status(db,cid,url,'unavailable',expected_fingerprint=fingerprint))
+                            except InterruptedError:pass
+                    writer.close()
+                if not stopped():
+                    failures=0 if observed or time.monotonic()-started>=60 else min(failures+1,4)
+                    stop.wait(min(delay,5*2**max(0,failures-1)))
+        finally:writer.close()
     def native(reset,emit,ready):
         with contextlib.closing(database.open_db(database.target(config))) as db:
             caps=native_capabilities.supported(db,cid)
@@ -262,13 +325,18 @@ def run_camera(config,cid,url,stop,fingerprint=None):
             if stopped():raise InterruptedError()
             reset('baichuan:'+profile)
             try:baichuan_metadata.run(url,stop,emit,ready,profile);return
-            except (OSError,ValueError):continue
+            except InterruptedError:raise
+            except (OSError,ValueError) as exc:
+                if not stopped():report('baichuan:'+profile,'preview',exc)
+                continue
     def onvif(reset,emit,ready):
         reset('onvif')
         try:
             with onvif_metadata.Client(url) as client:client.run(stop,emit,ready)
             return
-        except (OSError,ValueError):pass
+        except InterruptedError:raise
+        except (OSError,ValueError) as exc:
+            if not stopped():report('onvif','main',exc)
         if stopped():raise InterruptedError()
         from . import onvif_capabilities
         with contextlib.closing(database.open_db(database.target(config))) as db:
@@ -280,18 +348,21 @@ def run_camera(config,cid,url,stop,fingerprint=None):
                 try:
                     with onvif_metadata.Client(metadata_url) as client:client.run(stop,emit,ready)
                     return
-                except (OSError,ValueError):continue
+                except InterruptedError:raise
+                except (OSError,ValueError) as exc:
+                    if not stopped():report('onvif','metadata-profile',exc)
+                    continue
     # Re-evaluate discovery after every retry: an unknown model may become
     # identified after the initial worker start. No vendor-specific preview on
     # a confirmed non-Reolink or an unknown camera with working ONVIF data.
-    child=threading.Thread(target=run_source,args=('onvif',onvif,20),daemon=True)
+    child=threading.Thread(target=run_source,args=('onvif',onvif,30),daemon=True)
     child.start()
-    try:run_source('baichuan',native,120)
+    try:run_source('baichuan',native,30)
     finally:
         stop.set();child.join()
         try:
             with contextlib.closing(database.open_db(database.target(config))) as db:status(db,cid,url,'unavailable',expected_fingerprint=fingerprint)
-        except (OSError,ValueError,*database.DB_ERRORS):pass
+        except (OSError,ValueError,*database.DB_ERRORS) as exc:report('camera','shutdown-status',exc)
 
 def supervise(config,stop):
     children={};last_started=0

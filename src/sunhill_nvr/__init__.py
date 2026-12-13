@@ -1,3 +1,3 @@
 """Sunhill NVR - local surveillance application."""
 
-__version__ = "3.0.22"
+__version__ = "3.0.23"

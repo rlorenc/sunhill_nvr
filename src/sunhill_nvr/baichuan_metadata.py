@@ -178,7 +178,10 @@ def run(url,stop,emit,ready,profile='sub'):
         client.deadline=time.monotonic()+8
         mid=preview_request(client,profile);parser=Media();confirmed=False;last_valid=time.monotonic();rate=ObservationRate()
         while not stop.is_set():
-            if time.monotonic()-last_valid>15:raise bc.ProtocolError('no native AI Mark data')
+            # Before confirming support, try the other profile after a bounded
+            # discovery interval. Once confirmed, absence of AI marks is not
+            # a socket failure: read_preview still enforces the I/O deadline.
+            if not confirmed and time.monotonic()-last_valid>30:raise bc.ProtocolError('no native AI Mark data')
             client.deadline=time.monotonic()+5
             raw=read_preview(client,mid)
             if not raw:continue

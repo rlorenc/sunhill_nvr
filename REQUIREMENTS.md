@@ -1,5 +1,9 @@
 # Wymagania Sunhill NVR
 
+## 3.0.23 - decyzja użytkownika
+
+Naprawić ciągłość natywnych ramek AI na żywo i w archiwum, uwzględnić regresję po migracji SQLite na MariaDB. Odróżnić brak obserwacji od awarii połączenia, logować rzeczywiste problemy bez sekretów, przywracać połączenia adaptacyjnie, pobierać właściwe ramki wokół czasu odtwarzania i zachować jawne puste obserwacje. Nie zwiększać częstotliwości zapisu metadanych, nie zmieniać progu zdarzeń AI 2 s, nie wprowadzać puli MariaDB ani zmian schematu, zachować pozostałe mechanizmy NVR i politykę HA. Odbiór na kamerach i MariaDB pozostaje do weryfikacji.
+
 ## 3.0.22 - decyzja użytkownika
 
 Naprawić kosztowny odczyt zdarzeń archiwum i generowanie bardzo krótkich znaczników AI: minimum 2 s obserwacji, przerwa do 2 s dla kontynuacji tej samej tożsamości; bez wymyślania ID, bez usuwania istniejących danych, zachować ramki, surową historię, zdarzenia Reolink/ONVIF i HA. Zachować paginację, filtry, dostęp i deduplikację, bez zmian pozostałych mechanizmów oraz schematu MariaDB. Odbiór wydajności produkcyjnej pozostaje do weryfikacji.

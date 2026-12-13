@@ -277,9 +277,15 @@ def cameras(args,cfg,db):
             if args.probe_streams:
                 rows.append(result(slug+' dekodowanie 1 klatki','OK' if stream_health.probe(slug) else 'FAIL','próba lokalnego go2rtc (12 s max)','journalctl -u sunhill-go2rtc.service -n 100 --no-pager'))
             if onvif:rows.append(result(slug+' ONVIF zegar','WARN' if clockerror or (offset is not None and abs(offset)>30) else 'UNKNOWN' if not monitor.sample_fresh(clock,now,clock_service.max_sample_age(len(cameras))) else 'OK',f'checked={clock}, offset={offset}, błąd={bool(clockerror)}','journalctl -u sunhill-clock.service -n 100 --no-pager'))
-    for slug,enabled,eopt,estate,echecked,mopt,mstate,mchecked in db_rows(db,"SELECT c.slug,c.enabled,e.enabled,es.state,es.checked_at,m.enabled,ms.state,ms.checked_ms FROM cameras c LEFT JOIN camera_event_options e ON c.id=e.camera_id LEFT JOIN camera_event_status es ON c.id=es.camera_id LEFT JOIN camera_metadata_options m ON c.id=m.camera_id LEFT JOIN camera_metadata_status ms ON c.id=ms.camera_id ORDER BY c.slug"):
+    for slug,enabled,eopt,estate,echecked,mopt,mstate,mchecked,received,stamp,objects in db_rows(db,"SELECT c.slug,c.enabled,e.enabled,es.state,es.checked_at,m.enabled,ms.state,ms.checked_ms,l.received_ms,l.stamp_ms,JSON_LENGTH(l.objects_json) FROM cameras c LEFT JOIN camera_event_options e ON c.id=e.camera_id LEFT JOIN camera_event_status es ON c.id=es.camera_id LEFT JOIN camera_metadata_options m ON c.id=m.camera_id LEFT JOIN camera_metadata_status ms ON c.id=ms.camera_id LEFT JOIN camera_metadata_latest l ON l.camera_id=c.id ORDER BY c.slug"):
         if enabled and eopt!=0:rows.append(result(slug+' zdarzenia AI','OK' if estate=='active' else 'WARN' if estate else 'UNKNOWN',f'stan={estate}, checked={echecked}'))
-        if enabled and mopt!=0:rows.append(result(slug+' metadane AI','UNKNOWN' if not mstate else 'WARN' if mstate in ('unavailable','error','unsupported') else 'OK',f'stan={mstate}, checked_ms={mchecked}'))
+        if enabled and mopt!=0:
+            age=round((time.time()*1000-received)/1000,2) if received is not None else None
+            delay=round((received-stamp)/1000,3) if received is not None and stamp is not None else None
+            # Event-driven cameras may legitimately have no recent observation.
+            # Report uncertainty, not a confirmed hardware failure.
+            level='WARN' if mstate in ('unavailable','error','unsupported') else 'OK' if mstate=='active' and age is not None and -1<=age<=3 else 'UNKNOWN'
+            rows.append(result(slug+' metadane AI',level,f'stan={mstate}, checked_ms={mchecked}; ostatnia próbka: wiek={age}s, różnica zegara={delay}s, obiekty={objects}; brak świeżej próbki nie dowodzi awarii',"journalctl -u sunhill-health.service --since '30 minutes ago' --no-pager | grep -F 'Native metadata'"))
     if not args.quick:
         from . import fd_mount,recorder
         try:

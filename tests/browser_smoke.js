@@ -57,6 +57,14 @@ eval(code+`
   await Promise.resolve();await Promise.resolve();
   const labels=knownEvents.children[2].children.map(x=>x.textContent);
   if(knownEvents.hidden||knownBoxes.hidden||!labels.includes('Człowiek')||!labels.includes('Ruch')||labels.includes('Twarz')||labels.includes('Tablica rejestracyjna'))throw new Error('unsupported native settings exposed');
+  const boxFrame=(stamp_ms,objects=[{id:'one',kind:'person'}],session='native:one')=>({stamp_ms,objects,session});
+  const oldBox=boxFrame(1000),clearBox=boxFrame(1500,[]),newBox=boxFrame(2300);
+  if(archiveObservation([oldBox],2100)!==oldBox||archiveObservation([oldBox],2201)!==null)throw new Error('archive box tolerance unbounded or too short');
+  if(archiveObservation([oldBox,boxFrame(2900)],2100)!==oldBox)throw new Error('archive box look-ahead exceeded 600ms');
+  if(archiveObservation([oldBox,clearBox,newBox],1900)!==clearBox)throw new Error('archive box crossed explicit empty observation');
+  if(archiveObservation([oldBox,clearBox,newBox],2300)!==newBox)throw new Error('archive box did not recover after empty observation');
+  const mergedBoxes=mergeArchiveObservations([oldBox,clearBox],[newBox],2300);
+  if(mergedBoxes.length!==3||mergedBoxes[1]!==clearBox)throw new Error('archive prefetch discarded existing clear observation');
   activeCamera={id:1,name:'Brama',may_download:false};
   const longWindows=motionWindows({id:12},0,300);
   if(longWindows.length!==3||longWindows[1].start!==119.5||longWindows[2].start+longWindows[2].duration!==300)throw new Error('motion window coverage invalid');
