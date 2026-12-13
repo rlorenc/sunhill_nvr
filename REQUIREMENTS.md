@@ -1,5 +1,9 @@
 # Wymagania Sunhill NVR
 
+## 3.0.24 - decyzja użytkownika
+
+Porównać ostatnią wersję SQLite 2.0.8 z 3.0.23 i poprawić potwierdzone problemy ciągłości ramek. Nie dodawać diagnostyki, liczników, nowych tabel, połączeń ani dodatkowej częstotliwości zapisu metadanych. Zachować próg AI 2 s, zmiany odtwarzacza 3.0.23 i pozostałe mechanizmy NVR. Odbiór fizycznych kamer nadal wymagany.
+
 ## 3.0.23 - decyzja użytkownika
 
 Naprawić ciągłość natywnych ramek AI na żywo i w archiwum, uwzględnić regresję po migracji SQLite na MariaDB. Odróżnić brak obserwacji od awarii połączenia, logować rzeczywiste problemy bez sekretów, przywracać połączenia adaptacyjnie, pobierać właściwe ramki wokół czasu odtwarzania i zachować jawne puste obserwacje. Nie zwiększać częstotliwości zapisu metadanych, nie zmieniać progu zdarzeń AI 2 s, nie wprowadzać puli MariaDB ani zmian schematu, zachować pozostałe mechanizmy NVR i politykę HA. Odbiór na kamerach i MariaDB pozostaje do weryfikacji.

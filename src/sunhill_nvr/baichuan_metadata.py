@@ -102,7 +102,7 @@ def boxes(raw,iframe):
 
 class Media:
     """Incremental BcMedia framing. Skip compressed video/audio, not pixels."""
-    def __init__(self):self.buffer=bytearray();self.anchor=None;self.ai_size=None
+    def __init__(self):self.buffer=bytearray();self.anchor=None;self.ai_size=None;self.video_seen=False
     def feed(self,data,received):
         if len(self.buffer)+len(data)>2*MAX_FRAME:raise bc.ProtocolError('BcMedia buffer limit')
         self.buffer.extend(data)
@@ -122,6 +122,7 @@ class Media:
                 total=24+extra+size+(-size%8)
                 if len(self.buffer)<total:return
                 header=bytes(self.buffer[24:24+extra]);del self.buffer[:total]
+                self.video_seen=True
                 if iframe and len(header)>=4:
                     stamp=struct.unpack_from('<I',header)[0]*1000
                     if abs(stamp-received)<=30000:self.anchor=(tick,stamp)
@@ -172,16 +173,18 @@ def read_preview(client,mid):
     return raw
 
 
-def run(url,stop,emit,ready,profile='sub'):
+def run(url,stop,emit,ready,profile='sub',*,known_profile=False):
     target=camera_control.Reolink(url)
     with bc.Baichuan(target.ip,target.username,target.password) as client:
         client.deadline=time.monotonic()+8
         mid=preview_request(client,profile);parser=Media();confirmed=False;last_valid=time.monotonic();rate=ObservationRate()
         while not stop.is_set():
-            # Before confirming support, try the other profile after a bounded
-            # discovery interval. Once confirmed, absence of AI marks is not
-            # a socket failure: read_preview still enforces the I/O deadline.
-            if not confirmed and time.monotonic()-last_valid>30:raise bc.ProtocolError('no native AI Mark data')
+            # A profile with positive evidence for the current camera target
+            # need not prove AI support again after every reconnect. A quiet
+            # preview is not a failed preview; the I/O deadline and framing
+            # checks still trigger fallback on real transport failures.
+            # Keep bounded discovery for profiles without positive evidence.
+            if not confirmed and not (known_profile and parser.video_seen) and time.monotonic()-last_valid>30:raise bc.ProtocolError('no native AI Mark data')
             client.deadline=time.monotonic()+5
             raw=read_preview(client,mid)
             if not raw:continue

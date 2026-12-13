@@ -1,5 +1,13 @@
 # Uzgodniony zakres Sunhill NVR
 
+## 3.0.24 - ciągłość potwierdzonych profili Baichuan (kandydat)
+
+Baza 3.0.23 (`5ef2415f43ce2ca1f5d00f24be93a40ac403570c`), SHA-256 oraz 395 plików zgodne z HEAD. Użytkownik: nie dodawać diagnostyki, liczników, tabel, połączeń ani zwiększać częstotliwości zapisu; zachować 2 s i poprawki 3.0.23. Wszystkie 11 kamer z dowodem `baichuan_main_boxes`, 2432/2432 próbki MAIN z obiektami, pięć unavailable, trzy stare i trzy świeże; cykliczny brak AI Mark MAIN/SUB. Porównanie z 2.0.8 (`50e3850`): dekodowanie AI Mark, BcMedia, autoryzacja, parser ONVIF, limity publikacji i wybór profili identyczne. Migracja zmieniła operacje DB; izolacja błędów i reuse z 3.0.23 zachowane. Nie potwierdzono dokładnej przyczyny pogorszenia po migracji.
+
+`object_analytics.py` przekazuje istniejący pozytywny dowód obsługi danego profilu dla konfiguracji kamery do `baichuan_metadata.py`. Gdy odebrano kompletną klatkę wideo na znanym profilu, brak pierwszego AI Mark nie powoduje rozłączenia po 30 s. Nieznany profil i brak wideo nadal mają ograniczony czas początkowej próby; błędy I/O i framing nadal wywołują fallback. Bez syntetycznych ramek, nowego stanu DB, dodatkowego logowania, zmian schematu i pozostałych funkcji. Ten sam defekt ponownego rozpoznawania był obecny w SQLite (15 s); nie udowodniono, że jest wyłączną przyczyną. Dłuższy odbiór może oznaczać więcej rzeczywistych próbek, nie większy limit publikacji.
+
+Dowody: `tests/test_metadata_324.py` (5 przypadków), `tests/test_metadata_323.py` (5 istniejących), 10/10 celowanych; JS 4/4, kompilacja Python i Bash OK. Pełna regresja: 642 zaliczone, 113 pominiętych, 194 podtesty zaliczone (67,17 s); macierz wymagań 80/80 zgodna, statusy 75 K i 5 C. Odbiór fizycznych kamer i Ubuntu/MariaDB otwarty. Instrukcja i porównanie: `docs/instalacja-3.0.24.md`.
+
 ## 3.0.23 - ciągłość natywnych ramek AI (kandydat)
 
 Baza 3.0.22 (`7dc380439d6d5a9fad1562a33fd3d1e686543726`), SHA-256 i zgodność 393 śledzonych plików z paczką potwierdzone. Użytkownik zgłosił 8/11 kamer `unavailable`, sporadyczne ramki live i archiwum, brak błędów w logach; wcześniejsza instalacja SQLite działała lepiej. Porównanie 2.0.8 (`50e3850`) z 3.0.22: parsery Baichuan i ONVIF oraz ograniczenie 15 s istniały wcześniej, bez zmiany między wersjami. Port MariaDB (`476b2b6`, `b843a0a`) wprowadził blokadę kamery `FOR UPDATE`, natywne transakcje i inicjalizację sesji konektora na każdą próbkę (SQLite też otwierała połączenie per próbka, z PRAGMA). Błąd zapisu przechodził do obsługi awarii subskrypcji i był ignorowany. To potwierdzony defekt ścieżki, ale nie dowód przyczyny wszystkich 8 niedostępnych kamer.

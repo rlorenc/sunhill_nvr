@@ -324,7 +324,15 @@ def run_camera(config,cid,url,stop,fingerprint=None):
         for profile in profiles:
             if stopped():raise InterruptedError()
             reset('baichuan:'+profile)
-            try:baichuan_metadata.run(url,stop,emit,ready,profile);return
+            try:
+                # Capability evidence is scoped to the current camera fingerprint.
+                # Only a previously proven profile may wait indefinitely for
+                # its first mark on a healthy preview; unknown profiles still
+                # fall back after bounded discovery.
+                if 'baichuan_'+profile+'_boxes' in caps:
+                    baichuan_metadata.run(url,stop,emit,ready,profile,known_profile=True)
+                else:baichuan_metadata.run(url,stop,emit,ready,profile)
+                return
             except InterruptedError:raise
             except (OSError,ValueError) as exc:
                 if not stopped():report('baichuan:'+profile,'preview',exc)
