@@ -1,5 +1,21 @@
 # Wymagania Sunhill NVR
 
+## 3.0.22 - decyzja użytkownika
+
+Naprawić kosztowny odczyt zdarzeń archiwum i generowanie bardzo krótkich znaczników AI: minimum 2 s obserwacji, przerwa do 2 s dla kontynuacji tej samej tożsamości; bez wymyślania ID, bez usuwania istniejących danych, zachować ramki, surową historię, zdarzenia Reolink/ONVIF i HA. Zachować paginację, filtry, dostęp i deduplikację, bez zmian pozostałych mechanizmów oraz schematu MariaDB. Odbiór wydajności produkcyjnej pozostaje do weryfikacji.
+
+## 3.0.21 - decyzja użytkownika
+
+Nie zmieniać sprawnie działającego nagrywania, FFmpeg, stagingu i sprzątania, rotacji, indeksu, backupu ani schematu MariaDB. Ograniczyć wyłącznie alarmy HA: potwierdzone bieżące awarie, bez powiadomień o pojedynczym błędzie, starych plikach i skutkach aktualizacji, bez cyklicznych przypomnień, agregować gotowe zdarzenia wielu kamer; powiadomienie o przywróceniu wyłącznie po dostarczonym alarmie. Surowa diagnostyka pozostaje dostępna. Progi zgodnie z opisem 3.0.21 w SPECIFICATION.md.
+
+## 3.0.20 - decyzja użytkownika
+
+Bezpośrednia aktualizacja z 3.0.16 i recovery 3.0.1 do 3.0.19 lub nowszej, zwykłym `bash install.sh --update`, bez wydań pośrednich i ręcznej wymiany recovery. Zachować bezpieczeństwo i dane.
+
+## 3.0.19 - decyzja użytkownika
+
+Naprawić aktualizator, w tym konflikt timera, diagnostykę przyczyn rollbacku, zgodność Gunicorn 25.1.0 oraz automatyczne odświeżanie przypiętego recovery przy zwykłych aktualizacjach. Zachować rollback, dotychczasowe zabezpieczenia, konfigurację, bazę i nagrania; żadnych zmian backendu NVR.
+
 ## 3.0.18 - decyzja użytkownika
 
 Jeden skrypt `healthcheck.sh` bez opcji. Domyślnie wykonuje wszystkie sekcje pełnego audytu, w tym kontrolę JSON historii AI, RTSP, porównanie archiwum z bazą oraz rozmiary MariaDB. Szczegółowe polecenia pojawiają się przy problemach. Zachować bezpieczeństwo i zakres 3.0.17.

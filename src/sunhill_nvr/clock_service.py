@@ -35,9 +35,5 @@ def check(db: Connection, *, now: int | None=None, query=onvif_time.query, thres
                 db.execute('UPDATE camera_details SET clock_offset=?,clock_checked=?,clock_error=NULL WHERE camera_id=?',(offset,checked_at,cid))
             key='clock:'+str(cid);previous=db.execute('SELECT state FROM system_health WHERE name=?',(key,)).fetchone()
             sql.system_health_set(db,key,state,checked_at)
-            reconfirmed=bool(previous and previous[0]==state and state!='clock_ok' and not monitor.sample_fresh(current[5],checked_at,max_sample_age(len(rows))))
-            if (not previous and state!='clock_ok') or (previous and previous[0]!=state) or reconfirmed:
-                # Recording timestamps use the public state clock_skew too.
-                # Preserve the source internally so changing ONVIF settings
-                # does not delete an unrelated recording alarm.
-                db.execute("INSERT INTO pending_notifications(camera_id,source,state,created_at,origin) VALUES (?,?,?,?,'onvif')",(cid,slug,state,checked_at))
+            from . import notification_policy
+            notification_policy.observe(db,'onvif',slug,cid,state,checked_at,sample=checked_at,origin='onvif')

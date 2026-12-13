@@ -71,7 +71,7 @@ class SystemAdapter:
     uid: int
     gid: int
     run: object = subprocess.run
-    health_timeout: float = 60.0
+    health_timeout: float = 180.0
     system_dir: Path = Path('/etc/systemd/system')
     nginx_file: Path = Path('/etc/nginx/conf.d/sunhill-nvr.conf')
     tls_certificate: Path = Path('/opt/sunhill-nvr/config/tls/current/fullchain.pem')
@@ -100,16 +100,22 @@ class SystemAdapter:
             info=self.maintenance.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_nlink!=1:
                 raise ReleaseError('untrusted maintenance flag')
+            from . import maintenance_notifications
+            maintenance_notifications.write(self.maintenance)
             return
         try:os.fsync(fd)
         finally:os.close(fd)
         self._sync_parent(self.maintenance)
+        from . import maintenance_notifications
+        maintenance_notifications.write(self.maintenance)
 
     def unfence(self) -> None:
         try:info=self.maintenance.lstat()
         except FileNotFoundError:return
         if not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_nlink!=1:
             raise ReleaseError('untrusted maintenance flag')
+        from . import maintenance_notifications
+        maintenance_notifications.write(self.maintenance,end=True)
         self.maintenance.unlink();self._sync_parent(self.maintenance)
 
     @staticmethod
@@ -150,31 +156,78 @@ class SystemAdapter:
         except (OSError,UnicodeError,AttributeError,subprocess.SubprocessError) as exc:
             raise ReleaseError('cannot verify application service state') from exc
 
-    def _healthy_once(self) -> bool:
-        try:
-            # systemctl with several units may succeed when only one is active.
-            active=self._runtime()['active']
-            for service in active:
-                self._command(['/usr/bin/systemctl','is-active','--quiet',service],timeout=30)
-            # Active systemd processes are not necessarily accepting requests yet.
-            self._command(['/usr/bin/systemctl','is-active','--quiet','nginx.service'],timeout=30)
-            for service in ('sunhill-go2rtc.service',):
-                if service in active and not service_ready(service,timeout=3):return False
+    def _health_checks(self, deadline=None) -> list[dict]:
+        """Only fixed labels and exception types, never response bodies or credentials."""
+        checks=[]
+        def check(name, operation):
+            if deadline is not None and time.monotonic()>=deadline:
+                checks.append({'check':name,'ok':False,'detail':'deadline exceeded'});return
+            try:
+                ok,detail=operation()
+            except urllib.error.HTTPError as error:
+                ok,detail=False,'HTTP '+str(error.code)
+            except Exception as error:
+                ok,detail=False,type(error).__name__
+            checks.append({'check':name,'ok':ok is True,'detail':detail})
+        def budget(seconds):
+            return seconds if deadline is None else max(.01,min(seconds,deadline-time.monotonic()))
+        try:active=self._runtime()['active']
+        except Exception as error:return [{'check':'lifecycle','ok':False,'detail':type(error).__name__}]
+        def unit(service):
+            self._command(['/usr/bin/systemctl','is-active','--quiet',service],timeout=budget(5))
+            return True,'active'
+        for service in [*active,'nginx.service']:
+            check(service,lambda service=service:unit(service))
+        if 'sunhill-go2rtc.service' in active:
+            check('go2rtc readiness',lambda:(service_ready('sunhill-go2rtc.service',timeout=budget(3)),'protocol readiness'))
+        def http(port):
             opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            with opener.open('http://127.0.0.1:8088/internal/health',timeout=5) as response:
-                if response.status!=200 or response.read(1024)!=b'{"status":"ok"}':return False
-            if 'sunhill-media.service' in active:
-                with opener.open('http://127.0.0.1:8089/internal/health',timeout=5) as response:
-                    if response.status!=200 or response.read(1024)!=b'{"status":"ok"}':return False
-            return True
-        except (ReleaseError,OSError,urllib.error.URLError):return False
+            with opener.open(f'http://127.0.0.1:{port}/internal/health',timeout=budget(5)) as response:
+                raw=response.read(1025)
+                if response.status!=200:return False,'HTTP '+str(response.status)
+                if len(raw)>1024:return False,'oversized response'
+                value=json.loads(raw)
+                ok=isinstance(value,dict) and value.get('status')=='ok'
+                return ok,'HTTP 200 / status ok' if ok else 'HTTP 200 / unexpected health status'
+        check('Web API :8088',lambda:http(8088))
+        if 'sunhill-media.service' in active:check('Media API :8089',lambda:http(8089))
+        return checks
+
+    def _healthy_once(self) -> bool:
+        return all(item['ok'] for item in self._health_checks())
+
+    def _health_report(self, attempts, ok):
+        # Unique immutable-by-convention report per health phase; rollback cannot
+        # overwrite the failed candidate's evidence with the old release's OK.
+        try:
+            version=self.current.resolve(strict=True).name
+            if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',version):version='unknown'
+            path=self.state/('health-'+version+'-'+secrets.token_hex(8)+'.json')
+            temporary=path.with_name('.'+path.name)
+            try:
+                self._write_private(temporary,json.dumps({'version':version,'timestamp':int(time.time()),'ok':ok,'attempts':attempts},ensure_ascii=False,indent=2).encode())
+                os.rename(temporary,path)
+                self._sync_parent(path)
+            finally:temporary.unlink(missing_ok=True)
+            print('Upgrade health report: '+str(path),flush=True)
+        except (OSError,ReleaseError):
+            print('WARNING: unable to persist upgrade health report',flush=True)
 
     def healthy(self) -> bool:
         deadline=time.monotonic()+max(0,self.health_timeout)
+        attempts=[]
+        previous=None
         while True:
-            if self._healthy_once():
-                return True
-            if time.monotonic()>=deadline:return False
+            checks=self._health_checks(deadline if self.health_timeout>0 else None)
+            ok=all(item['ok'] for item in checks)
+            attempts.append({'elapsed_s':round(max(0,self.health_timeout-(deadline-time.monotonic())),2),'checks':checks})
+            failures=[item['check']+': '+item['detail'] for item in checks if not item['ok']]
+            if failures!=previous:
+                print('Upgrade health: '+('; '.join(failures) if failures else 'OK'),flush=True)
+                previous=failures
+            if ok or time.monotonic()>=deadline:
+                self._health_report(attempts,ok)
+                return ok
             time.sleep(min(1,max(0,deadline-time.monotonic())))
 
     def _old_release(self) -> Path:

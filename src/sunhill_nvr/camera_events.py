@@ -108,6 +108,9 @@ def save_options(db,cid,data):
     mask=DEFAULT_MASK
     if not sql.lock_camera(db,cid):raise ValueError('unknown camera')
     sql.upsert(db,'camera_event_options',('camera_id', 'enabled', 'mask', 'retention_days'),('camera_id',),('enabled', 'mask', 'retention_days'),(cid,int(data['enabled']),mask,365))
+    if not data['enabled']:
+        from . import object_events
+        object_events.reset(db,cid)
 
 
 def parse_push(root):

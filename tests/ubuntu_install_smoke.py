@@ -249,11 +249,14 @@ def install_update(source,version,directory, *, expected_failure=False):
     subprocess.run(['sudo','install','-o','root','-g','root','-m','0644',str(package),'/opt/sunhill-nvr/updates/'+package.name],check=True)
     previous=Path('/opt/sunhill-nvr/current').resolve().name
     # Since 2.0.3 updates are server operations, not web API operations.
-    result=subprocess.run(['sudo','env','PYTHONPATH=/opt/sunhill-nvr/recovery/app','/usr/bin/python3','-m','sunhill_nvr.upgrade_admin','apply','/opt/sunhill-nvr/updates/'+package.name],timeout=360)
+    result=subprocess.run(['sudo','bash','install.sh','--update','/opt/sunhill-nvr/updates/'+package.name],timeout=900)
     active=Path('/opt/sunhill-nvr/current').resolve().name
     if expected_failure:
         if result.returncode==0 or active!=previous:raise RuntimeError('failed update was not rolled back')
     elif result.returncode or active!=version:raise RuntimeError('console update failed: '+version)
+    recovery=subprocess.check_output(['sudo','env','PYTHONDONTWRITEBYTECODE=1','PYTHONPATH=/opt/sunhill-nvr/recovery/app','/usr/bin/python3','-c','from sunhill_nvr import __version__;print(__version__)'],text=True).strip()
+    if recovery!=version:raise RuntimeError('recovery was not refreshed to '+version)
+    if not subprocess.run(['systemctl','is-active','--quiet','sunhill-upgrade-apply.timer']).returncode==0:raise RuntimeError('upgrade scheduler not restored')
 
 with tempfile.TemporaryDirectory() as temporary:
     # Upgrade fixtures must be strictly newer than the installed version.
@@ -266,6 +269,27 @@ with tempfile.TemporaryDirectory() as temporary:
     units.write_text(body.replace(anchor,extra+anchor))
     with (source/'sunhill_nvr/lifecycle.py').open('a') as file:
         file.write("\nACTIVE=ACTIVE+('sunhill-ci-probe.service',)\nENABLED=ENABLED+('sunhill-ci-probe.service',)\n")
+    # Recreate the pinned 3.0.1 recovery code on this disposable VM only.
+    # The protected unit contract is unchanged. The production installer must
+    # bootstrap the newer manager without relying on any new method in 3.0.1.
+    legacy=directory/'legacy-history'
+    subprocess.run(['git','clone','--quiet',str(Path('sunhill-nvr-history.bundle').resolve()),str(legacy)],check=True)
+    subprocess.run(['git','-C',str(legacy),'checkout','--quiet','7cd4628'],check=True)
+    subprocess.run(['sudo','systemctl','stop','sunhill-upgrade-apply.timer'],check=True)
+    try:
+        for unit in ('sunhill-upgrade-apply.service','sunhill-upgrade-ready.service'):
+            if subprocess.check_output(['systemctl','show','--property=ActiveState','--value',unit],text=True).strip()!='inactive':
+                raise RuntimeError('legacy recovery fixture not quiescent: '+unit)
+        fixture='/opt/sunhill-nvr/recovery-ci-legacy'
+        subprocess.run(['sudo','install','-d','-m','0755',fixture+'/app'],check=True)
+        subprocess.run(['sudo','cp','-R',str(legacy/'src/sunhill_nvr'),fixture+'/app/'],check=True)
+        subprocess.run(['sudo','chown','-R','root:root',fixture],check=True)
+        subprocess.run(['sudo','chmod','-R','go-w',fixture],check=True)
+        subprocess.run(['sudo','env','PYTHONDONTWRITEBYTECODE=1','PYTHONPATH=/opt/sunhill-nvr/current/app','/usr/bin/python3','-c',
+                        "from pathlib import Path; from sunhill_nvr.recovery_migration import _exchange,_trusted_tree; p=Path('/opt/sunhill-nvr/recovery-ci-legacy'); _trusted_tree(p,sync=True); _exchange(Path('/opt/sunhill-nvr/recovery'),p)"],check=True)
+    finally:subprocess.run(['sudo','systemctl','start','sunhill-upgrade-apply.timer'],check=True)
+    old_manager=subprocess.check_output(['sudo','env','PYTHONDONTWRITEBYTECODE=1','PYTHONPATH=/opt/sunhill-nvr/recovery/app','/usr/bin/python3','-c','from sunhill_nvr import __version__; print(__version__)'],text=True).strip()
+    if old_manager!='3.0.1':raise RuntimeError('legacy recovery fixture mismatch')
     install_update(source,next_versions[0],directory)
     subprocess.run(['systemctl','is-active','--quiet','sunhill-ci-probe.service'],check=True)
     subprocess.run(['systemctl','is-enabled','--quiet','sunhill-ci-probe.service'],check=True)

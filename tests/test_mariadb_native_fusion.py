@@ -29,7 +29,7 @@ class FusionTests(NativeCase):
         self.assertEqual({o['kind'] for o in a.history(db,1,1000)[0]['objects']},{'face','vehicle'})
         self.assertEqual(stats.native_diagnostics(db,1,True,1)['metadata_transport'],'onvif + baichuan/sub')
         self.assertIn('baichuan_sub_boxes',caps.supported(db,1))
-        self.assertEqual(db.execute('SELECT event_type FROM event_markers ORDER BY event_type').fetchall(),[('face',),('vehicle',)])
+        self.assertEqual(db.execute('SELECT event_type FROM event_markers ORDER BY event_type').fetchall(),[])  # neither lasted two seconds
     def test_actual_worker_two_concurrent_transports(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'state';db=self.db

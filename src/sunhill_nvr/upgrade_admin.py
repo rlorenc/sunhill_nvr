@@ -269,7 +269,10 @@ def main(argv=None) -> int:
     # The manager lock also serializes verification/staging with recovery.
     fd=os.open(STATE/'manager.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
     try:
-        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            if args.command=='process-inbox':return 0
+            raise ReleaseError('another update or recovery operation is running') from None
         from .recovery_units import require_ready
         require_ready(adapter)
         if args.command=='recover-offline':

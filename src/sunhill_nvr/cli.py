@@ -235,9 +235,11 @@ def recorder_loop(config, *, once: bool=False) -> None:
                                 on_published=deferred.submit if deferred else lambda path,signature,inspection:archive.index_published(db,config.archive,path,config.timezone,signature,inspection,mount_check=guard))
                     try:
                         workers.update_recorder_faults(db,worker.corrupt_cameras,blocked=worker.blocked_cameras,
-                                                       staging=worker.preparation_failures,process=worker.process_failures if restored_process_faults else None)
+                                                       staging=worker.preparation_failures,process=worker.process_failures if restored_process_faults else None,notification_blocked=worker.notification_blocked_cameras)
                         workers.update_recorder_audio(db,worker.audio_observations)
                         worker.audio_observations.clear()
+                        workers.update_recorder_notifications(db,worker.notification_observations)
+                        worker.notification_observations.clear()
                     except (*database.DB_ERRORS,ValueError) as error:
                         logging.warning('Sunhill recorder health error: %s',error)
             except database.DB_ERRORS as error:

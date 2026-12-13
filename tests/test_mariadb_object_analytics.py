@@ -27,7 +27,8 @@ class AnalyticsTests(NativeCase):
         plate={'id':'2','kind':'plate','box':[.1,.2,.3,.4]}
         self.assertTrue(a.snapshot(self.db,1,self.url,2000,[plate],'cam',received=2000));self.assertNotIn('plate',caps.supported(self.db,1))
         plate['plate_number']='KR12345';self.assertTrue(a.snapshot(self.db,1,self.url,3000,[plate],'cam',received=3000));self.assertIn('plate',caps.supported(self.db,1))
-        self.assertEqual(self.db.execute('SELECT event_type,source FROM event_markers ORDER BY id').fetchall(),[('person','camera-object'),('plate','camera-plate')])
+        # A single observation is retained as a box, not as a class event.
+        self.assertEqual(self.db.execute('SELECT event_type,source FROM event_markers ORDER BY id').fetchall(),[('plate','camera-plate')])
         self.db.execute("UPDATE camera_details SET main_url='rtsp://192.168.1.3/main' WHERE camera_id=1");self.db.commit();self.assertEqual(caps.supported(self.db,1),set())
     def test_reject_local_mode_and_spatial_rules(self):
         for invalid in ({'enabled':True,'rules':[],'source_mode':'local'},{'enabled':True,'rules':[{'type':'line_cross'}]}):

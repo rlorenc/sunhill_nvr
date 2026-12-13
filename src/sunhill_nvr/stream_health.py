@@ -40,8 +40,8 @@ def _gateway_state(db: Connection, available: bool, now: int) -> None:
         sql.begin_write(db,'authorization')
         previous=db.execute("SELECT state FROM system_health WHERE name='stream_service'").fetchone()
         sql.system_health_set(db,'stream_service',state,now,clock_reset=True)
-        if (not previous and not available) or (previous and previous[0]!=state):
-            db.execute("INSERT INTO pending_notifications(camera_id,source,state,created_at) VALUES(NULL,'go2rtc',?,?)",(state,now))
+        from . import notification_policy
+        notification_policy.observe(db,'gateway','go2rtc',None,state,now,sample=now)
 
 
 def check(db: Connection, *, now: int | None=None, gateway=gateway_available, inspect=probe, should_stop=lambda:False) -> None:
@@ -69,6 +69,6 @@ def check(db: Connection, *, now: int | None=None, gateway=gateway_available, in
             # renew a pre-outage or stale positive sample as current, though.
             state='available' if success else 'unavailable' if failures>=2 else 'unknown' if rechecked_after_outage or stale else previous
             sql.health_upsert(db,'stream_health',('camera_id','state','failures','checked_at','changed_at'),'camera_id',(cid,state,failures,checked_at,checked_at))
-            reconfirmed=bool(old and not monitor.sample_fresh(old[2],checked_at,max_sample_age(len(cameras))))
-            if (state=='unavailable' and (state!=previous or rechecked_after_outage or reconfirmed)) or (state=='available' and previous=='unavailable'):
-                db.execute('INSERT INTO pending_notifications(camera_id,source,state,created_at) VALUES (?,?,?,?)',(cid,slug,'online' if state=='available' else 'offline',checked_at))
+            if success or state=='unavailable':
+                from . import notification_policy
+                notification_policy.observe(db,'stream',slug,cid,'online' if state=='available' else 'offline',checked_at)

@@ -2,6 +2,7 @@
 """Root CLI for local release discovery and visible update acceptance checks."""
 from __future__ import annotations
 import http.client
+import fcntl
 import hashlib
 import io
 import tarfile
@@ -15,6 +16,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 
 ROOT=Path('/opt/sunhill-nvr')
 VERSION=re.compile(r'[0-9]+\.[0-9]+\.[0-9]+\Z')
@@ -188,6 +190,62 @@ def media_paths(root):
     return {key:config[key] for key in ('archive','exports','staging')}
 
 
+def apply_with_recovery_refresh(root,selected,env,*,run=subprocess.run,emit=print):
+    """Bootstrap via the installed verifier, then execute only verified code.
+
+    Pause only the scheduler; never terminate an active update. A previous
+    recovery tree is kept by the atomic migration. Resume the scheduler even
+    on ordinary failure so an interrupted transaction can be recovered.
+    """
+    lock=os.open(root/'control/upgrade/bootstrap.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    try:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        return _apply_with_recovery_refresh(root,selected,env,run=run,emit=emit)
+    finally:os.close(lock)
+
+
+def _apply_with_recovery_refresh(root,selected,env,*,run,emit):
+    timer='sunhill-upgrade-apply.timer'
+    with tempfile.TemporaryDirectory(prefix='.manager-bootstrap-',dir=root) as work:
+        # Copy the approved package once to avoid using different archive bytes
+        # for bootstrap and activation. The installed verifier checks its contents.
+        archive=Path(work)/'candidate.tar.gz'
+        verify="from pathlib import Path; import sys; from sunhill_nvr.release import stage_unsigned_tar, _snapshot, MAX_BYTES; from sunhill_nvr.upgrade_admin import trusted_directory; trusted_directory(Path(sys.argv[4])); _snapshot(Path(sys.argv[1]),Path(sys.argv[2]),MAX_BYTES,owner_uid=0); print(stage_unsigned_tar(Path(sys.argv[2]),Path(sys.argv[3])))"
+        result=run(['/usr/bin/python3','-c',verify,str(trusted_package(selected)),str(archive),work,str(root)],env=env,check=True,capture_output=True,text=True)
+        staged=Path(result.stdout.strip())
+        if staged.parent!=Path(work) or not VERSION.fullmatch(staged.name):raise RuntimeError('Invalid verified manager path')
+        os.chmod(archive,0o600)
+        if not (staged/'app/sunhill_nvr/recovery_upgrade.py').is_file():
+            # Legacy packages keep their original supported path.
+            return run(['/usr/bin/python3','-m','sunhill_nvr.upgrade_admin','apply',str(archive)],env=env)
+        state=run(['/usr/bin/systemctl','show','--property=ActiveState','--value',timer],capture_output=True,text=True,check=True).stdout.strip()
+        if state not in ('active','inactive'):raise RuntimeError('Recovery timer is not in a stable state')
+        if state=='active':run(['/usr/bin/systemctl','stop',timer],check=True)
+        try:
+            # A failed oneshot is not a running manager. In particular older
+            # recovery releases report failed on harmless flock contention.
+            # Clear only failed state, never stop an active transaction. A timer
+            # invocation already in flight is allowed to finish naturally.
+            deadline=time.monotonic()+30
+            for unit in ('sunhill-upgrade-apply.service','sunhill-upgrade-ready.service'):
+                while True:
+                    value=run(['/usr/bin/systemctl','show','--property=ActiveState','--value',unit],capture_output=True,text=True,check=True,timeout=5).stdout.strip()
+                    if value=='inactive':break
+                    if value=='failed':
+                        emit('Clearing failed state of idle recovery unit: '+unit)
+                        run(['/usr/bin/systemctl','reset-failed',unit],check=True,timeout=5)
+                    elif value not in ('active','activating','deactivating','reloading'):
+                        raise RuntimeError('Unknown recovery unit state: '+unit+' ('+value+')')
+                    if time.monotonic()>=deadline:
+                        raise RuntimeError('Recovery manager is not quiescent: '+unit+' ('+value+')')
+                    if value!='failed':time.sleep(.25)
+            emit('Refreshing verified recovery manager before activation: '+staged.name)
+            candidate_env=dict(env,PYTHONPATH=str(staged/'app'))
+            return run(['/usr/bin/python3','-m','sunhill_nvr.recovery_upgrade',str(archive)],env=candidate_env)
+        finally:
+            if state=='active':run(['/usr/bin/systemctl','start',timer],check=True)
+
+
 def update(source,root,archive=None,*,run=subprocess.run,check=access,emit=print,repair=False,rtsp_only=False):
     old=active_version(root)
     # New recording-only contract: do not attempt a conversion of old setups.
@@ -253,6 +311,8 @@ def update(source,root,archive=None,*,run=subprocess.run,check=access,emit=print
         if result.returncode==0:
             run(['/usr/bin/systemctl','reset-failed','sunhill-upgrade-apply.service'],check=False)
             run(['/usr/bin/systemctl','start',timer],check=True)
+    elif (source/'src/sunhill_nvr/recovery_upgrade.py').is_file():
+        result=apply_with_recovery_refresh(root,selected,env,run=run,emit=emit)
     else:
         result=run(['/usr/bin/python3','-m','sunhill_nvr.upgrade_admin','apply',str(selected)],env=env)
     if result.returncode:

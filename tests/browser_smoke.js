@@ -170,6 +170,15 @@ eval(code+`
   $('event-filter').listeners.change();
   const markers=[...$('timeline-track').children].filter(item=>item.className==='timeline-event');
   if(markers.length!==1||markers[0].title!=='person'||$('events').children.length!==1)throw new Error('event filter did not filter timeline and list');
+  const denseStart=Date.parse('2026-11-21T07:00:00Z')/1000;
+  eventMarkers=Array.from({length:50274},(_,i)=>({id:i+1,type:'person',timestamp:denseStart+(i%2000)}));
+  $('event-filter').value='all';$('timeline-track').clientWidth=1000;archiveEventPage=0;
+  setArchiveTimelinePosition(eventSeconds(denseStart));renderTimeline();renderEvents();
+  if($('events').children.length!==201||$('timeline-track').children.filter(e=>e.className==='timeline-event').length>1000)throw new Error('dense events created unbounded DOM');
+  const nav=$('events').children[200];nav.children[2].listeners.click();
+  if(archiveEventPage!==1||eventMarkers.length!==50274||!$('events').children[200].children[1].textContent.includes('201'))throw new Error('dense event list lost data');
+  $('event-filter').listeners.change();if(archiveEventPage!==0)throw new Error('event filter did not reset page');
+  $('timeline-track').clientWidth=0;
   $('archive-date').value='2026-10-25';loadedArchiveDate='2026-10-25';
   records=[{id:56,local_time:'2026-10-25T02:30:00',utc_first:'2026-10-25T00:30:00Z',utc_second:null,duration:60},{id:57,local_time:'2026-10-25T02:30:00',utc_first:'2026-10-25T01:30:00Z',utc_second:null,duration:60}];
   api=async (url,method,data)=>{if(data.fold===null)throw new Error('Wybierz wystąpienie');return {utc:data.fold===0?'2026-10-25T00:30:20Z':'2026-10-25T01:30:20Z'};};

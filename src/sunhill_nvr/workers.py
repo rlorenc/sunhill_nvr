@@ -413,7 +413,7 @@ def recorder_supervisor(config, *, probe_workers=0) -> Supervisor:
     return Supervisor(config.staging,config.archive,timezone=config.timezone,active=detector(config,'staging'),archive_lock=config.archive_lock,codec_probe=probe_rtsp_codec,probe_workers=probe_workers)
 
 def update_recorder_faults(db, corrupt: set[str], *, blocked: set[str] | None=None,
-                           staging: set[str] | None=None, process: set[str] | None=None, now: int | None=None) -> None:
+                           staging: set[str] | None=None, process: set[str] | None=None, now: int | None=None, observed_at: int | None=None, notification_blocked: set[str] | None=None) -> None:
     """Persist separate faults for damaged segments, publication and staging."""
     groups=[('recorder_corrupt','recording_corrupt','recording_corrupt_cleared',corrupt)]
     if blocked is not None:groups.append(('recorder_publish','recording_publish_error','recording_publish_cleared',blocked))
@@ -424,7 +424,16 @@ def update_recorder_faults(db, corrupt: set[str], *, blocked: set[str] | None=No
     now=int(time.time()) if now is None else now
     def existing(prefix,active):
         return {name.split(':',1)[1] for name,state in db.execute('SELECT name,state FROM system_health WHERE LEFT(name,?)=?',((len(prefix)+1,prefix+':'))) if state==active}
-    if all(existing(prefix,active)==slugs for prefix,active,_,slugs in groups):return
+    from . import notification_policy
+    # Healthy steady-state requires no write transaction; existing policy
+    # state is revisited only when there is a relevant outstanding condition.
+    raw={prefix:existing(prefix,active) for prefix,active,_,_ in groups}
+    policies={}
+    for key,value in db.execute("SELECT `key`,value FROM system_settings WHERE LEFT(`key`,10)='ha-policy:'").fetchall():
+        d=json.loads(value)
+        if d.get('family') in ('process','publish','staging') and (d.get('state') in notification_policy.RULES[d['family']][0] or d.get('announced') or d.get('recovery_due')):
+            policies.setdefault(d['family'],set()).add(d['source'])
+    if not policies and all(not slugs and not raw[prefix] for prefix,_,_,slugs in groups):return
     sql.begin_write(db,'authorization')
     try:
         for prefix,active,cleared,slugs in groups:
@@ -432,8 +441,16 @@ def update_recorder_faults(db, corrupt: set[str], *, blocked: set[str] | None=No
             for slug,state in [(slug,active) for slug in sorted(slugs-old)]+[(slug,cleared) for slug in sorted(old-slugs)]:
                 key=prefix+':'+slug
                 sql.upsert(db,'system_health',('name','state','changed_at'),('name',),('state','changed_at'),(key,state,now))
-                row=db.execute('SELECT id FROM cameras WHERE slug=?',(slug,)).fetchone()
-                db.execute('INSERT INTO pending_notifications(camera_id,source,state,created_at) VALUES(?,?,?,?)',(row[0] if row else None,slug,state,now))
+            # Raw health is unchanged; corrupt is qualified from distinct
+            # segment observations, never from this recurring raw snapshot.
+            if prefix!='recorder_corrupt':
+                name=prefix.removeprefix('recorder_')
+                if observed_at is not None and not 0<=now-observed_at<=30:continue
+                alarm_slugs=notification_blocked if name=='publish' and notification_blocked is not None else slugs
+                relevant=alarm_slugs|old|policies.get(name,set())
+                if not relevant:continue
+                for cid,slug in db.execute("SELECT c.id,c.slug FROM cameras c JOIN camera_details d ON d.camera_id=c.id WHERE c.enabled=1 AND d.record_mode='rtsp'").fetchall():
+                    if slug in relevant:notification_policy.observe(db,name,slug,cid,active if slug in alarm_slugs else cleared,now,sample=now if observed_at is None else observed_at)
         db.commit()
     except BaseException:db.rollback();raise
 
@@ -462,13 +479,39 @@ def update_recorder_audio(db, observations: dict, *, now: int | None=None) -> No
             if timestamp<last:continue
             state='recording_audio_ok' if has_audio else 'recording_audio_missing'
             health_key='recorder_audio:'+slug
-            old=db.execute('SELECT state FROM system_health WHERE name=?',(health_key,)).fetchone()
             sql.settings_set(db,key,str(timestamp))
             sql.system_health_set(db,health_key,state,now)
-            if (not old and not has_audio) or (old and old[0]!=state):
-                db.execute('INSERT INTO pending_notifications(camera_id,source,state,created_at) VALUES(?,?,?,?)',(row[0],slug,state,now))
+            # Historical index observations remain diagnostic only. The HA
+            # audio policy consumes distinct newly closed live-session files.
         db.commit()
     except BaseException:db.rollback();raise
+
+
+def update_recorder_notifications(db, observations: dict, *, now: int | None=None) -> None:
+    """Consume only current-session observations, in file write order."""
+    if not observations:return
+    from . import notification_policy, maintenance_notifications
+    import hashlib
+    now=int(time.time()) if now is None else now
+    window=maintenance_notifications.read()
+    from .recording_settings import segment_seconds
+    freshness=max(300,2*segment_seconds(db)+120)
+    sql.begin_write(db,'authorization')
+    try:
+        cameras=dict(db.execute("SELECT c.slug,c.id FROM cameras c JOIN camera_details d ON d.camera_id=c.id WHERE c.enabled=1 AND d.record_mode='rtsp'"))
+        for (slug,path),(mtime,good,audio) in sorted(observations.items(),key=lambda item:(item[1][0],item[0])):
+            if slug not in cameras:continue
+            # A delayed buffered observation from before or during maintenance
+            # is never evidence of a newly failing recording.
+            if window and window.get('end') is not None and mtime<=(window['end']+maintenance_notifications.GRACE)*1_000_000_000:continue
+            if not (now-freshness)*1_000_000_000<=mtime<=(now+300)*1_000_000_000:continue
+            sample=(mtime,hashlib.sha256(path.encode()).hexdigest())
+            notification_policy.observe(db,'corrupt',slug,cameras[slug],'recording_corrupt_cleared' if good else 'recording_corrupt',now,sample=sample,freshness=freshness)
+            if good and audio is not None:
+                notification_policy.observe(db,'audio',slug,cameras[slug],'recording_audio_ok' if audio else 'recording_audio_missing',now,sample=sample,freshness=freshness)
+        db.commit()
+    except BaseException:db.rollback();raise
+
 
 def selected_recorders(db) -> set[str]:
     return {row[0] for row in db.execute("SELECT cameras.slug FROM cameras JOIN camera_details ON cameras.id=camera_details.camera_id WHERE cameras.enabled=1 AND camera_details.record_mode='rtsp'")}

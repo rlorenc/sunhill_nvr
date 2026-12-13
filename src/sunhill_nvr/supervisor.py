@@ -88,9 +88,11 @@ class Supervisor:
         self.publication_log_at={}
         self.corrupt_cameras=set()
         self.blocked_cameras=set()
+        self.notification_blocked_cameras=set()
         self.preparation_failures=set()
         self.process_failures=set()
         self.audio_observations={}
+        self.notification_observations=OrderedDict()
         self.running={};self.next_attempt={};self.failures={};self.audio_modes={}
         self.last_tick_wall=None
         self.publication_probes=PublicationProbes(self.inspect,workers=probe_workers) if probe_workers else None
@@ -200,6 +202,13 @@ class Supervisor:
         staged={p.name for p in self.staging.iterdir() if p.is_dir() and not p.is_symlink() and SLUG.fullmatch(p.name)}
         unseen=set(self.probe_failures)|set(self.publish_failures)
         corrupt=set();blocked=set();deferred=set();waiting={}
+        alert_blocked=set()
+        def mark_blocked(slug,candidate):
+            blocked.add(slug)
+            state=self.running.get(slug)
+            parts=candidate.relative_to(self.staging).parts
+            if slug in cameras and state is not None and not state.planned_stop and len(parts)==6 and parts[1]==state.session:
+                alert_blocked.add(slug)
         def defer(slug,candidate,signature,reason):
             # A still-growing segment whose activity cannot be checked is
             # not evidence of failed publication. Time only unchanged files.
@@ -210,19 +219,30 @@ class Supervisor:
             waiting[candidate]=(signature,first,reason)
             deferred.add(slug)
             if elapsed>=PUBLICATION_GRACE_SECONDS:
-                blocked.add(slug)
+                mark_blocked(slug,candidate)
                 if not prior or prior[2]!=reason or slug not in self.blocked_cameras:
                     logging.error('Recording publication delayed: camera=%s file=%s reason=%s elapsed=%.1fs',slug,candidate.name,reason,elapsed)
             elif timestamp-self.publication_log_at.get(slug,float('-inf'))>=60:
                 self.publication_log_at[slug]=timestamp
                 logging.warning('Recording publication deferred: camera=%s file=%s reason=%s',slug,candidate.name,reason)
         def failed(slug,candidate,signature,previous,error):
-            blocked.add(slug)
+            mark_blocked(slug,candidate)
             logging.error('Recording publication failed: camera=%s file=%s error=%s: %s',slug,candidate.name,type(error).__name__,error)
             failures=min((previous[1] if previous and previous[0]==signature else 0)+1,8)
             self.publish_failures[candidate]=(signature,failures,self.monotonic()+min(900,15*2**(failures-1)))
             self.publish_failures.move_to_end(candidate)
             if len(self.publish_failures)>4096:self.publish_failures.popitem(last=False)
+        def observe_segment(slug,candidate,signature,good,audio=None):
+            # Alert evidence only: old or removed sessions are still recovered
+            # exactly as before, but cannot create a fresh camera alarm.
+            state=self.running.get(slug)
+            if slug not in cameras or state is None or state.planned_stop:return
+            parts=candidate.relative_to(self.staging).parts
+            if len(parts)!=6 or parts[1]!=state.session:return
+            key=(slug,str(candidate.relative_to(self.staging)))
+            self.notification_observations[key]=(signature[3],good,audio)
+            self.notification_observations.move_to_end(key)
+            if len(self.notification_observations)>4096:self.notification_observations.popitem(last=False)
         candidates=[]
         for slug in sorted(staged):
             base=self.staging/slug
@@ -236,7 +256,7 @@ class Supervisor:
                     previous=self.probe_failures.get(candidate)
                     publish_failure=self.publish_failures.get(candidate)
                     if publish_failure and publish_failure[0]==signature and self.monotonic()<publish_failure[2]:
-                        blocked.add(slug);continue
+                        mark_blocked(slug,candidate);continue
                     if previous and previous[0]==signature and self.monotonic()<previous[2]:
                         corrupt.add(slug);continue
                     candidates.append((slug,candidate,info,signature,previous,publish_failure))
@@ -244,7 +264,7 @@ class Supervisor:
         def pending_probe(slug,candidate,signature,previous,publish_failure):
             deferred.add(slug)
             if previous:corrupt.add(slug)
-            if publish_failure:blocked.add(slug)
+            if publish_failure:mark_blocked(slug,candidate)
             prior=self.publication_deferrals.get(candidate)
             if prior and prior[0]==signature:defer(slug,candidate,signature,prior[2])
         if self.publication_probes is not None:
@@ -288,14 +308,14 @@ class Supervisor:
                 try:
                     if helper_failed is not None:
                         if previous:corrupt.add(slug)
-                        if publish_failure:blocked.add(slug)
+                        if publish_failure:mark_blocked(slug,candidate)
                         defer(slug,candidate,signature,helper_failed);continue
                     active=states[i] if states is not None else self.active(candidate)
                     if isinstance(active,ActivityPathUnavailable):raise active
                     if active:
                         if self.publication_probes is not None:self.publication_probes.discard(candidate)
                         if previous:corrupt.add(slug)
-                        if publish_failure:blocked.add(slug)
+                        if publish_failure:mark_blocked(slug,candidate)
                         continue
                     current=candidate.stat()
                     if (current.st_dev,current.st_ino,current.st_size,current.st_mtime_ns)!=signature:continue
@@ -308,6 +328,7 @@ class Supervisor:
                                 continue
                     except (OSError,ValueError,MediaError):
                         corrupt.add(slug)
+                        observe_segment(slug,candidate,signature,False)
                         failures=min((previous[1] if previous and previous[0]==signature else 0)+1,8)
                         self.probe_failures[candidate]=(signature,failures,self.monotonic()+min(900,15*2**(failures-1)))
                         self.probe_failures.move_to_end(candidate)
@@ -363,6 +384,8 @@ class Supervisor:
                                 except ProcessLookupError:pass
                                 current_process.stopping_at=now
                     streams=inspection.get('streams') if isinstance(inspection,dict) else None
+                    audio=any(item.get('codec_type')=='audio' for item in streams) if isinstance(streams,list) and all(isinstance(item,dict) for item in streams) else None
+                    observe_segment(slug,candidate,signature,True,audio)
                     if slug in cameras and isinstance(streams,list) and all(isinstance(item,dict) for item in streams):
                         has_audio=any(item.get('codec_type')=='audio' for item in streams)
                         prior=self.audio_observations.get(slug)
@@ -371,12 +394,12 @@ class Supervisor:
                     failed(slug,candidate,signature,publish_failure,error)
                     continue
                 except ArchivePublicationBusy:
-                    if publish_failure:blocked.add(slug)
+                    if publish_failure:mark_blocked(slug,candidate)
                     defer(slug,candidate,signature,'archive lock busy')
                     continue
                 except ActivityUnavailable as error:
                     if previous:corrupt.add(slug)
-                    if publish_failure:blocked.add(slug)
+                    if publish_failure:mark_blocked(slug,candidate)
                     if not isinstance(error,ActivityPathUnavailable):helper_failed=str(error)
                     defer(slug,candidate,signature,str(error))
                     continue
@@ -402,6 +425,7 @@ class Supervisor:
                 state.stopping_at=now
         self.corrupt_cameras=corrupt
         self.blocked_cameras=blocked
+        self.notification_blocked_cameras=alert_blocked
         if self.monotonic()>=self.next_staging_cleanup:
             self.next_staging_cleanup=self.monotonic()+3600
             require_mount()

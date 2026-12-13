@@ -35,8 +35,8 @@ def _monitor_status(db: Connection, available: bool, now: int) -> None:
         sql.begin_write(db,'authorization')
         previous=db.execute("SELECT state FROM system_health WHERE name='service_monitor'").fetchone()
         sql.system_health_set(db,'service_monitor',state,now)
-        if (not previous and not available) or (previous and previous[0]!=state):
-            db.execute("INSERT INTO pending_notifications(camera_id,source,state,created_at) VALUES(NULL,'service_monitor',?,?)",(state,now))
+        from . import notification_policy
+        notification_policy.observe(db,'monitor','service_monitor',None,state,now,sample=now)
 
 
 def check(db: Connection, *, now: int | None=None, inspect=None) -> None:
@@ -65,6 +65,6 @@ def check(db: Connection, *, now: int | None=None, inspect=None) -> None:
             # subsequent confirmed failure can be reported again.
             checked_at=now if raw=='active' or (raw in ('inactive','failed') and state!='active') or not old else old[2]
             sql.health_upsert(db,'service_health',('name','state','failures','checked_at','changed_at'),'name',(name,state,failures,checked_at,now))
-            reconfirmed=bool(old and raw in ('inactive','failed') and state=='inactive' and previous=='inactive' and not monitor.sample_fresh(old[2],now,monitor.HEALTH_MAX_AGE))
-            if (state!=previous and (state=='inactive' or (state=='active' and previous=='inactive'))) or reconfirmed:
-                db.execute('INSERT INTO pending_notifications(camera_id,source,state,created_at) VALUES(NULL,?,?,?)',(name,'service_up' if state=='active' else 'service_down',now))
+            if raw=='active' or (raw in ('inactive','failed') and state=='inactive'):
+                from . import notification_policy
+                notification_policy.observe(db,'service',name,None,'service_up' if raw=='active' else 'service_down',now)

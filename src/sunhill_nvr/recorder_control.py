@@ -6,6 +6,7 @@ snapshot. The archive is still the authoritative source of published files.
 """
 from __future__ import annotations
 import contextlib
+from collections import OrderedDict
 import hashlib
 import json
 import logging
@@ -13,6 +14,7 @@ import os
 import stat
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from . import database, workers, storage_paths, sql_dialect
@@ -121,7 +123,7 @@ class RecorderControl:
     def __init__(self,cfg,*,start=True):
         self.cfg=cfg;self.lock=threading.Lock();self.stop=threading.Event()
         self.snapshot=None;self.generation=0;self.epoch=0;self.restored=None
-        self.health=None;self.audio={};self.paused=False
+        self.health=None;self.health_at=None;self.audio={};self.notifications=OrderedDict();self.paused=False
         if workers.writes_permitted():
             try:self.snapshot=load_cache(cfg)
             except (OSError,ValueError,TypeError):pass
@@ -134,7 +136,7 @@ class RecorderControl:
     def pause(self):
         with self.lock:
             if not self.paused:
-                self.epoch+=1;self.snapshot=None;self.restored=None;self.health=None;self.audio.clear();self.paused=True
+                self.epoch+=1;self.snapshot=None;self.restored=None;self.health=None;self.health_at=None;self.audio.clear();self.notifications.clear();self.paused=True
                 try:remove_cache(self.cfg)
                 except OSError:logging.exception('Cannot invalidate recorder cache during maintenance')
 
@@ -147,10 +149,16 @@ class RecorderControl:
         with self.lock:
             if self.paused:return
             self.health=(set(worker.corrupt_cameras),set(worker.blocked_cameras),set(worker.preparation_failures),
-                         set(worker.process_failures) if process_known else None)
+                         set(worker.process_failures) if process_known else None,set(worker.notification_blocked_cameras))
+            self.health_at=int(time.time())
             for slug,value in worker.audio_observations.items():
                 if slug not in self.audio or value[0]>=self.audio[slug][0]:self.audio[slug]=value
             worker.audio_observations.clear()
+            for key,value in worker.notification_observations.items():
+                self.notifications[key]=value
+                self.notifications.move_to_end(key)
+                if len(self.notifications)>4096:self.notifications.popitem(last=False)
+            worker.notification_observations.clear()
 
     def refresh(self):
         with self.lock:
@@ -175,17 +183,20 @@ class RecorderControl:
                             logging.warning('Cannot persist recorder configuration; using validated live settings')
                     self.snapshot=snap;self.generation+=1
                     if self.restored is None:self.restored=frozenset(faults)
-                    health=self.health;audio=dict(self.audio)
+                    health=self.health;health_at=self.health_at;audio=dict(self.audio);notifications=dict(self.notifications)
                 if health is not None and workers.writes_permitted():
                     try:
-                        workers.update_recorder_faults(db,health[0],blocked=health[1],staging=health[2],process=health[3])
+                        workers.update_recorder_faults(db,health[0],blocked=health[1],staging=health[2],process=health[3],observed_at=health_at,notification_blocked=health[4])
                         workers.update_recorder_audio(db,audio)
+                        workers.update_recorder_notifications(db,notifications)
                     except Exception as error:
                         logging.warning('Recorder health write deferred: %s',type(error).__name__)
                     else:
                         with self.lock:
                             for slug,value in audio.items():
                                 if self.audio.get(slug)==value:self.audio.pop(slug,None)
+                            for key,value in notifications.items():
+                                if self.notifications.get(key)==value:self.notifications.pop(key,None)
         except database.DB_ERRORS as error:
             # Keep the last validated snapshot. Do not retry a transaction on
             # the same failed/unknown-outcome connection.

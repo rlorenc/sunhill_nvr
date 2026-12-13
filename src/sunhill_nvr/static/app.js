@@ -6,6 +6,9 @@ let layouts = [];
 let activeCamera = null;
 let records = [];
 let eventMarkers = [];
+let archiveEventPage=0;
+const ARCHIVE_EVENT_LIST_PAGE=200;
+let archiveEventPositions=new WeakMap();
 let recordPosition = 0;
 let playbackGeneration = 0;
 let archiveLoadGeneration = 0;
@@ -427,7 +430,7 @@ function element(tag, text, className) {
   const node=document.createElement(tag);if(text)node.textContent=text;if(className)node.className=className;return node;
 }
 function formData(form) { return Object.fromEntries(new FormData(form)); }
-async function archivePages(url,key,stillCurrent=()=>true,signal=null){
+async function archivePages(url,key,stillCurrent=()=>true,signal=null,onPage=null){
   const items=[];let cursor=null;const seen=new Set();
   do {
     if(!stillCurrent())return {[key]:[]};
@@ -438,6 +441,7 @@ async function archivePages(url,key,stillCurrent=()=>true,signal=null){
     cursor=page.next_cursor||null;
     if(cursor&&(typeof cursor!=='string'||seen.has(cursor)||seen.size>=100))throw new Error('Nie można wczytać pełnej listy archiwum.');
     if(cursor)seen.add(cursor);
+    if(onPage)onPage(items,Boolean(cursor));
   } while(cursor);
   return {[key]:items};
 }
@@ -915,7 +919,7 @@ $('archive-month-next').addEventListener('click',()=>changeArchiveMonth(1));
 $('archive-calendar-panel').addEventListener('keydown',event=>{if(event.key==='Escape'){$('archive-calendar-panel').open=false;$('archive-date-label').focus();}});
 function resetArchiveContents(){
   clearArchiveBuffers();archiveAutoRecovery=null;setArchiveNote('');
-  records=[];eventMarkers=[];recordPosition=0;archiveRecordId=null;archiveRequestedDate=null;archiveScrubbing=false;
+  records=[];eventMarkers=[];archiveEventPage=0;archiveEventPositions=new WeakMap();recordPosition=0;archiveRecordId=null;archiveRequestedDate=null;archiveScrubbing=false;
   $('timeline-track').replaceChildren();syncArchiveEventKinds();$('events').replaceChildren();if($('archive-detection-overlay'))$('archive-detection-overlay').hidden=true;
   setArchiveTimelinePosition(0);$('timeline-time').textContent='00:00:00';$('archive-status').textContent='';$('archive-events-status').textContent='';
   updateArchiveControls();
@@ -994,9 +998,12 @@ async function loadArchive(autoStart=false) {
     if(mobileArchive()){eventMarkers=[];return true;}
     // Events are optional metadata. Never delay the video for them or the calendar.
     $('archive-events-status').textContent='Wczytywanie zdarzeń…';
-    void archivePages(`/api/cameras/${camera.id}/events?date=${encodeURIComponent(date)}`,'events',current,signal).then(data=>{
-      if(!current())return;eventMarkers=data.events.filter(e=>!removedDetection(e.type));renderTimeline();renderEvents();$('archive-events-status').textContent=eventMarkers.length?'':'Brak zdarzeń.';
-    }).catch(error=>{if(current())$('archive-events-status').textContent='Nie udało się pobrać zdarzeń: '+error.message;});
+    let receivedEvents=false;
+    void archivePages(`/api/cameras/${camera.id}/events?date=${encodeURIComponent(date)}`,'events',current,signal,(items,more)=>{
+      if(!current())return;receivedEvents=true;
+      eventMarkers=items.filter(e=>!removedDetection(e.type));renderTimeline();renderEvents();
+      $('archive-events-status').textContent=more?('Wczytywanie zdarzeń… '+eventMarkers.length):eventMarkers.length?'':'Brak zdarzeń.';
+    }).catch(error=>{if(current())$('archive-events-status').textContent='Nie udało się pobrać '+(receivedEvents?'pełnej listy zdarzeń: ':'zdarzeń: ')+error.message;});
     return true;
   }catch(e){if(current()){$('archive-status').textContent=e.message;notify(e.message);}return false;}
 }
@@ -1395,17 +1402,36 @@ function renderTimeline(){
   const spans=records.flatMap(timelineSpans).sort((a,b)=>a[0]-b[0]);const merged=[];for(const span of spans){const last=merged[merged.length-1];if(last&&span[0]<=last[1]+0.01)last[1]=Math.max(last[1],span[1]);else merged.push(span.slice());}
   const protectedSpans=mobile?[]:records.filter(r=>r.protected).flatMap(timelineSpans);
   const selected=$('event-filter').value;
-  const markers=mobile?[]:eventMarkers.filter(item=>selected==='all'||item.type===selected).map(event=>({event,position:eventSeconds(event.day_timestamp??event.timestamp)}));
   track.replaceChildren();
   Array.from($('archive-ruler').children).forEach((node,i)=>{const sec=start+i*width/4;node.textContent=sec===86400?'24:00':clock(sec).slice(0,5);});
   function blockSpan(kind,a,b){a=Math.max(a,start);b=Math.min(b,end);if(b<=a)return;const block=element('span',null,kind);block.style.left=((a-start)/width*100)+'%';block.style.width=((b-a)/width*100)+'%';track.append(block);}
   for(const [a,b] of merged)blockSpan('timeline-segment',a,b);
   for(const [a,b] of protectedSpans)blockSpan('timeline-protected',a,b);
-  for(const {event,position} of markers){if(position<start||position>=end)continue;const marker=element('span',null,'timeline-event');marker.style.left=((position-start)/width*100)+'%';marker.title=event.type;marker.dataset.kind=event.type;track.append(marker);}
+  // Multiple events at the same visible pixel/type need only one marker.
+  // The full event objects remain available in the paginated list and overlays.
+  const pixels=track.clientWidth>0?Math.ceil(track.clientWidth):1200;
+  const bins=new Map();
+  if(!mobile)for(const event of eventMarkers){
+    if(selected!=='all'&&event.type!==selected)continue;
+    const position=archiveEventPosition(event);
+    if(position<start||position>=end)continue;
+    const key=event.type+'|'+Math.floor((position-start)*pixels/width);
+    const bin=bins.get(key);
+    if(bin)bin.count++;else bins.set(key,{event,position,count:1});
+  }
+  for(const {event,position,count} of bins.values()){
+    const marker=element('span',null,'timeline-event');marker.style.left=((position-start)/width*100)+'%';marker.title=event.type+(count>1?' ('+count+' zdarzeń)':'');marker.dataset.kind=event.type;track.append(marker);
+  }
   $('archive-window').value=String(archiveWindowStart);
   if(records.some(r=>r.utc_second))notify('Uwaga: część nagrań ma niejednoznaczną godzinę po zmianie czasu.');
 }
 function eventSeconds(timestamp){archiveClockFormatters();const pieces=archiveSecondsFormatter.formatToParts(new Date(timestamp*1000));const get=(type)=>Number(pieces.find(p=>p.type===type).value);return get('hour')*3600+get('minute')*60+get('second');}
+function archiveEventPosition(event){
+  const timestamp=event.day_timestamp??event.timestamp,zone=me.timezone;
+  let value=archiveEventPositions.get(event);
+  if(!value||value.zone!==zone||value.timestamp!==timestamp){value={zone,timestamp,position:eventSeconds(timestamp)};archiveEventPositions.set(event,value);}
+  return value.position;
+}
 const removedDetection=kind=>['package','line_cross','intrusion','abandoned'].includes(kind);
 const eventLabels={motion:'Ruch',person:'Człowiek',vehicle:'Pojazd',animal:'Zwierzę',face:'Twarz',plate:'Tablica rejestracyjna',visitor:'Dzwonek',tamper:'Sabotaż'};
 function eventLabel(kind){return eventLabels[kind]||({line_cross:'Przekroczenie linii',intrusion:'Wtargnięcie',abandoned:'Pozostawiony przedmiot',plate:'Tablica rejestracyjna',object:'Obiekt'})[kind]||kind;}
@@ -1419,12 +1445,24 @@ function seekToEvent(event){
 }
 function renderEvents(){
   const area=$('events');area.replaceChildren();const selected=$('event-filter').value;
-  for(const event of eventMarkers.filter(e=>selected==='all'||e.type===selected)){
+  const filtered=eventMarkers.filter(e=>selected==='all'||e.type===selected);
+  const pages=Math.max(1,Math.ceil(filtered.length/ARCHIVE_EVENT_LIST_PAGE));
+  archiveEventPage=Math.max(0,Math.min(pages-1,archiveEventPage));
+  const offset=archiveEventPage*ARCHIVE_EVENT_LIST_PAGE;
+  for(const event of filtered.slice(offset,offset+ARCHIVE_EVENT_LIST_PAGE)){
     const fold=event.fold===0||event.fold===1?String(event.fold):'';
     const suffix=fold===''?'':` (${Number(fold)+1}. wystąpienie)`;
     const duration=event.ended_at!=null?` · ${Math.max(0,event.ended_at-event.timestamp)} s`:'';
-    const button=element('button',clock(eventSeconds(event.day_timestamp??event.timestamp))+suffix+' - '+eventLabel(event.type)+duration+(event.zone?' · '+event.zone:''));
+    const button=element('button',clock(archiveEventPosition(event))+suffix+' - '+eventLabel(event.type)+duration+(event.zone?' · '+event.zone:''));
     button.addEventListener('click',()=>seekToEvent(event));area.append(button);
+  }
+  if(pages>1){
+    const navigation=element('div',null,'timeline-actions');
+    const previous=element('button','Poprzednie');previous.disabled=archiveEventPage===0;
+    previous.addEventListener('click',()=>{archiveEventPage--;renderEvents();});
+    const next=element('button','Kolejne');next.disabled=archiveEventPage===pages-1;
+    next.addEventListener('click',()=>{archiveEventPage++;renderEvents();});
+    navigation.append(previous,element('span',(offset+1)+' - '+Math.min(filtered.length,offset+ARCHIVE_EVENT_LIST_PAGE)+' / '+filtered.length),next);area.append(navigation);
   }
 }
 // A box belongs to a single observation, never the whole event duration.
@@ -1545,7 +1583,7 @@ function eventSettingsPanel(camera){
   }catch(error){status.textContent=error.message;}finally{busy=false;}}
   void load();panel.addEventListener('toggle',()=>{if(panel.open)void load();});return panel;
 }
-$('event-filter').addEventListener('change',()=>{renderEvents();renderTimeline();});
+$('event-filter').addEventListener('change',()=>{archiveEventPage=0;renderEvents();renderTimeline();});
 let backupRefreshPending=false;
 async function refreshBackup(){
   if(backupRefreshPending||document.hidden||mobileArchive()||!me||me.role!=='admin'||$('admin-view').hidden||$('backup-admin').hidden)return;

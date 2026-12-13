@@ -8,6 +8,10 @@ media = os.environ.get('SUNHILL_WEB_ROLE') == 'media'
 workers = 1 if media else 2
 bind = '127.0.0.1:8089' if media else '127.0.0.1:8088'
 worker_class = 'gthread'
+# Gunicorn 25.1+ adds a control socket incompatible with our read-only sandbox.
+from gunicorn.config import KNOWN_SETTINGS
+if any(setting.name == 'control_socket_disable' for setting in KNOWN_SETTINGS):
+    control_socket_disable = True
 maximum = int(os.environ.get('SUNHILL_MEDIA_MAX_THREADS' if media else 'SUNHILL_WEB_MAX_THREADS', str(web_capacity.MEDIA_MAX if media else web_capacity.DEFAULT_MAX)))
 _instance = load(Path(os.environ.get('SUNHILL_CONFIG', '/opt/sunhill-nvr/config/config.json')))
 threads = web_capacity.thread_count(web_capacity.inventory(database.target(_instance)), maximum, media=media)

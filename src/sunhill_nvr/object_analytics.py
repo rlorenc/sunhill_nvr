@@ -12,7 +12,7 @@ import secrets
 import logging
 import http.client
 import xml.etree.ElementTree as ET
-from . import database, workers, onvif_metadata, native_capabilities, baichuan_metadata, device_diagnosis, sql_dialect as sql
+from . import database, workers, onvif_metadata, native_capabilities, baichuan_metadata, device_diagnosis, object_events, sql_dialect as sql
 
 from .observation_rate import ObservationRate, signature as observation_signature
 
@@ -40,12 +40,14 @@ def save_options(db,cid,data):
     if not sql.lock_camera(db,cid):raise ValueError('unknown camera')
     sql.upsert(db,'camera_metadata_options',('camera_id', 'enabled', 'retention_days', 'rules_json', 'source_mode'),('camera_id',),('enabled', 'retention_days', 'rules_json', 'source_mode'),(cid,int(data['enabled']),7,json.dumps(data['rules'],separators=(',',':')),mode))
     if not data['enabled']:
+        object_events.reset(db,cid)
         db.execute('DELETE FROM camera_metadata_latest WHERE camera_id=?',(cid,));db.execute('DELETE FROM camera_metadata_status WHERE camera_id=?',(cid,))
 
 
 def clear_current(db,cid):
     """Invalidate current observations atomically with a changed camera target."""
     sql.lock_camera(db,cid)
+    object_events.reset(db,cid)
     db.execute('DELETE FROM camera_metadata_latest WHERE camera_id=?',(cid,))
     db.execute('DELETE FROM camera_metadata_status WHERE camera_id=?',(cid,))
 
@@ -57,7 +59,9 @@ def status(db,cid,url,state,*,expected_fingerprint=None):
         if expected_fingerprint is not None and native_capabilities.key(db,cid)!=expected_fingerprint:return False
         if db.execute('SELECT d.main_url,c.enabled,COALESCE(o.enabled,1) FROM camera_details d JOIN cameras c ON c.id=d.camera_id LEFT JOIN camera_metadata_options o ON o.camera_id=c.id WHERE c.id=?',(cid,)).fetchone()!=(url,1,1):return False
         sql.upsert(db,'camera_metadata_status',('camera_id', 'state', 'checked_ms'),('camera_id',),('state', 'checked_ms'),(cid,state,int(time.time()*1000)))
-        if state!='active':db.execute('DELETE FROM camera_metadata_latest WHERE camera_id=?',(cid,))
+        if state!='active':
+            object_events.reset(db,cid)
+            db.execute('DELETE FROM camera_metadata_latest WHERE camera_id=?',(cid,))
     return True
 
 
@@ -74,7 +78,7 @@ def snapshot(db,cid,url,stamp,objects,session,received=None, *, source="active",
         fingerprint=native_capabilities.key(db,cid)
         if expected_fingerprint is not None and fingerprint!=expected_fingerprint:raise InterruptedError()
         if db.execute('SELECT d.main_url,c.enabled,COALESCE(o.enabled,1) FROM camera_details d JOIN cameras c ON c.id=d.camera_id LEFT JOIN camera_metadata_options o ON o.camera_id=c.id WHERE c.id=?',(cid,)).fetchone()!=(url,1,1):raise InterruptedError()
-        current=db.execute('SELECT stamp_ms,session,received_ms FROM camera_metadata_latest WHERE camera_id=?',(cid,)).fetchone()
+        current=db.execute('SELECT stamp_ms,session,received_ms,objects_json FROM camera_metadata_latest WHERE camera_id=?',(cid,)).fetchone()
         if current and received-current[2]<=3000 and (stamp<current[0] or (current[1]==session and stamp==current[0] and evidence is None)):return False
         if evidence is not None:
             if evidence:native_capabilities.record(db,cid,evidence,fingerprint=fingerprint)
@@ -92,21 +96,11 @@ def snapshot(db,cid,url,stamp,objects,session,received=None, *, source="active",
                 sql.insert_once(db,'camera_metadata_history',('camera_id', 'stamp_ms', 'objects_json', 'session'),('camera_id', 'stamp_ms'),(cid,stamp,raw,session))
             else:
                 sql.upsert(db,'camera_metadata_history',('camera_id', 'stamp_ms', 'objects_json', 'session'),('camera_id', 'stamp_ms'),('objects_json', 'session'),(cid,stamp,raw,session))
-            # Class markers are observations from the device, not local AI.
-            # Collapse consecutive samples only within the same native session.
-            # Alarm-derived events remain independent: one transport cannot
-            # close another transport's alarm. Display suppresses fully covered
-            # duplicate object intervals, irrespective of arrival order.
+            # Qualify class markers on native samples; raw history above stays unchanged.
             if db.execute('SELECT COALESCE((SELECT enabled FROM camera_event_options WHERE camera_id=?),1)',(cid,)).fetchone()[0]:
+                previous=(current[0],current[1],json.loads(current[3])) if current else None
+                object_events.observe(db,cid,fingerprint,stamp,session,objects,previous=previous)
                 seconds=stamp//1000
-                kinds={o['kind'] for o in objects if o['kind'] in ('person','vehicle','animal','face','motion','tamper','visitor')}
-                prior={o['kind'] for o in json.loads(last[1])} if last and (last[2]==session or (evidence is not None and (last[2].startswith('native:fused:') or session.startswith('native:fused:')))) and 0<=stamp-last[0]<=2000 else set()
-                for kind in sorted(kinds):
-                    previous=db.execute("SELECT id,ended_at FROM event_markers WHERE camera_id=? AND event_type=? AND source='camera-object' ORDER BY started_at DESC LIMIT 1",(cid,kind)).fetchone()
-                    if kind in prior and previous and 0<=seconds-previous[1]<=2:
-                        db.execute('UPDATE event_markers SET ended_at=?,last_seen=? WHERE id=?',(seconds,seconds,previous[0]))
-                    else:
-                        sql.insert_once(db,'event_markers',('camera_id', 'started_at', 'ended_at', 'event_type', 'source', 'last_seen'),('camera_id', 'started_at', 'event_type', 'source'),(cid,seconds,seconds,kind,'camera-object',seconds))
                 if any(o.get('plate_number') for o in objects):
                     sql.insert_once(db,'event_markers',('camera_id', 'started_at', 'ended_at', 'event_type', 'source', 'last_seen'),('camera_id', 'started_at', 'event_type', 'source'),(cid,seconds,seconds,'plate','camera-plate',seconds))
     return True

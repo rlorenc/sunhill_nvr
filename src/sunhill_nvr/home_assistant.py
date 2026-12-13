@@ -31,9 +31,16 @@ def build_request(base_url: str, token: str, *, camera_id: str, state: str, deta
         raise ValueError('invalid event')
     payload={'camera':camera_id,'state':state}
     if details is not None:
-        if not state.startswith('backup_') or not isinstance(details,dict):raise ValueError('invalid event details')
-        # Only structured status fields, never request JSON or credentials.
-        payload.update({k:v for k,v in details.items() if k in ('job_id','event_id','incident_id','start','end','status','protocol','attempts','error','cameras','files','bytes','reused_files','reused_bytes')})
+        if not isinstance(details,dict):raise ValueError('invalid event details')
+        if state.startswith('backup_'):
+            # Only structured status fields, never request JSON or credentials.
+            payload.update({k:v for k,v in details.items() if k in ('job_id','event_id','incident_id','start','end','status','protocol','attempts','error','cameras','files','bytes','reused_files','reused_bytes')})
+        else:
+            from .cameras import SLUG
+            cameras=details.get('cameras')
+            if set(details)!={'cameras'} or not isinstance(cameras,list) or not 2<=len(cameras)<=100 or cameras[0]!=camera_id or any(not isinstance(c,str) or not SLUG.fullmatch(c) for c in cameras) or len(set(cameras))!=len(cameras):
+                raise ValueError('invalid camera group')
+            payload['cameras']=cameras
     data=json.dumps(payload,ensure_ascii=False).encode('utf-8')
     return urllib.request.Request(base_url.rstrip('/') + '/api/events/sunhill_nvr',
                                   data=data, method='POST',

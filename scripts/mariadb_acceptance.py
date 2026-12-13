@@ -55,7 +55,9 @@ MANDATORY=('test_fresh_schema_setup_and_snapshot_roundtrip','test_native_archive
            'test_native_parallel_index_checkpoint_busy_camera',
            'test_native_distinct_backup_incidents_and_total_budget',
            'test_native_reservation_cleanup_keeps_queued_and_running',
-           'test_native_system_audit_readonly_schema_size_and_status')
+           'test_native_system_audit_readonly_schema_size_and_status',
+           'test_native_ha_distinct_segment_group_retry_and_recovery','test_native_ha_maintenance_legacy_and_persistent_fault',
+           'test_native_qualified_object_events_preserve_history','test_native_indexed_event_pages_match_legacy_and_scale')
 
 
 def require_isolated():
