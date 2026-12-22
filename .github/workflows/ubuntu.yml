@@ -24,6 +24,7 @@ jobs:
           node tests/archive_watchdog.js
           node tests/sync_seek.js
           node tests/live_recovery.js
+          node tests/metadata_timeout.js
       - name: Test browser layout, digital zoom and actual MP4 decoding
         run: |
           sudo apt-get install -y python3-venv
@@ -40,7 +41,6 @@ jobs:
           "$RUNNER_TEMP/sunhill-browser-verify/bin/python" tests/archive_mobile_browser.py
           "$RUNNER_TEMP/sunhill-browser-verify/bin/python" tests/archive_window_browser.py
           "$RUNNER_TEMP/sunhill-browser-verify/bin/python" tests/detection_boxes_browser.py
-          "$RUNNER_TEMP/sunhill-browser-verify/bin/python" tests/sync_layout_browser.py
           "$RUNNER_TEMP/sunhill-browser-verify/bin/python" tests/montage_browser.py
           "$RUNNER_TEMP/sunhill-browser-verify/bin/python" tests/statistics_poll_browser.py
       - name: Run Python and Ubuntu configuration tests (including root-owned fixtures)

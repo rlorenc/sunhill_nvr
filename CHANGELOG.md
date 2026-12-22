@@ -1,5 +1,19 @@
 # Historia zmian Sunhill NVR
 
+## 3.0.25 - 21 grudnia 2026 r. - kandydat
+
+- A1. Pełny skan ponawia dzień po znalezieniu świeżo skopiowanego starszego MP4. Przed czyszczeniem zdarzeń i ramek ponownie sprawdza pokrycie na dysku i wycofuje partię przy zmianie katalogu.
+- A2. Problem publikacji pliku starej sesji nie wyłącza nadzoru bieżącego FFmpeg. Ochrona przy awarii wspólnego magazynu pozostaje.
+- A3. Samo audio po zaniku obrazu nie utrzymuje odbiornika Baichuan w nieskończoność. Brak detekcji przy prawidłowym wideo nadal jest dozwolony na znanym profilu.
+- A4. Obowiązkowy test synchronizacji 11 kamer działa w zadaniu przeznaczonym dla izolowanej MariaDB. Usunięto zależność tej próby od dawnego mechanizmu SQLite.
+- A5. Wygasanie starych ramek live, limity czasu pobierania i ochrona przed spóźnionymi odpowiedziami w live i synchronizacji.
+- A6. HA ponownie sprawdza aktualność kolejki i skład grup po każdym wywołaniu HTTP.
+- A7. Wspólny próg braku nagrań RTSP w usłudze i raporcie oraz opis w panelu. Dla segmentu 60 s minimum wynosi 180 s. Domyślna wartość 900 s pozostaje bez zmian.
+- A8. Odczyt zdarzeń partiami z zachowaniem całej sekundy granicznej, uprawnień, stronicowania i reguł widoczności źródeł.
+- A9. Niski procent wolnego miejsca w archiwum i stagingu przy zachowaniu progu nagrywania daje ostrzeżenie. Zejście poniżej progu daje błąd. Odrębne kontrole bazy, eksportów i systemu pozostają.
+
+Na Pythonie 3.12.16 i 3.13.5 po 617 zaliczonych, 153 pominiętych i 0 niepowodzeń. Node 5/5. W testach uporządkowano też zamykanie gniazda PASV i połączenia bazy testowej. Odbiór docelowy otwarty zgodnie ze STATUS.md.
+
 ## 3.0.24 - ciągłość potwierdzonych profili Baichuan (kandydat)
 
 Baza 3.0.23 (`5ef2415f43ce2ca1f5d00f24be93a40ac403570c`), SHA-256 oraz 395 plików zgodne z HEAD. Użytkownik: nie dodawać diagnostyki, liczników, tabel, połączeń ani zwiększać częstotliwości zapisu; zachować 2 s i poprawki 3.0.23. Wszystkie 11 kamer z dowodem `baichuan_main_boxes`, 2432/2432 próbki MAIN z obiektami, pięć unavailable, trzy stare i trzy świeże; cykliczny brak AI Mark MAIN/SUB. Porównanie z 2.0.8 (`50e3850`): dekodowanie AI Mark, BcMedia, autoryzacja, parser ONVIF, limity publikacji i wybór profili identyczne. Migracja zmieniła operacje DB; izolacja błędów i reuse z 3.0.23 zachowane. Nie potwierdzono dokładnej przyczyny pogorszenia po migracji.

@@ -13,8 +13,12 @@ jobs:
       - name: Install disposable database and connector
         run: |
           sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server python3-mariadb-connector python3-cryptography ffmpeg
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server python3-mariadb-connector python3-cryptography ffmpeg python3-venv
           sudo systemctl start mariadb
           sudo /usr/bin/python3 -c 'import mariadb; print(mariadb.__version__)'
-      - name: Run native schema and InnoDB runtime tests (no skips)
-        run: sudo /usr/bin/python3 scripts/mariadb_acceptance.py --confirm-isolated-vm
+          /usr/bin/python3 -m venv --system-site-packages "$RUNNER_TEMP/sunhill-native"
+          "$RUNNER_TEMP/sunhill-native/bin/pip" install playwright==1.57.0
+      - name: Run native InnoDB tests and authenticated 11-camera playback (no skips)
+        run: |
+          browser=$(command -v google-chrome)
+          sudo env SUNHILL_BROWSER_EXECUTABLE="$browser" "$RUNNER_TEMP/sunhill-native/bin/python" scripts/mariadb_acceptance.py --confirm-isolated-vm --sync-browser

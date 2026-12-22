@@ -73,7 +73,11 @@ class ReconcileDeferred(RuntimeError):
     """The caller must retry the durable interval; committed batches are safe."""
 
 
-def _delete_batches(db, table, key, predicate, parameters, guard, *, batch_size, order=None, should_stop=lambda:False):
+class CoverageChanged(ReconcileDeferred):
+    """The index no longer proves a gap for this camera."""
+
+
+def _delete_batches(db, table, key, predicate, parameters, guard, *, batch_size, order=None, should_stop=lambda:False, proof=None):
     from . import workers
     deleted=0
     order=key if order is None else order
@@ -81,24 +85,39 @@ def _delete_batches(db, table, key, predicate, parameters, guard, *, batch_size,
         if should_stop():raise ReconcileDeferred('metadata reconciliation budget exhausted')
         # Key lookup may be expensive on a large index; do not hold the write
         # lock during that scan. The delete rechecks the full predicate.
-        keys=[row[0] for row in db.execute(
-            f'SELECT {key} FROM {table} WHERE {predicate} ORDER BY {order} LIMIT ?',
-            (*parameters,batch_size)).fetchall()]
-        if not keys:return deleted
+        columns=key if proof is None or key=='stamp_ms' else 'id,started_at,ended_at'
+        rows=db.execute(f'SELECT {columns} FROM {table} WHERE {predicate} ORDER BY {order} LIMIT ?',
+                        (*parameters,batch_size)).fetchall()
+        if not rows:return deleted
+        keys=[row[0] for row in rows]
+        if proof is not None:
+            for row in rows:
+                lo,hi=(row[0],row[0]) if key=='stamp_ms' else (row[1]*1000,row[2]*1000)
+                if not proof.verify(lo,hi):raise CoverageChanged()
+            if not proof.stable():raise CoverageChanged()
         with db:
             # The archive stability flock guards the coverage plan. InnoDB
             # only needs a bounded DML transaction for each delete batch.
             db.begin()
             if not workers.writes_permitted() or not guard():raise RuntimeError('archive changed during AI metadata reconciliation')
-            count=db.execute(f'DELETE FROM {table} WHERE {predicate} AND {key} IN ({",".join("?" for _ in keys)})',
-                             (*parameters,*keys)).rowcount
+            # A marker may have been extended between planning and this
+            # transaction. Delete only the exact intervals that were checked.
+            if proof is not None and key=='id':
+                selected='(id,started_at,ended_at) IN ('+','.join(['(?,?,?)']*len(rows))+')'
+                values=tuple(value for row in rows for value in row)
+            else:
+                selected=key+' IN ('+','.join('?' for _ in keys)+')'
+                values=keys
+            count=db.execute(f'DELETE FROM {table} WHERE {predicate} AND {selected}',
+                             (*parameters,*values)).rowcount
             if not workers.writes_permitted() or not guard():raise RuntimeError('archive changed during AI metadata reconciliation')
+            if proof is not None and not proof.stable():raise CoverageChanged()
         deleted+=count
         # If rows changed concurrently, reselect the next eligible batch. A
         # vanished or newly open event cannot be removed by its stale ID.
 
 
-def reconcile(db, *, guard, complete=False, removed=(), now=None, batch_size=DELETE_BATCH, camera=None, should_stop=lambda:False):
+def reconcile(db, *, guard, complete=False, removed=(), now=None, batch_size=DELETE_BATCH, camera=None, should_stop=lambda:False, config=None):
     """Caller holds metadata_reconcile_guard (stable index and archive).
 
     Each batch is atomic. Previous verified batches remain committed if a
@@ -131,6 +150,10 @@ def reconcile(db, *, guard, complete=False, removed=(), now=None, batch_size=DEL
                     AND ended_at IS NOT NULL AND started_at>=? AND started_at<? AND ended_at>=started_at AND ended_at<? LIMIT 1""",
                 (cid,lo,hi,cid,lo,hi,cid,math.ceil(lo/1000),math.ceil(hi/1000),math.ceil(hi/1000))).fetchone() is not None
         if not scope or not pending(scope[0][0],scope[-1][1]):continue
+        proof=None
+        if complete and config is not None:
+            from .scoped_coverage import HistoryProof
+            proof=HistoryProof(db,config,slug,cutoff,guard,should_stop)
         full_coverage=intervals(db.execute('SELECT utc_first,utc_second,duration FROM recordings WHERE camera=?',(slug,))) if complete else None
         if complete and full_coverage is None:continue
         for start,end in scope:
@@ -140,7 +163,7 @@ def reconcile(db, *, guard, complete=False, removed=(), now=None, batch_size=DEL
             for lo,hi in gaps(covered,start,min(end,cutoff)):
                 for table in ('camera_metadata_history','camera_motion_history'):
                     deleted+=_delete_batches(db,table,'stamp_ms','camera_id=? AND stamp_ms>=? AND stamp_ms<?',
-                                             (cid,lo,hi),guard,batch_size=batch_size,should_stop=should_stop)
+                                             (cid,lo,hi),guard,batch_size=batch_size,should_stop=should_stop,proof=proof)
                 # Both interval endpoints must be inside this verified gap.
                 # Bound started_at above as well as below, so the existing
                 # (camera_id,started_at,id) index does not scan later history.
@@ -148,12 +171,12 @@ def reconcile(db, *, guard, complete=False, removed=(), now=None, batch_size=DEL
                 # of deleting them based on an impossible time range.
                 lower,upper=math.ceil(lo/1000),math.ceil(hi/1000)
                 deleted+=_delete_batches(db,'event_markers','id',f'camera_id=? AND {NATIVE} AND ended_at IS NOT NULL AND started_at>=? AND started_at<? AND ended_at>=started_at AND ended_at<?',
-                                         (cid,lower,upper,upper),guard,batch_size=batch_size,order='started_at,id',should_stop=should_stop)
+                                         (cid,lower,upper,upper),guard,batch_size=batch_size,order='started_at,id',should_stop=should_stop,proof=proof)
     if not workers.writes_permitted() or not guard():raise RuntimeError('archive changed during AI metadata reconciliation')
     return deleted
 
 
-def reconcile_by_camera(db, *, guard, lock, complete=False, removed=(), now=None, should_stop=lambda:False, batch_size=DELETE_BATCH):
+def reconcile_by_camera(db, *, guard, lock, complete=False, removed=(), now=None, should_stop=lambda:False, batch_size=DELETE_BATCH, config=None, uncertain=None):
     """Refresh coverage under a separate stability lock for each camera.
 
     A competing archive operation may defer a camera, never authorize deletion
@@ -169,10 +192,14 @@ def reconcile_by_camera(db, *, guard, lock, complete=False, removed=(), now=None
         if should_stop():break
         try:
             with lock():
-                deleted+=reconcile(db,guard=guard,complete=complete,removed=removed,now=now,camera=slug,batch_size=batch_size,should_stop=should_stop)
+                deleted+=reconcile(db,guard=guard,complete=complete,removed=removed,now=now,camera=slug,batch_size=batch_size,should_stop=should_stop,config=config)
+        except CoverageChanged:
+            if uncertain is not None:uncertain()
+            continue
         except ReconcileDeferred:
             break
         except RetentionBusy:
+            if uncertain is not None:uncertain()
             deferred.append(slug)
     if deferred:logging.warning('AI archive reconciliation deferred for %d camera(s)',len(deferred))
     return deleted

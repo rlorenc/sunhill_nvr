@@ -1,5 +1,9 @@
 # Wymagania Sunhill NVR
 
+## 3.0.25 - decyzja użytkownika
+
+Wszystkie dziewięć poprawek z audytu 3.0.24 ma trafić do jednego commitu. Zachować istniejące funkcje i zrezygnować z dodatkowej telemetrii. Zakres i numeracja 80 wymagań pozostają bez zmian.
+
 ## 3.0.24 - decyzja użytkownika
 
 Porównać ostatnią wersję SQLite 2.0.8 z 3.0.23 i poprawić potwierdzone problemy ciągłości ramek. Nie dodawać diagnostyki, liczników, nowych tabel, połączeń ani dodatkowej częstotliwości zapisu metadanych. Zachować próg AI 2 s, zmiany odtwarzacza 3.0.23 i pozostałe mechanizmy NVR. Odbiór fizycznych kamer nadal wymagany.

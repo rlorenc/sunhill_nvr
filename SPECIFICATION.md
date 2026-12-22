@@ -1,5 +1,13 @@
 # Uzgodniony zakres Sunhill NVR
 
+## 3.0.25 - stan implementacji po audycie
+
+- Pełny indeks wraca do dnia ze świeżo zmodyfikowanym historycznym MP4. Przed usunięciem historii w lukach sprawdza pliki na dysku i stabilność katalogów. Gdy stan jest niepewny, zachowuje dane.
+- Nadzór nad zapisem rozróżnia problem publikacji starej sesji od awarii bieżącej sesji i zasobów wspólnych. Dla RTSP usługa i raport stosują większą z wartości progu użytkownika i długości segmentu powiększonej o 120 s. Kontrola archiwum i stagingu rozróżnia próg nagrywania, minimum i cel rotacji.
+- Odbiornik Baichuan wykrywa zanik pełnych klatek wideo także przy trwającym audio. Na potwierdzonym profilu poprawne wideo może trwać bez detekcji. Limit żądania ramek w podglądzie wynosi 3 s, w archiwum synchronicznym 5 s. Zaległa odpowiedź nie powinna zastąpić bieżącego obrazu.
+- Lista zdarzeń pobiera kolejne partie w kolejności widoku i uwzględnia wcześniejsze przedziały przy usuwaniu duplikatów. Przed kolejną wysyłką HA aplikacja ustala aktualne alarmy i skład grupy.
+- Test odtwarzania 11 kamer w przeglądarce korzysta z izolowanej MariaDB. Bez zmian schematu, formatów API, progu zdarzenia AI 2 s i sposobu sprzątania stagingu. Statusy wymagań pozostają bez zmian.
+
 ## 3.0.24 - ciągłość potwierdzonych profili Baichuan (kandydat)
 
 Baza 3.0.23 (`5ef2415f43ce2ca1f5d00f24be93a40ac403570c`), SHA-256 oraz 395 plików zgodne z HEAD. Użytkownik: nie dodawać diagnostyki, liczników, tabel, połączeń ani zwiększać częstotliwości zapisu; zachować 2 s i poprawki 3.0.23. Wszystkie 11 kamer z dowodem `baichuan_main_boxes`, 2432/2432 próbki MAIN z obiektami, pięć unavailable, trzy stare i trzy świeże; cykliczny brak AI Mark MAIN/SUB. Porównanie z 2.0.8 (`50e3850`): dekodowanie AI Mark, BcMedia, autoryzacja, parser ONVIF, limity publikacji i wybór profili identyczne. Migracja zmieniła operacje DB; izolacja błędów i reuse z 3.0.23 zachowane. Nie potwierdzono dokładnej przyczyny pogorszenia po migracji.

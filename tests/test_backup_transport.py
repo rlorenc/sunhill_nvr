@@ -33,6 +33,7 @@ class WireFTP(socketserver.BaseRequestHandler):
             elif cmd=='MKD':
                 target=cwd.rstrip('/')+'/'+arg;server.dirs.add(target);reply('257 directory created')
             elif cmd in ('PASV','EPSV'):
+                if data_listener:data_listener.close()
                 data_listener=socket.socket();data_listener.bind(('127.0.0.1',0));data_listener.listen();data_listener.settimeout(4);port=data_listener.getsockname()[1]
                 reply('229 Entering Extended Passive Mode (|||'+str(port)+'|)' if cmd=='EPSV' else f'227 Entering Passive Mode (127,0,0,1,{port//256},{port%256})')
             elif cmd in ('STOR','RETR','NLST'):

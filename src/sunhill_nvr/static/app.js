@@ -1517,11 +1517,24 @@ function alignedLiveObservation(state,video,frame){
   const match=state.buffer.filter(item=>item.received_ms<=target+300&&item.received_ms>=target-1200).sort((a,b)=>b.received_ms-a.received_ms)[0];
   return match||null;
 }
-let nativePollBusy=false;const nativeTracks=new Map();
+let nativePollBusy=false,nativeExpiry=null;const nativeTracks=new Map();
 async function pollNativeObjects(){
   if(mobileArchive()||nativePollBusy||!me||document.hidden||$('camera-view').hidden)return;
-  nativePollBusy=true;const owner=me.id;let frames={};try{const result=await api('/api/metadata/live');frames=result.cameras||{};}catch(error){}finally{nativePollBusy=false;}
-  if(!me||me.id!==owner||$('camera-view').hidden){nativeTracks.clear();return;}
+  nativePollBusy=true;
+  const owner=me;
+  let frames={};
+  try{
+    const result=await api('/api/metadata/live','GET',null,3000);
+    frames=result.cameras||{};
+  }catch(error){}finally{nativePollBusy=false;}
+  if(me!==owner||document.hidden||$('camera-view').hidden){nativeTracks.clear();return;}
+  // Expire the overlay independently of the next response.
+  clearTimeout(nativeExpiry);
+  nativeExpiry=setTimeout(()=>{
+    for(const state of nativeTracks.values()){
+      if(state.player.sunhillOverlay)state.player.sunhillOverlay.hidden=true;
+    }
+  },3000);
   const visible=new Set();for(const card of $('cameras').querySelectorAll('.camera')){const id=card.dataset.cameraId;visible.add(id);const player=card.querySelector('video-stream');if(!player?.sunhillOverlay)continue;const frame=frames[id]||null;if(!nativeTracks.has(id)||nativeTracks.get(id).player!==player)nativeTracks.set(id,{session:null,paths:new Map(),player,buffer:[]});const state=nativeTracks.get(id);const aligned=alignedLiveObservation(state,player.video,frame);paintNativeObjects(player.sunhillOverlay,player.video,aligned,state);}
   for(const id of nativeTracks.keys())if(!visible.has(id))nativeTracks.delete(id);
 }
@@ -2264,7 +2277,7 @@ async function drawSyncObjects(item){
   paint();
   if(!item.metadataCache||Math.abs(item.metadataCache.at-instant)>2000){
     if(item.metadataPending||performance.now()<(item.metadataRetryAt||0))return;item.metadataPending=true;
-    try{const data=await api(`/api/cameras/${item.id}/metadata-history?at_ms=${Math.round(instant)}`);if(!current())return;item.metadataCache={at:instant,frames:mergeArchiveObservations(item.metadataCache?.frames||[],data.frames||[],instant)};}
+    try{const data=await api(`/api/cameras/${item.id}/metadata-history?at_ms=${Math.round(instant)}`,'GET',null,5000);if(!current()||!detectionBoxesVisible)return;item.metadataCache={at:instant,frames:mergeArchiveObservations(item.metadataCache?.frames||[],data.frames||[],instant)};}
     catch(error){if(current())item.metadataRetryAt=performance.now()+2000;return;}finally{item.metadataPending=false;if(syncItems.includes(item)&&(generation!==syncGeneration||request!==item.request))void drawSyncObjects(item);}
     paint();
   }

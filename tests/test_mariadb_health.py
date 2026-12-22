@@ -19,16 +19,16 @@ class HealthTests(NativeCase):
  def test_stale_and_recovery_notifications_not_duplicated(self):
     health_service.update(self.db,now=110,stale_after=20)
     self.assertEqual(self.db.execute('SELECT state FROM camera_health').fetchone()[0],'waiting')
-    health_service.update(self.db,now=121,stale_after=20);health_service.update(self.db,now=122,stale_after=20)
+    health_service.update(self.db,now=521,stale_after=20);health_service.update(self.db,now=522,stale_after=20)
     self.assertEqual(self.db.execute('SELECT count(*) FROM pending_notifications').fetchone()[0],1)
-    self.db.execute("INSERT INTO recordings(relative_path,camera,local_time,utc_first,duration,file_size,mtime_ns,generation) VALUES ('cam/1970/01/01/000200.mp4','cam','1970-01-01T00:02:00','1970-01-01T00:02:00+00:00',5,1,1,1)");self.db.commit()
-    health_service.update(self.db,now=123,stale_after=20)
+    self.db.execute("INSERT INTO recordings(relative_path,camera,local_time,utc_first,duration,file_size,mtime_ns,generation) VALUES ('cam/1970/01/01/000840.mp4','cam','1970-01-01T00:08:40','1970-01-01T00:08:40+00:00',5,1,1,1)");self.db.commit()
+    health_service.update(self.db,now=523,stale_after=20)
     self.assertEqual([r[0] for r in self.db.execute('SELECT state FROM pending_notifications ORDER BY id')],[])
  def test_backward_clock_correction_does_not_suppress_missing_recording_alarm(self):
     with self.db:self.db.execute('UPDATE camera_details SET recording_since=10000 WHERE camera_id=1')
     health_service.update(self.db,now=100,stale_after=20)
     self.assertEqual(self.db.execute('SELECT recording_since FROM camera_details').fetchone()[0],100)
-    health_service.update(self.db,now=121,stale_after=20)
+    health_service.update(self.db,now=521,stale_after=20)
     self.assertEqual(self.db.execute('SELECT state FROM camera_health').fetchone()[0],'stale')
     self.assertEqual(self.db.execute('SELECT state FROM pending_notifications').fetchall(),[('stale',)])
  def test_current_fault_snapshot_ignores_outdated_stream_states(self):
@@ -92,12 +92,12 @@ class HealthTests(NativeCase):
     check(2003);self.assertEqual(health_service.deliver(self.db,send=lambda *a,**k:sent.append((k['camera_id'],k['state'])),now=2003),0)
  def test_delivery_retries_without_leaking_token(self):
     from sunhill_nvr import home_assistant
-    health_service.update(self.db,now=121,stale_after=20)
+    health_service.update(self.db,now=521,stale_after=20)
     self.db.executemany('INSERT INTO system_settings VALUES (?,?)',[('ha_url','http://192.0.2.1:8123'),('ha_token','test-token'),('ha_enabled','1')]);self.db.commit()
     def failed(*args,**kwargs):raise home_assistant.NotificationError('unavailable')
-    self.assertEqual(health_service.deliver(self.db,send=failed,now=121),0)
+    self.assertEqual(health_service.deliver(self.db,send=failed,now=521),0)
     self.assertEqual(self.db.execute('SELECT attempts FROM pending_notifications').fetchone()[0],1)
-    calls=[];self.assertEqual(health_service.deliver(self.db,send=lambda *args,**kwargs:calls.append((args,kwargs)),now=121),1)
+    calls=[];self.assertEqual(health_service.deliver(self.db,send=lambda *args,**kwargs:calls.append((args,kwargs)),now=521),1)
     self.assertEqual(calls[0][1]['camera_id'],'cam');self.assertEqual(self.db.execute('SELECT count(*) FROM pending_notifications').fetchone()[0],0)
  def test_notification_delivery_failure_is_visible_until_success_or_disable(self):
     from sunhill_nvr import home_assistant

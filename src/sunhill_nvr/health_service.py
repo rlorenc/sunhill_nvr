@@ -16,6 +16,11 @@ def stale_threshold(db: Connection) -> int:
     if not 60<=value<=86400:raise ValueError('invalid recording threshold')
     return value
 
+def recording_threshold(configured: int, segment: int) -> int:
+    """Allow one closed segment plus publication and indexing lag."""
+    return max(configured,segment+120)
+
+
 def update(db: Connection, *, now: int | None = None, stale_after: int = 900) -> int:
     now=int(time.time()) if now is None else now
     if stale_after<=0:raise ValueError('invalid stale threshold')
@@ -26,7 +31,7 @@ def update(db: Connection, *, now: int | None = None, stale_after: int = 900) ->
         from .recording_settings import segment_seconds
         duration_setting=segment_seconds(db)
         for cid,slug,enabled,mode,started,old,old_checked in rows:
-            effective_stale=max(stale_after,duration_setting+120) if mode=='rtsp' and duration_setting>300 else stale_after
+            effective_stale=recording_threshold(stale_after,duration_setting) if mode=='rtsp' else stale_after
             # A large backward correction of the server clock must not keep a
             # camera in the initial grace period until the old time catches up.
             if type(started) is not int or started<0:
@@ -159,7 +164,10 @@ def deliver(db: Connection, *, send=None, limit: int = 20, budget: float=20, mon
         if not eligible:
             if discarded:continue
             break
-        while eligible and attempted<limit and deadline-monotonic()>=5:
+        # Each HTTP call can outlive a recovery, a deleted camera or a
+        # maintenance transition. Rebuild eligibility (including group members)
+        # after each call. Never hold a database lock across the network.
+        if eligible and attempted<limit and deadline-monotonic()>=5:
             row=eligible.pop(0);nid,slug,state,cid,details,origin=row
             if _settings(db)!=settings:return delivered
             # Retain scalar camera and state; add cameras for a grouped event.
@@ -169,7 +177,15 @@ def deliver(db: Connection, *, send=None, limit: int = 20, budget: float=20, mon
                     if len(group)>=limit-attempted:break
                     if peer[3] is not None and peer[2]==state and peer[5]==origin and peer[4] is None and notification_policy.family(peer[1],peer[2],peer[3],peer[5])==kind:
                         group.append(peer);eligible.remove(peer)
-            ids=[r[0] for r in group];attempted+=len(ids)
+            ids=[r[0] for r in group]
+            # Qualification can itself take time when a group is large.
+            # Do a final cheap cancellation check before invoking the sender.
+            if kind is not None:
+                if notification_policy.quiet(int(time.time()) if now is None else now):continue
+                pending=db.execute('SELECT COUNT(*) FROM pending_notifications WHERE id IN ('+
+                                   ','.join('?' for _ in ids)+')',tuple(ids)).fetchone()[0]
+                if pending!=len(ids):continue
+            attempted+=len(ids)
             try:
                 kwargs={'camera_id':slug,'state':state}
                 if send is None:kwargs['timeout']=5

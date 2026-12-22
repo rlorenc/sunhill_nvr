@@ -1,6 +1,7 @@
 """Conservative proof for one removed interval, independent of other cameras.
 
-Call only under exclusive archive access (publication and rotation excluded).
+Use exclusive archive access for rotation. Full-scan cleanup separately checks
+directory identities for concurrent publication under the index stability lock.
 The supported archive layout bounds local offsets to <24 h and valid indexed
 recordings to <=24 h. Inspect all potentially overlapping date directories,
 including both DST candidates. Unknown paths/identities defer cleanup.
@@ -28,7 +29,7 @@ def days_for(spans):
     return tuple(start+timedelta(days=i) for i in range(count))
 
 
-def prove(db,root,slug,spans,*,guard,timezone_name="Europe/Warsaw",should_stop=lambda:False):
+def prove(db,root,slug,spans,*,guard,timezone_name="Europe/Warsaw",should_stop=lambda:False,overlaps_only=False):
     if not rotation.CAMERA.fullmatch(slug) or not spans:return False
     if should_stop() or not guard():return False
     flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
@@ -69,13 +70,17 @@ def prove(db,root,slug,spans,*,guard,timezone_name="Europe/Warsaw",should_stop=l
                             relative='/'.join((*parts,entry.name))
                             rec=rotation.recording_info(root,root/relative,strict=True)
                             if rec is None:return False
+                            times=(rec.utc_timestamp,) if rec.utc_timestamp is not None else utc_candidates(rec.timestamp,zone)
+                            if not times:return False
+                            if overlaps_only and all(t.timestamp()*1000>=hi or
+                                (t.timestamp()+metadata_retention.MAX_INDEX_DURATION)*1000<=lo
+                                for t in times for lo,hi in spans):
+                                continue
                             fd,info=open_confined(root,relative)
                             try:
                                 if not stat.S_ISREG(info.st_mode) or info.st_size<=0:return False
                                 if (rec.device,rec.inode,rec.size,rec.mtime_ns,rec.ctime_ns)!=(info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns):return False
                             finally:os.close(fd)
-                            times=(rec.utc_timestamp,) if rec.utc_timestamp is not None else utc_candidates(rec.timestamp,zone)
-                            if not times:return False
                             expected=(times[0].isoformat(),times[1].isoformat() if len(times)>1 else None)
                             page[relative]=(info,expected)
                             if len(page)>=64 and not flush():return False
@@ -87,3 +92,56 @@ def prove(db,root,slug,spans,*,guard,timezone_name="Europe/Warsaw",should_stop=l
         return not should_stop() and guard()
     except (OSError,ValueError,TypeError,OverflowError,fd_mount.MountBoundary,fd_mount.MountUnavailable):
         return False
+
+
+class HistoryProof:
+    """Verify only UTC days with actual deletion candidates, once per camera.
+
+    A finished unit may receive another file during a long scan or a restart.
+    Check directory versions around physical verification and each delete,
+    including creation of previously missing directories. The shared archive
+    guard allows recording to continue and the index stays locked.
+    """
+    DAY=86_400_000
+
+    def __init__(self,db,config,slug,cutoff,guard,should_stop):
+        self.db=db
+        self.config=config
+        self.slug=slug
+        self.cutoff=cutoff
+        self.guard=guard
+        self.should_stop=should_stop
+        self.checked=set()
+        self.versions={}
+
+    def stable(self):
+        for path,prior in self.versions.items():
+            try:
+                info=path.lstat()
+                current=(info.st_dev,info.st_ino,info.st_mtime_ns,info.st_ctime_ns)
+            except FileNotFoundError:current=None
+            except OSError:return False
+            if prior!=current:return False
+        return True
+
+    def verify(self,lo,hi):
+        if not rotation.CAMERA.fullmatch(self.slug):return False
+        for day in range(lo//self.DAY,hi//self.DAY+1):
+            if day in self.checked:continue
+            if self.should_stop():return False
+            spans=[(day*self.DAY,min((day+1)*self.DAY,self.cutoff))]
+            try:
+                for date in days_for(spans):
+                    path=self.config.archive/self.slug/date.strftime('%Y/%m/%d')
+                    if path in self.versions:continue
+                    try:
+                        info=path.lstat()
+                        version=(info.st_dev,info.st_ino,info.st_mtime_ns,info.st_ctime_ns)
+                    except FileNotFoundError:version=None
+                    self.versions[path]=version
+            except (OSError,ValueError,OverflowError):return False
+            if not prove(self.db,self.config.archive,self.slug,spans,guard=self.guard,
+                         timezone_name=self.config.timezone,should_stop=self.should_stop,
+                         overlaps_only=True):return False
+            self.checked.add(day)
+        return True

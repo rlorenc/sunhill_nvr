@@ -12,12 +12,13 @@ from sunhill_nvr import baichuan_metadata as bc, object_analytics as analytics
 class KnownProfileTests(unittest.TestCase):
     def test_known_profile_first_observation_after_long_idle(self):
         stop=threading.Event(); clock=[0]; calls=[0]
-        parser=MagicMock(); parser.buffer=b''; parser.video_seen=True
+        parser=MagicMock();parser.last_video_at=None; parser.buffer=b''; parser.video_seen=True
         obj={'id':'0','kind':'person','box':[0,0,1,1]}
         parser.feed.side_effect=[[],[],[],[(123000,'boxes',[obj])],[(124000,'empty',[])]]
         def read(*args):
             calls[0]+=1; clock[0]+=31
             if calls[0]==5:stop.set()
+            parser.last_video_at=clock[0]  # Complete video continues between marks.
             return struct.pack('<I',0x31303031)
         ready=MagicMock(); emit=MagicMock()
         with patch.object(bc.camera_control,'Reolink'),patch.object(bc.bc,'Baichuan'),patch.object(bc,'preview_request',return_value=1),patch.object(bc,'read_preview',side_effect=read),patch.object(bc,'Media',return_value=parser),patch.object(bc.time,'monotonic',side_effect=lambda:clock[0]):
@@ -45,7 +46,7 @@ class KnownProfileTests(unittest.TestCase):
         self.assertTrue(parser.video_seen)
 
     def test_known_profile_does_not_swallow_real_io_error(self):
-        stop=threading.Event(); parser=MagicMock(); parser.buffer=b''; parser.feed.return_value=[]
+        stop=threading.Event(); parser=MagicMock();parser.last_video_at=None; parser.buffer=b''; parser.feed.return_value=[]
         ready=MagicMock(); emit=MagicMock()
         with patch.object(bc.camera_control,'Reolink'),patch.object(bc.bc,'Baichuan'),patch.object(bc,'preview_request',return_value=1),patch.object(bc,'read_preview',side_effect=TimeoutError('socket deadline')),patch.object(bc,'Media',return_value=parser):
             with self.assertRaises(TimeoutError):bc.run('rtsp://camera/main',stop,emit,ready,'main',known_profile=True)

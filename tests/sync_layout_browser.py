@@ -15,7 +15,8 @@ from playwright.sync_api import sync_playwright
 
 SOURCE = Path(__file__).resolve().parents[1] / 'src'
 sys.path.insert(0,str(SOURCE))
-from sunhill_nvr import archive, database, security
+from mariadb_fixture import NativeCase
+from sunhill_nvr import security
 from sunhill_nvr.web import Application
 ROOT = SOURCE / 'sunhill_nvr/static'
 
@@ -30,9 +31,11 @@ class QuietHandler(WSGIRequestHandler):
 @contextlib.contextmanager
 def fixture_server(root,sample):
     storage=root/'archive';storage.mkdir();exports=root/'exports';exports.mkdir()
-    dbfile=root/'db.sqlite'
-    with contextlib.closing(database.open_db(dbfile,create=True)) as db:
-        security.initialize(db);database.migrate(db);archive.initialize(db)
+    with contextlib.ExitStack() as stack:
+        case=NativeCase()
+        stack.callback(case.doCleanups)
+        case.setUp()
+        db=case.db
         security.create_user(db,'admin','long-test-password','admin')
         with db:
             for i in range(1,12):
@@ -41,17 +44,20 @@ def fixture_server(root,sample):
                 for offset,name in [(0,'120000'),(100,'120015')]:
                     file=storage/f'cam-{i}/2026/11/27/{name}.mp4';file.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(sample,file);info=file.stat()
                     db.execute('INSERT INTO recordings VALUES(?,?,?,?,?,?,?,?,?,?)',(i+offset,str(file.relative_to(storage)),f'cam-{i}',f'2026-11-27T12:00:{"00" if not offset else "15"}',f'2026-11-27T11:00:{"00" if not offset else "15"}+00:00',None,15,info.st_size,info.st_mtime_ns,0))
+                    db.execute('INSERT INTO recording_identity(relative_path,device,inode,ctime_ns) VALUES(?,?,?,?)',
+                               (str(file.relative_to(storage)),str(info.st_dev),str(info.st_ino),str(info.st_ctime_ns)))
         session=security.authenticate(db,'admin','long-test-password','127.0.0.1')
-    app=Application(dbfile,storage,exports,allowed_origin='https://nvr.example',archive_lock=root/'archive.lock',control_state=root/'control')
-    server=make_server('127.0.0.1',0,app,server_class=ThreadedServer,handler_class=QuietHandler)
-    thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
-    try: yield f'http://127.0.0.1:{server.server_port}',session,storage,dbfile
-    finally: server.shutdown();server.server_close();thread.join(timeout=5)
+        app=Application(root/'state',storage,exports,allowed_origin='https://nvr.example',archive_lock=root/'archive.lock',
+                        control_state=root/'control',database_target=case.target)
+        server=make_server('127.0.0.1',0,app,server_class=ThreadedServer,handler_class=QuietHandler)
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        try: yield f'http://127.0.0.1:{server.server_port}',session
+        finally: server.shutdown();server.server_close();thread.join(timeout=5)
 
 with tempfile.TemporaryDirectory() as directory:
     sample = Path(directory) / 'sample.mp4'
     subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','color=c=blue:s=160x90:r=10','-t','15','-c:v','libx264','-pix_fmt','yuv420p','-movflags','+faststart',str(sample)], check=True)
-    with fixture_server(Path(directory),sample) as (base,session,storage,dbfile), sync_playwright() as p:
+    with fixture_server(Path(directory),sample) as (base,session), sync_playwright() as p:
         browser=p.chromium.launch(executable_path=os.environ.get('SUNHILL_BROWSER_EXECUTABLE','/usr/bin/chromium'),headless=True,args=['--no-sandbox','--disable-dev-shm-usage'])
         page=browser.new_page(viewport={'width':1800,'height':1000}); errors=[]
         page.on('pageerror',lambda error:errors.append(str(error)))

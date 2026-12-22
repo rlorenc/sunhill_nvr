@@ -1,4 +1,5 @@
 """Offline regression tests for metadata transport and archive sampling."""
+import contextlib
 import sqlite3
 import struct
 import threading
@@ -11,7 +12,7 @@ from sunhill_nvr import object_analytics as analytics, baichuan_metadata as bc, 
 
 class MetadataTests(unittest.TestCase):
     def test_dense_history_center_and_empty_observation(self):
-        with sqlite3.connect(':memory:') as db:
+        with contextlib.closing(sqlite3.connect(':memory:')) as db:
             db.execute('CREATE TABLE camera_metadata_history(camera_id INTEGER,stamp_ms INTEGER,objects_json TEXT,session TEXT,PRIMARY KEY(camera_id,stamp_ms))')
             db.executemany('INSERT INTO camera_metadata_history VALUES(?,?,?,?)',[(1,i,'[]' if i==10000 else '[{"id":"1","kind":"person","box":[0,0,1,1]}]','native:cam') for i in range(5000,15001,20)])
             db.execute("INSERT INTO camera_metadata_history VALUES(2,10001,'[]','native:other')")
@@ -53,18 +54,19 @@ class MetadataTests(unittest.TestCase):
         self.assertEqual(attempts,['sub']);self.assertEqual(snap.call_count,2);self.assertIn('database=ConnectionUnusable',str(logs.output))
 
     def test_confirmed_baichuan_idle_not_transport_failure(self):
-        stop=threading.Event();clock=[0];count=[0];parser=MagicMock();parser.buffer=b''
+        stop=threading.Event();clock=[0];count=[0];parser=MagicMock();parser.last_video_at=None;parser.buffer=b''
         parser.feed.side_effect=[[(1000,'empty',[])],[],[]]
         def read(*args):
             count[0]+=1;clock[0]+=(1 if count[0]==1 else 40)
             if count[0]==3:stop.set()
+            parser.last_video_at=clock[0]  # Complete video continues between marks.
             return struct.pack('<I',0x31303031)
         with patch.object(bc.camera_control,'Reolink'),patch.object(bc.bc,'Baichuan'),patch.object(bc,'preview_request',return_value=1),patch.object(bc,'read_preview',side_effect=read),patch.object(bc,'Media',return_value=parser),patch.object(bc.time,'monotonic',side_effect=lambda:clock[0]):
             ready=MagicMock();emit=MagicMock();bc.run('rtsp://camera/main',stop,emit,ready)
         self.assertEqual(count[0],3);ready.assert_called_once();emit.assert_called_once_with(1000,[])
 
     def test_unconfirmed_profile_still_bounded(self):
-        stop=threading.Event();clock=[0];parser=MagicMock();parser.buffer=b'';parser.feed.return_value=[]
+        stop=threading.Event();clock=[0];parser=MagicMock();parser.last_video_at=None;parser.buffer=b'';parser.feed.return_value=[]
         def read(*args):clock[0]+=31;return struct.pack('<I',0x31303031)
         with patch.object(bc.camera_control,'Reolink'),patch.object(bc.bc,'Baichuan'),patch.object(bc,'preview_request',return_value=1),patch.object(bc,'read_preview',side_effect=read),patch.object(bc,'Media',return_value=parser),patch.object(bc.time,'monotonic',side_effect=lambda:clock[0]):
             with self.assertRaisesRegex(bc.bc.ProtocolError,'no native AI Mark data'):bc.run('rtsp://camera/main',stop,MagicMock(),MagicMock())

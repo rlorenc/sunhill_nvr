@@ -1,5 +1,24 @@
 # Przekazanie prac - Sunhill NVR
 
+## 3.0.25 - przekazanie kandydata
+
+Bazą jest 3.0.24, commit `c7adf227a41f932b5a4ee2affe994b458239cc8a` z przekazanego pakietu Git. Jeden commit obejmuje A1-A9, testy i dokumentację. Instrukcja jest w `docs/instalacja-3.0.25.md`. Nie zmieniono schematu ani konfiguracji kamer. Zachowano próg 2 s oraz zachowanie potwierdzonych profili z 3.0.24. Poprawki nie odtworzą wcześniej usuniętych współrzędnych.
+
+Lokalne testy obu wersji Pythona zakończyły się bez błędów, z 153 pominięciami na wersję. Szczegóły i kolejność dalszych prób opisuje STATUS.md. Środowisko lokalne nie zapewnia pełnej próby natywnej bazy i Chrome, instalacji Ubuntu 26.04 ani rzeczywistych kamer i HA. Weryfikacja zmian i pomiar na danych syntetycznych z katalogu repozytorium
+
+```bash
+git log -2 --oneline
+git diff --check HEAD^ HEAD
+PYTHONPATH=src:tests python3 -m unittest discover -s tests -v
+for script in archive_watchdog browser_smoke live_recovery sync_seek metadata_timeout
+do
+    node "tests/$script.js" || exit 1
+done
+python3 scripts/event_read_benchmark.py
+```
+
+Następnie na jednorazowej VM z MariaDB i Chrome wykonać kroki zadania `innodb` z `.github/workflows/mariadb-wip.yml` wraz z opcjami `--confirm-isolated-vm --sync-browser`. Przed odbiorem przeprowadzić także pozostałe zadania CI, test na kopii archiwum oraz próby kamer i HA. Nie uruchamiać prób rotacji ani usuwania na oryginalnym archiwum.
+
 ## 3.0.24 - ciągłość potwierdzonych profili Baichuan (kandydat)
 
 Baza 3.0.23 (`5ef2415f43ce2ca1f5d00f24be93a40ac403570c`), SHA-256 oraz 395 plików zgodne z HEAD. Użytkownik: nie dodawać diagnostyki, liczników, tabel, połączeń ani zwiększać częstotliwości zapisu; zachować 2 s i poprawki 3.0.23. Wszystkie 11 kamer z dowodem `baichuan_main_boxes`, 2432/2432 próbki MAIN z obiektami, pięć unavailable, trzy stare i trzy świeże; cykliczny brak AI Mark MAIN/SUB. Porównanie z 2.0.8 (`50e3850`): dekodowanie AI Mark, BcMedia, autoryzacja, parser ONVIF, limity publikacji i wybór profili identyczne. Migracja zmieniła operacje DB; izolacja błędów i reuse z 3.0.23 zachowane. Nie potwierdzono dokładnej przyczyny pogorszenia po migracji.

@@ -38,6 +38,18 @@ def main():
             cursor=(page[9999][1],page[9999][0])
         assert count==50274
         print(f'all 50274 payload rows, six keyset pages: {time.perf_counter()-started:.3f} s',flush=True)
+        for cameras in (1,11):
+            if cameras>1:
+                f.db.executemany("INSERT INTO cameras VALUES(?,'many',1)",((n,) for n in range(3,12)))
+                f.insert((n,10+i,10+i,10+i,'person','camera-object',None,None)
+                         for n in range(2,12) for i in range(50274))
+            started=time.perf_counter()
+            latest=event_read.page(f,0,86400,(1,'admin','admin'),cid=1 if cameras==1 else None,
+                                   limit=201,descending=True)
+            elapsed=time.perf_counter()-started
+            expected=f.execute('SELECT id FROM event_markers ORDER BY started_at DESC,id DESC LIMIT 201').fetchall()
+            assert [(row[0],) for row in latest]==expected
+            print(f'Latest 201 from {cameras*50274:,} rows, {cameras} camera(s): {elapsed:.3f} s',flush=True)
     finally:f.close()
 
 if __name__=='__main__':main()

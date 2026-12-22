@@ -140,3 +140,32 @@ class RotationNativeTests(NativeCase):
             self.assertEqual(rotation_service.last_cycle(reopened)['status'],'deferred')
             self.assertEqual(reopened.execute('SELECT COUNT(*) FROM rotation_history').fetchone(),(0,))
             self.assertEqual(reopened.execute('SELECT 1').fetchone(),(1,))
+
+    def test_native_restored_video_deferred_then_indexed_without_metadata_loss(self):
+        import subprocess
+        from types import SimpleNamespace
+        from sunhill_nvr import index_control,workers
+        cfg=SimpleNamespace(archive=self.root,archive_lock=self.root.parent/'lock',timezone='Europe/Warsaw')
+        video=self.root/'cam/2020/12/13/20201213T120000+0100.mp4'
+        video.parent.mkdir(parents=True)
+        subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','color=s=160x90:r=10',
+                        '-t','5','-c:v','libx264','-pix_fmt','yuv420p',str(video)],check=True)
+        start=int(datetime.fromisoformat('2020-12-13T12:00:00+01:00').timestamp())
+        with self.db:
+            self.db.executemany("INSERT INTO camera_metadata_history VALUES(1,?,'[]','native:onvif:test')",
+                                [((start+2)*1000,),((start+90)*1000,)])
+            self.db.execute("INSERT INTO event_markers(camera_id,started_at,ended_at,event_type,source) VALUES(1,?,?,'person','camera-object')",
+                            (start,start+3))
+        with patch.object(workers,'storage_guard',return_value=lambda:True),patch.object(workers,'detector',return_value=lambda path:False):
+            first=index_control.run(cfg,self.db,automatic=True,should_stop=lambda:False)
+            self.assertTrue(first.interrupted)
+            self.assertEqual(self.db.execute('SELECT COUNT(*) FROM camera_metadata_history').fetchone()[0],2)
+            self.assertFalse(workers.index_coverage_ready(self.db,cfg,self.marker))
+            os.utime(video,(start+5,start+5))
+            final=index_control.run(cfg,self.db,automatic=True,should_stop=lambda:False)
+            self.assertFalse(final.interrupted)
+            self.assertEqual(index_control.read(self.db)['state'],'done')
+            self.assertTrue(workers.index_coverage_ready(self.db,cfg,self.marker))
+            self.assertEqual(self.db.execute('SELECT stamp_ms FROM camera_metadata_history').fetchall(),[((start+2)*1000,)])
+            self.assertEqual(self.db.execute('SELECT COUNT(*) FROM event_markers').fetchone()[0],1)
+            self.assertTrue(video.is_file())

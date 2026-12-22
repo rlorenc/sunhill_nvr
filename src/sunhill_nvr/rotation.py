@@ -63,7 +63,7 @@ def recording_info(root: Path, path: Path, *, strict: bool = False) -> Recording
     except (ValueError, AttributeError):
         return None
 
-def iter_recordings(root: Path, min_age_seconds: int = 900, now: float | None = None, *, dates: set[dt.date] | None = None, timezone_name: str = 'Europe/Warsaw', camera: str | None = None, on_invalid=None):
+def iter_recordings(root: Path, min_age_seconds: int = 900, now: float | None = None, *, dates: set[dt.date] | None = None, timezone_name: str = 'Europe/Warsaw', camera: str | None = None, on_invalid=None, on_recent=None):
     import time
     now = time.time() if now is None else now
     if dates is not None and (not dates or any(not isinstance(day,dt.date) for day in dates)):
@@ -115,6 +115,7 @@ def iter_recordings(root: Path, min_age_seconds: int = 900, now: float | None = 
             try:
                 info=p.lstat()
                 if now - info.st_mtime < min_age_seconds:
+                    if on_recent is not None:on_recent(p,info)
                     continue
             except FileNotFoundError:continue
             except OSError as exc:raise RuntimeError('archive file could not be inspected') from exc

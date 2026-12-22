@@ -251,7 +251,7 @@ def run_camera(config,cid,url,stop,fingerprint=None):
         kind=type(exc).__name__ if exc is not None else phase
         code=getattr(exc,'errno',None)
         # Known protocol reasons are constant strings, not untrusted replies.
-        safe_reasons={'no native AI Mark data','invalid preview frame','invalid preview offset','preview rejected','unknown BcMedia packet','BcMedia buffer limit','BcMedia frame size','RTSP authentication failed','invalid RTSP transport'}
+        safe_reasons={'no native AI Mark data','preview video stalled','invalid preview frame','invalid preview offset','preview rejected','unknown BcMedia packet','BcMedia buffer limit','BcMedia frame size','RTSP authentication failed','invalid RTSP transport'}
         reason=str(exc) if isinstance(exc,(baichuan_metadata.bc.ProtocolError,onvif_metadata.MetadataError)) and str(exc) in safe_reasons else ''
         key=(source,phase,kind,code if type(code) is int else None,reason);now=time.monotonic()
         with diagnostic_lock:

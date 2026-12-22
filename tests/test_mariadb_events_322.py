@@ -54,3 +54,9 @@ class Events322(NativeCase):
             if len(page)<=10000:break
             cursor=(page[9999][1],page[9999][0])
         self.assertEqual(seen,50274)
+        cursor=None
+        for offset in (0,200):
+            latest=event_read.page(db,1000,87400,(1,'admin','admin'),cid=1,kind='vehicle',
+                                   cursor=cursor,limit=201,descending=True)
+            self.assertEqual([r[1] for r in latest],list(range(51273-offset,51072-offset,-1)))
+            cursor=(latest[199][1],latest[199][0])

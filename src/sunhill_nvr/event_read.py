@@ -6,7 +6,6 @@ applying the cursor before coverage would expose hidden duplicates.
 """
 from collections import deque
 from itertools import groupby
-from heapq import merge
 
 NATIVE = {'reolink': 0, 'onvif-events': 1, 'camera-object': 2}
 
@@ -80,6 +79,68 @@ def select_page(rows, cursor, limit, descending=False, maxima=None):
     return list(reversed(selected)) if descending else selected
 
 
+def _windows(db, base, clause, params, first, last, cursor, descending, size):
+    """Read disjoint ranges in display order. Never split an equal-start group.
+
+    MariaDB uses buffered cursors. Limit each read, including the ascending
+    archive path, and continue by time only after closing the whole second.
+    """
+    ranges=[('e.started_at<? AND e.interval_end>=?',(first,first)),
+            ('e.started_at>=? AND e.started_at<?',(first,last))]
+    if descending:ranges.reverse()
+    direction='DESC' if descending else 'ASC'
+    order=f' ORDER BY e.started_at {direction},e.id {direction}'
+    for condition,bounds in ranges:
+        if cursor is not None:
+            condition+=' AND e.started_at<=?' if descending else ' AND e.started_at>=?'
+            bounds+= (cursor[0],)
+        sql=base+condition+' AND '+clause
+        args=(*bounds,*params)
+        edge=None
+        while True:
+            extra='' if edge is None else (' AND e.started_at<?' if descending else ' AND e.started_at>?')
+            values=args if edge is None else (*args,edge)
+            rows=db.execute(sql+extra+order+' LIMIT ?',(*values,size+1)).fetchall()
+            if len(rows)<=size:
+                if rows:yield rows
+                break
+            boundary=rows[-1][2]
+            # The extra row may belong to a group cut by the LIMIT. Defer
+            # that group. A single oversized second must be read in full.
+            while rows and rows[-1][2]==boundary:rows.pop()
+            if not rows:
+                rows=db.execute(sql+' AND e.started_at=?'+order,(*args,boundary)).fetchall()
+            edge=rows[-1][2]
+            yield rows
+
+
+def _prefix(db, clause, params, first, edge, minimum=None):
+    """Earlier starts can only hide native rows by covering their endpoints."""
+    if minimum is not None and minimum>=first:
+        # Even pre-midnight starts covering this window necessarily cross
+        # midnight. Use the existing interval_end index where selective.
+        ranges=[('e.started_at<? AND e.interval_end>=?',(edge,minimum))]
+    else:
+        # Keep independent, indexable ranges for ascending cursors and
+        # inverted legacy intervals. Never scan an OR over the full history.
+        ranges=[('e.started_at<? AND e.interval_end>=?',(min(first,edge),first))]
+        if edge>first:
+            ranges.append(('e.started_at>=? AND e.started_at<?',(first,edge)))
+    maxima={}
+    for condition,args in ranges:
+        query=('SELECT e.camera_id,e.event_type,e.source,MAX(e.interval_end),'
+               'MAX(CASE WHEN e.ended_at IS NULL THEN e.interval_end END) FROM event_markers e WHERE '
+               +condition+' AND '+clause+" AND e.source IN ('reolink','onvif-events','camera-object')"
+               +' GROUP BY e.camera_id,e.event_type,e.source')
+        for camera,kind,source,all_end,open_end in db.execute(query,(*args,*params)):
+            values=maxima.setdefault((camera,kind),[None]*6)
+            i=2*NATIVE[source]
+            for j,bound in ((i,all_end),(i+1,open_end)):
+                if bound is not None and (values[j] is None or bound>values[j]):
+                    values[j]=bound
+    return maxima
+
+
 def page(db, first, last, user, *, cid=None, kind='', cursor=None, limit=201, descending=False):
     """Keep candidate and payload reads in one short, nonlocking MVCC snapshot."""
     scope = ["e.event_type NOT IN ('package','line_cross','intrusion','abandoned')",
@@ -94,47 +155,21 @@ def page(db, first, last, user, *, cid=None, kind='', cursor=None, limit=201, de
         params.append(user[0])
     clause = ' AND '.join(scope)
     base = 'SELECT e.id,e.camera_id,e.started_at,e.ended_at,e.last_seen,e.event_type,e.source FROM event_markers e WHERE '
-    order = ' ORDER BY e.started_at,e.id'
     db.begin_snapshot()
     try:
-        maxima = {}
-        low, high = first, last
-        crossing_range = 'e.started_at<? AND e.interval_end>=?'
-        crossing_params = (first,first)
-        if cursor is not None:
-            boundary = cursor[0]
-            if descending:
-                # Later starts cannot cover an earlier candidate.
-                high = min(last,boundary+1)
-                crossing_range += ' AND e.started_at<=?'
-                crossing_params += (boundary,)
-            else:
-                # Earlier starts can cover new candidates. Carry only their
-                # grouped endpoints, not all prior rows, into the next page.
-                native = " AND e.source IN ('reolink','onvif-events','camera-object')"
-                aggregate = ('SELECT e.camera_id,e.event_type,e.source,MAX(e.interval_end),'
-                             'MAX(CASE WHEN e.ended_at IS NULL THEN e.interval_end END) FROM event_markers e WHERE ')
-                groups = ' GROUP BY e.camera_id,e.event_type,e.source'
-                for condition,args in (('e.started_at>=? AND e.started_at<?',(first,min(last,boundary))),
-                                       ('e.started_at<? AND e.interval_end>=?',(min(first,boundary),first))):
-                    for camera,typ,source,all_end,open_end in db.execute(aggregate+condition+' AND '+clause+native+groups,(*args,*params)):
-                        current=maxima.setdefault((camera,typ),[None]*6)
-                        i=NATIVE[source]*2
-                        for index,end in ((i,all_end),(i+1,open_end)):
-                            if end is not None and (current[index] is None or end>current[index]):
-                                current[index]=end
-                low = max(first,boundary)
-                crossing_range += ' AND e.started_at>=?'
-                crossing_params += (boundary,)
-        inside = db.execute(base+'e.started_at>=? AND e.started_at<? AND '+clause+order, (low,high,*params))
-        try:
-            crossing = db.execute(base+crossing_range+' AND '+clause+order, (*crossing_params,*params))
-            try:
-                ids = select_page(merge(crossing, inside, key=lambda r:(r[2],r[0])), cursor, limit, descending, maxima)
-            finally:
-                crossing.close()
-        finally:
-            inside.close()
+        windows=_windows(db,base,clause,params,first,last,cursor,descending,max(256,min(limit+1,10002)))
+        if descending:
+            ids=[]
+            for rows in windows:
+                edge=rows[-1][2]
+                minimum=min((r[3] if r[3] is not None else r[4] if r[4] is not None else r[2]
+                             for r in rows if r[6] in NATIVE),default=None)
+                maxima={} if minimum is None else _prefix(db,clause,params,first,edge,minimum)
+                ids.extend(select_page(reversed(rows),cursor,limit-len(ids),True,maxima))
+                if len(ids)>=limit:break
+        else:
+            maxima={} if cursor is None else _prefix(db,clause,params,first,cursor[0])
+            ids=select_page((row for batch in windows for row in batch),cursor,limit,False,maxima)
         payload = {}
         for offset in range(0,len(ids),512):
             batch = ids[offset:offset+512]

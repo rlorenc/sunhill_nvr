@@ -191,15 +191,16 @@ def index_once(config,db, *, full: bool=True, now: float | None=None, camera=Non
                                ((name,int(has_audio)) for name,has_audio in verified_streams.items() if has_audio is not None))
         verified_streams.clear();probed.clear()
     active=detector(config,'archive')
+    from . import metadata_retention
     report=archive.refresh(db,config.archive,config.timezone,inspect_duration=duration,
+                           protect_before=now-metadata_retention.PUBLISH_GRACE+30 if full else None,
                            is_open=active,is_open_batch=getattr(active,'batch',None),mount_check=guard,min_age_seconds=30,now=now,dates=dates,on_verified=verified,on_persist=persist_streams,
                            commit_guard=lambda:retention.wait_index_write_guard(config.archive_lock,should_stop=should_stop),camera=camera,should_stop=should_stop,progress=progress,
                            remove_empty=lambda path,info:remove_empty_recording(config,db,path,info,guard=guard,active=active,now=now),probe_workers=probe_workers)
     if report.interrupted:return report
     if full and camera is None and dates is None and not (report.failed or report.skipped or report.empty_deferred):
-        from . import metadata_retention
         try:
-            metadata_retention.reconcile_by_camera(db,guard=guard,lock=lambda:retention.metadata_reconcile_guard(config.archive_lock),complete=True,now=now,should_stop=should_stop)
+            metadata_retention.reconcile_by_camera(db,guard=guard,lock=lambda:retention.metadata_reconcile_guard(config.archive_lock),complete=True,now=now,should_stop=should_stop,config=config)
         except (retention.RetentionBusy,RuntimeError,*database.DB_ERRORS) as exc:
             logging.warning('AI archive reconciliation deferred: %s',type(exc).__name__)
     observations={}
@@ -252,10 +253,15 @@ def finalize_full_index(config,db,*,should_stop):
         commit_guard=lambda:retention.wait_index_write_guard(config.archive_lock,should_stop=should_stop),should_stop=should_stop)
     if should_stop():return removed
     from . import metadata_retention
-    metadata_retention.reconcile_by_camera(db,guard=guard,lock=lambda:retention.metadata_reconcile_guard(config.archive_lock),complete=True,should_stop=should_stop)
+    verified=True
+    def uncertain():
+        nonlocal verified
+        verified=False
+    metadata_retention.reconcile_by_camera(db,guard=guard,lock=lambda:retention.metadata_reconcile_guard(config.archive_lock),
+        complete=True,should_stop=should_stop,config=config,uncertain=uncertain)
     if not should_stop():
         if not guard():raise WorkerError('archive changed before index completion')
-        mark_index_coverage(db,config,ready=True)
+        mark_index_coverage(db,config,ready=verified)
     return removed
 
 

@@ -137,3 +137,45 @@ class ObjectTests(unittest.TestCase):
         t,out=object_events.advance(t,3000,'cam',[one,two]);self.assertEqual(out,[('person',1,3)])
         t,out=object_events.advance(t,4000,'cam',[two]);self.assertEqual(out,[('person',2,4)])
         t,out=object_events.advance(t,6001,'cam',[]);self.assertEqual((t,out),([],[]))
+
+
+class WindowTests(unittest.TestCase):
+    def setUp(self):
+        self.f=ReadFixture()
+        self.addCleanup(self.f.close)
+
+    def test_descending_page_does_not_buffer_the_day(self):
+        from unittest.mock import patch
+        self.f.insert((1,10+i,10+i,10+i,'person','camera-object',None,None) for i in range(50274))
+        consumed=[]
+        visible=event_read.visible
+        def count(rows,maxima=None):
+            def counted():
+                for row in rows:
+                    consumed.append(row[0])
+                    yield row
+            yield from visible(counted(),maxima)
+        with patch.object(event_read,'visible',side_effect=count):
+            rows=event_read.page(self.f,0,86400,(1,'admin','admin'),cid=1,limit=201,descending=True)
+        self.assertEqual([x[0] for x in rows],list(range(50274,50274-201,-1)))
+        self.assertLessEqual(len(consumed),256)
+
+    def test_older_open_cover_hides_multiple_windows_and_oversize_ties(self):
+        f=self.f
+        f.insert([(1,-10,None,1500,'person','reolink',None,None)])
+        f.insert((1,t,t,t,'person','camera-object',None,None) for t in range(1150))
+        f.insert((1,5,5,5,'motion','external-'+str(i),None,None) for i in range(390))
+        f.insert([(1,-20,1,1,'motion','home_assistant',None,None),
+                  (1,5,5,5,'motion','onvif-events',None,None),
+                  (1,5,5,5,'motion','reolink',None,None)])
+        expected=f.execute(camera_events.day_events_sql()+' SELECT e.id FROM day_events e WHERE '+
+            camera_events.DAY_VISIBLE_EVENT_SQL+' ORDER BY e.started_at,e.id',(0,2000,0,0)).fetchall()
+        for descending in (False,True):
+            cursor=None
+            result=[]
+            for _ in range(20):
+                page=event_read.page(f,0,2000,(1,'admin','admin'),limit=51,descending=descending,cursor=cursor)
+                result.extend((row[0],) for row in page[:50])
+                if len(page)<=50:break
+                cursor=page[49][1],page[49][0]
+            self.assertEqual(result,expected[::-1] if descending else expected)

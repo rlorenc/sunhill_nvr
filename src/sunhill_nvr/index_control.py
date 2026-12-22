@@ -253,6 +253,12 @@ def run(config,db,*,automatic,should_stop):
             for unit,result,error in outcomes:
                 slug,day=unit
                 if stop() or (result is not None and result.interrupted):return archive.ScanReport(**base,interrupted=True)
+                if isinstance(error,archive.RecentHistory):
+                    # Retry only this day on the next pass. Other cameras and
+                    # days still make progress, with no spin on a growing file.
+                    pending.remove(unit);pending.append(unit)
+                    if not checkpoint(**base):return None
+                    continue
                 if isinstance(error,retention.RetentionBusy):
                     pending.remove(unit);pending.append(unit);consecutive_busy+=1
                     if not checkpoint(error='RetentionBusy',**base):return None

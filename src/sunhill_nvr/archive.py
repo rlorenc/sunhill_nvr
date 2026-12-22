@@ -98,6 +98,10 @@ class ScanReport:
     empty_removed: int = 0
     empty_deferred: int = 0
 
+class RecentHistory(RuntimeError):
+    """Retry the day after a restored historical recording settles."""
+
+
 def refresh(db: Connection, root: Path, timezone_name: str, *,
             inspect_duration: Callable[[Path], float | dict], is_open: Callable[[Path], bool],
             mount_check: Callable[[], bool], min_age_seconds: int = 900,
@@ -105,7 +109,7 @@ def refresh(db: Connection, root: Path, timezone_name: str, *,
             on_verified: Callable[[Path,os.stat_result],None] | None = None,
             on_persist: Callable[[Connection],None] | None = None,
             commit_guard=None, is_open_batch=None, should_stop=lambda:False,
-            progress=None, camera=None, batch_size: int=64, remove_empty=None, probe_workers: int=1) -> ScanReport:
+            progress=None, camera=None, batch_size: int=64, remove_empty=None, probe_workers: int=1, protect_before=None) -> ScanReport:
     """Stream bounded batches; commit verified records before traversing more.
 
     Full reconciliation only follows a complete scan. Cancellation preserves
@@ -123,7 +127,19 @@ def refresh(db: Connection, root: Path, timezone_name: str, *,
         nonlocal failed,scanned
         failed+=1;scanned+=1
         if failed<=10:logging.warning('Archive MP4 not indexable: %s',path.relative_to(root))
-    recordings=iter_recordings(root,min_age_seconds=min_age_seconds,now=now,dates=dates,timezone_name=timezone_name,camera=camera,on_invalid=invalid)
+    def recent(path,info):
+        # A current segment is protected by publication grace. A restored file
+        # can have the same mtime but refer to hours-old, deletable history.
+        rec=recording_info(root,path,strict=True)
+        if rec is not None:
+            times=(rec.utc_timestamp,) if rec.utc_timestamp else utc_candidates(rec.timestamp,zone)
+            if times and all(t.timestamp()>=protect_before for t in times):return
+        if info.st_mtime>now+300:
+            invalid(path)
+            return
+        raise RecentHistory()
+    recordings=iter_recordings(root,min_age_seconds=min_age_seconds,now=now,dates=dates,timezone_name=timezone_name,camera=camera,on_invalid=invalid,
+                               on_recent=recent if protect_before is not None else None)
     gen=None
     complete_scan=dates is None and camera is None
     def report(interrupted=False):

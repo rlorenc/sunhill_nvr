@@ -1,5 +1,19 @@
 # Macierz zgodności: założenia a kod
 
+## 3.0.25 - dowody dla zmienionych punktów
+
+Macierz nadal obejmuje 80 pozycji (75 K, 5 C). Moduły podano względem `src/sunhill_nvr/`, testy względem `tests/`. Przez wynik lokalny rozumiemy testy uruchomione poza docelową instalacją. Testy z prefiksem `test_mariadb_` i próba w Chrome czekają na osobny odbiór.
+
+| Punkty | Zmiana i pliki | Dowód i ograniczenie |
+|---|---|---|
+| 5, 48 | A4. `.github/workflows/ubuntu.yml`, `.github/workflows/mariadb-wip.yml`, `scripts/mariadb_acceptance.py`, `sync_layout_browser.py` | Składnia i zależności zadań sprawdzone lokalnie. Otwarty test logowania i odtwarzania 11 strumieni w Chrome z MariaDB. |
+| 18, 19, 23, 48, 50 | A3, A5. `baichuan_metadata.py`, `object_analytics.py`, `static/app.js` | `test_metadata_323.py`, `test_metadata_324.py`, `test_audit_325.py` i `metadata_timeout.js` zaliczone lokalnie. Do sprawdzenia fizyczne kamery i urządzenia klienckie. |
+| 28, 30, 31 | A2. `supervisor.py` | `test_audit_325.py` i lokalne próby z `test_supervisor.py` obejmują awarię starego pliku i ochronę przy awarii wspólnej. Otwarta próba ciągłego zapisu RTSP. |
+| 35, 39, 41, 50 | A1, A8. `archive.py`, `rotation.py`, `index_control.py`, `workers.py`, `metadata_retention.py`, `scoped_coverage.py`, `event_read.py` | Odtworzenie MP4, zmiana katalogu i odczyt stron zaliczone lokalnie w `test_audit_325.py` i `test_event_read_322.py`. Do wykonania `test_mariadb_rotation.py`, `test_mariadb_events_322.py` i pomiar rzeczywistej bazy. |
+| 62, 66, 73-77 | A6, A7, A9. `health_service.py`, `system_audit.py`, `static/index.html` | Wycofanie alarmu, progi RTSP i miejsce na dysku sprawdzone lokalnie w `test_audit_325.py` oraz polityka w `test_notification_policy_321.py`. Otwarty `test_mariadb_health.py` i odbiór na HA. |
+
+Lokalnie na każdej z dwóch wersji Pythona 617 z 770 testów zakończonych powodzeniem, 153 pominięte. Wszystkie pięć skryptów Node zaliczone. Szczegóły w STATUS.md.
+
 ## 3.0.24 - ciągłość potwierdzonych profili Baichuan (kandydat)
 
 Baza 3.0.23 (`5ef2415f43ce2ca1f5d00f24be93a40ac403570c`), SHA-256 oraz 395 plików zgodne z HEAD. Użytkownik: nie dodawać diagnostyki, liczników, tabel, połączeń ani zwiększać częstotliwości zapisu; zachować 2 s i poprawki 3.0.23. Wszystkie 11 kamer z dowodem `baichuan_main_boxes`, 2432/2432 próbki MAIN z obiektami, pięć unavailable, trzy stare i trzy świeże; cykliczny brak AI Mark MAIN/SUB. Porównanie z 2.0.8 (`50e3850`): dekodowanie AI Mark, BcMedia, autoryzacja, parser ONVIF, limity publikacji i wybór profili identyczne. Migracja zmieniła operacje DB; izolacja błędów i reuse z 3.0.23 zachowane. Nie potwierdzono dokładnej przyczyny pogorszenia po migracji.

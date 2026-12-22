@@ -220,18 +220,26 @@ def storage_checks(args,cfg,db):
         rows.append(result('Archiwum mount','OK' if ok else 'FAIL',str(cfg.archive),'findmnt -T '+shlex.quote(str(cfg.archive))))
     except Exception as exc:rows.append(result('Archiwum mount','FAIL',type(exc).__name__,'findmnt -T '+shlex.quote(str(cfg.archive))))
     minimum,buffer=workers.storage_limits(db,cfg)
+    emergency=workers.recording_minimum_free(db,cfg)
     for name,path in [('Archiwum',cfg.archive),('Staging',cfg.staging),('Eksport',cfg.exports),('Baza (datadir)',Path(scalar(db,'SELECT @@datadir'))),('System',Path('/'))]:
         try:
-            s=storage.space_for(path); minimum_for_path=minimum if name=='Archiwum' else 0; ratio=s.free_for_service/max(1,s.total)
-            state='FAIL' if s.free_for_service<minimum_for_path or ratio<.01 else 'WARN' if ratio<.10 else 'OK'
-            rows.append(result(name+' wolne miejsce',state,f'{gb(s.free_for_service)} / {gb(s.total)}'+(f'; minimum {gb(minimum)}, cel {gb(minimum+buffer)}' if name=='Archiwum' else ''),'df -hT -- '+shlex.quote(str(path))))
+            s=storage.space_for(path)
+            free=s.free_for_service
+            ratio=free/max(1,s.total)
+            detail=f'{gb(free)} / {gb(s.total)} ({ratio:.2%})'
+            if name in ('Archiwum','Staging'):
+                state='FAIL' if free<emergency else 'WARN' if free<minimum+buffer or ratio<.10 else 'OK'
+                detail+=f', próg nagrywania {gb(emergency)}, minimum rotacji {gb(minimum)}, cel {gb(minimum+buffer)}'
+            else:
+                state='FAIL' if ratio<.01 else 'WARN' if ratio<.10 else 'OK'
+            rows.append(result(name+' wolne miejsce',state,detail,'df -hT -- '+shlex.quote(str(path))))
         except (OSError,ValueError):rows.append(result(name+' wolne miejsce','UNKNOWN','ścieżka niedostępna','df -hT'))
     return rows
 
 
 def cameras(args,cfg,db):
     from . import recording_settings,health_service,stream_health,recording_quality,files,clock_service,media,pending_index
-    now=int(time.time()); segment=recording_settings.segment_seconds(db); stale=max(health_service.stale_threshold(db),segment+120)
+    now=int(time.time()); segment=recording_settings.segment_seconds(db); stale=health_service.recording_threshold(health_service.stale_threshold(db),segment)
     rows=[]; cameras=db_rows(db,'''SELECT c.slug,c.enabled,d.record_mode,d.recording_since,h.state,h.last_checked,s.state,s.checked_at,d.clock_checked,d.clock_offset,d.clock_error IS NOT NULL,d.onvif_url IS NOT NULL FROM cameras c LEFT JOIN camera_details d ON c.id=d.camera_id LEFT JOIN camera_health h ON h.camera_id=c.id LEFT JOIN stream_health s ON s.camera_id=c.id ORDER BY c.slug''')
     rows.append(result('Kamery','OK' if cameras else 'WARN',f'{len(cameras)} skonfigurowanych; segment {segment} s; próg świeżości {stale} s'))
     for slug,enabled,mode,started,hstate,hchecked,sstate,schecked,clock,offset,clockerror,onvif in cameras:

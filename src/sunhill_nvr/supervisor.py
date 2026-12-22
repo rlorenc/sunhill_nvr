@@ -5,6 +5,7 @@ import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import logging
+import errno
 import json
 import os
 import re
@@ -201,14 +202,21 @@ class Supervisor:
         require_mount()
         staged={p.name for p in self.staging.iterdir() if p.is_dir() and not p.is_symlink() and SLUG.fullmatch(p.name)}
         unseen=set(self.probe_failures)|set(self.publish_failures)
-        corrupt=set();blocked=set();deferred=set();waiting={}
+        corrupt=set();blocked=set();watchdog_blocked=set();waiting={}
         alert_blocked=set()
+        def current_session(slug,candidate):
+            state=self.running.get(slug)
+            parts=candidate.relative_to(self.staging).parts
+            return state is not None and len(parts)==6 and parts[1]==state.session
         def mark_blocked(slug,candidate):
             blocked.add(slug)
             state=self.running.get(slug)
-            parts=candidate.relative_to(self.staging).parts
-            if slug in cameras and state is not None and not state.planned_stop and len(parts)==6 and parts[1]==state.session:
-                alert_blocked.add(slug)
+            failure=self.publish_failures.get(candidate)
+            if current_session(slug,candidate):
+                watchdog_blocked.add(slug)
+                if slug in cameras and not state.planned_stop:alert_blocked.add(slug)
+            elif failure and failure[3]:
+                watchdog_blocked.add(slug)
         def defer(slug,candidate,signature,reason):
             # A still-growing segment whose activity cannot be checked is
             # not evidence of failed publication. Time only unchanged files.
@@ -217,7 +225,7 @@ class Supervisor:
             first=prior[1] if prior and prior[0]==signature else timestamp
             elapsed=timestamp-first
             waiting[candidate]=(signature,first,reason)
-            deferred.add(slug)
+            if current_session(slug,candidate):watchdog_blocked.add(slug)
             if elapsed>=PUBLICATION_GRACE_SECONDS:
                 mark_blocked(slug,candidate)
                 if not prior or prior[2]!=reason or slug not in self.blocked_cameras:
@@ -226,10 +234,12 @@ class Supervisor:
                 self.publication_log_at[slug]=timestamp
                 logging.warning('Recording publication deferred: camera=%s file=%s reason=%s',slug,candidate.name,reason)
         def failed(slug,candidate,signature,previous,error):
-            mark_blocked(slug,candidate)
+            shared=isinstance(error,ArchiveLockUnavailable) or getattr(error,'errno',None) in (
+                errno.ENOSPC,errno.EDQUOT,errno.EROFS,errno.EIO,errno.ESTALE,errno.ENODEV,errno.EMFILE,errno.ENFILE)
             logging.error('Recording publication failed: camera=%s file=%s error=%s: %s',slug,candidate.name,type(error).__name__,error)
             failures=min((previous[1] if previous and previous[0]==signature else 0)+1,8)
-            self.publish_failures[candidate]=(signature,failures,self.monotonic()+min(900,15*2**(failures-1)))
+            self.publish_failures[candidate]=(signature,failures,self.monotonic()+min(900,15*2**(failures-1)),shared)
+            mark_blocked(slug,candidate)
             self.publish_failures.move_to_end(candidate)
             if len(self.publish_failures)>4096:self.publish_failures.popitem(last=False)
         def observe_segment(slug,candidate,signature,good,audio=None):
@@ -262,7 +272,7 @@ class Supervisor:
                     candidates.append((slug,candidate,info,signature,previous,publish_failure))
                 except (OSError,ValueError,MediaError):continue
         def pending_probe(slug,candidate,signature,previous,publish_failure):
-            deferred.add(slug)
+            if current_session(slug,candidate):watchdog_blocked.add(slug)
             if previous:corrupt.add(slug)
             if publish_failure:mark_blocked(slug,candidate)
             prior=self.publication_deferrals.get(candidate)
@@ -394,6 +404,7 @@ class Supervisor:
                     failed(slug,candidate,signature,publish_failure,error)
                     continue
                 except ArchivePublicationBusy:
+                    watchdog_blocked.add(slug)
                     if publish_failure:mark_blocked(slug,candidate)
                     defer(slug,candidate,signature,'archive lock busy')
                     continue
@@ -415,7 +426,7 @@ class Supervisor:
         # Use monotonic time and restart only the affected recorder. A known
         # storage/publication failure must not trigger pointless recorder restarts.
         for slug,state in self.running.items():
-            if (slug not in cameras or slug in blocked or slug in deferred or state.stopping_at is not None
+            if (slug not in cameras or slug in watchdog_blocked or helper_failed is not None or state.stopping_at is not None
                 or state.process.poll() is not None or state.last_segment_at is None):
                 continue
             if self.monotonic()-state.last_segment_at >= max(self.segment_watchdog_seconds, state.segment_seconds+120 if state.segment_seconds>300 else 0):

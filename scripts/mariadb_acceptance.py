@@ -58,7 +58,7 @@ MANDATORY=('test_fresh_schema_setup_and_snapshot_roundtrip','test_native_archive
            'test_native_system_audit_readonly_schema_size_and_status',
            'test_native_ha_distinct_segment_group_retry_and_recovery','test_native_ha_maintenance_legacy_and_persistent_fault',
            'test_native_qualified_object_events_preserve_history','test_native_indexed_event_pages_match_legacy_and_scale',
-           'test_native_metadata_dense_playhead')
+           'test_native_metadata_dense_playhead','test_native_restored_video_deferred_then_indexed_without_metadata_loss')
 
 
 def require_isolated():
@@ -69,7 +69,7 @@ def require_isolated():
     if result.stdout.strip():raise RuntimeError('active Sunhill service detected; use an isolated VM without running NVR')
 
 
-def run(socket):
+def run(socket, *, sync_browser=False):
     require_isolated()
     import mariadb
     suffix=secrets.token_hex(6);base='sunhill_test_'+suffix
@@ -105,6 +105,11 @@ def run(socket):
     if not result.wasSuccessful() or result.skipped:
         print('FAILED or skipped tests: disposable schemas retained for diagnosis',file=sys.stderr)
         return 1
+    if sync_browser:
+        # The HTTP playback gate needs a real credential and isolated schema.
+        # Fail on missing browser, skipped setup or any scenario failure.
+        os.environ.pop('SUNHILL_TEST_BLOB_ONLY',None)
+        subprocess.run([sys.executable,str(ROOT/'tests/sync_layout_browser.py')],check=True)
     with contextlib.closing(root()) as conn,contextlib.closing(conn.cursor()) as cur:
         if user_created:cur.execute("DROP USER '"+user+"'@'localhost'")
         for name in created:cur.execute('DROP DATABASE `'+name+'`')
@@ -113,6 +118,7 @@ def run(socket):
 
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--confirm-isolated-vm',action='store_true',required=True);p.add_argument('--socket',default='/run/mysqld/mysqld.sock');args=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--confirm-isolated-vm',action='store_true',required=True);p.add_argument('--socket',default='/run/mysqld/mysqld.sock')
+    p.add_argument('--sync-browser',action='store_true');args=p.parse_args()
     if not Path(args.socket).is_absolute():p.error('socket must be absolute')
-    raise SystemExit(run(args.socket))
+    raise SystemExit(run(args.socket,sync_browser=args.sync_browser))
