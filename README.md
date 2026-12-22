@@ -1,6 +1,6 @@
 # Sunhill NVR
 
-[Sunhill NVR 3.0.25 - instrukcja aktualizacji i kontroli](docs/instalacja-3.0.25.md). To niezweryfikowany kandydat. Wyniki lokalne i otwarte próby integracyjne opisuje [status projektu](STATUS.md).
+[Sunhill NVR 3.0.26 - aktualizacja i kontrola](docs/instalacja-3.0.26.md). Kandydat z priorytetem alarmów i widokiem Administracja / Ochrona nagrań. Zobacz [API kopii](docs/backup-api.md) i [stan integracji](STATUS.md).
 
 **Audyt 3.0.18:** `bash healthcheck.sh` (pełny audyt bez argumentów, tylko odczyt; zob. [instrukcja](docs/instalacja-3.0.18.md)).
 

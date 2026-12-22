@@ -79,6 +79,13 @@ def fixture_copy(source,parts,filename):
     directory=Path('/mnt/sunhill-ci/kamery').joinpath(*parts)
     subprocess.run(['sudo','-u','sunhill','mkdir','-p',str(directory)],check=True,timeout=10)
     subprocess.run(['sudo','install','-o','sunhill','-g','sunhill','-m','0640',str(source),str(directory/filename)],check=True,timeout=10)
+    # External imports have no recorder publication event. Model closed files
+    # and explicitly request a real scan instead of racing the 300 s sweep.
+    subprocess.run(['sudo','-u','sunhill','touch','-m','-d','90 seconds ago','--',str(directory/filename)],check=True,timeout=10)
+
+def index_imports(day):
+    request('/api/settings/index','POST',{'action':'start','camera':None,'start':day,'end':day})
+
 player=request('/live/player/1/video-stream.js')
 dependency=request('/live/player/1/video-rtc.js')
 if b'video-rtc.js' not in player or b'VideoRTC' not in dependency:
@@ -107,6 +114,7 @@ with tempfile.TemporaryDirectory() as name:
     for offset,file in enumerate(files):fixture_copy(file,parts,(stamp+timedelta(seconds=offset*2)).strftime('%H%M%S')+'.mp4')
     expected=files[0].read_bytes()
     dedicated=request('/api/cameras','POST',{'slug':'parking','name':'Parking','main_url':'rtsp://127.0.0.1:8554/parking','recording':'rtsp'},expected=201)['id']
+    index_imports(stamp.date().isoformat())
     deadline=time.monotonic()+150;recordings=[]
     while time.monotonic()<deadline:
         result=request('/api/cameras/'+str(camera)+'/recordings?date='+quote(stamp.date().isoformat()))
@@ -336,6 +344,7 @@ with tempfile.TemporaryDirectory() as matrix_tmp:
         for filename in ('131500.mp4','131502.mp4'):fixture_copy(fixture,[slug,*dated],filename)
     # Confirm the archived objects through the authenticated API, including
     # exact bytes. No filename-only or directory-only success criterion.
+    index_imports(matrix_stamp.date().isoformat())
     deadline=time.monotonic()+180;remaining=set(slugs)
     while remaining and time.monotonic()<deadline:
         for slug in tuple(remaining):

@@ -480,6 +480,173 @@ class BackupTests(NativeCase):
     with self.db:self.db.execute('UPDATE backup_jobs SET manifest_json=? WHERE id=?',(backup.dumps(old),jid))
     self.process(jid,now=self.now+2000);self.assertEqual(backup.status(self.db,jid)['manifest'],old);self.assertEqual(backup.status(self.db,jid)['status'],'incomplete')
 
+ def request326(self,url,data=None,session=None,csrf=True,auth=None):
+    app=Application(self.db_path,self.root,self.base/'exports',allowed_origin='https://nvr.example',
+                    archive_lock=self.config.archive_lock,database_target=self.target)
+    raw=json.dumps(data).encode() if data is not None else b''
+    env={'PATH_INFO':url,'REQUEST_METHOD':'POST' if data is not None else 'GET','CONTENT_LENGTH':str(len(raw)),
+         'CONTENT_TYPE':'application/json','wsgi.input':io.BytesIO(raw),'REMOTE_ADDR':'127.0.0.1',
+         'HTTP_ORIGIN':'https://nvr.example','HTTP_AUTHORIZATION':self.auth if auth is None else auth}
+    if session:
+        env['HTTP_COOKIE']='sunhill_session='+session.token
+        if csrf:env['HTTP_X_CSRF_TOKEN']=session.csrf
+    response=[]
+    body=b''.join(app(env,lambda status,headers:response.append(status)))
+    return int(response[0][:3]),json.loads(body)
+
+ def pinned326(self,offset,name):
+    rel=self.add(offset=offset,name=name)
+    path=self.root/rel;os.utime(path,(1,1));stat=path.stat()
+    with self.db:
+        self.db.execute('UPDATE recordings SET mtime_ns=? WHERE relative_path=?',(stat.st_mtime_ns,rel))
+        self.db.execute('INSERT INTO recording_identity VALUES(?,?,?,?)',
+                        (rel,str(stat.st_dev),str(stat.st_ino),str(stat.st_ctime_ns)))
+    return path
+
+ def test_native_alarm_beats_rotation_across_processes(self):
+    import multiprocessing
+    from sunhill_nvr import alarm_retention,retention
+    url='/api/v1/backup'
+    self.assertEqual(self.request326(url,self.data,auth='')[0],401)
+    self.assertEqual(self.request326(url,dict(self.data,cameras=[777]))[0],400)
+    self.assertIsNone(alarm_retention.read(self.db))
+    path=self.pinned326(0,'120000.mp4')
+    ctx=multiprocessing.get_context('spawn')
+    ready,finish=ctx.Event(),ctx.Event()
+    child=ctx.Process(target=rotation_process326,args=(self.config,ready,finish))
+    child.start()
+    try:
+        self.assertTrue(ready.wait(15))
+        with self.assertRaises(retention.RetentionBusy):
+            with retention.shared_archive_lock(self.config.archive_lock):pass
+        barrier=threading.Barrier(10)
+        def submit(i):
+            barrier.wait(5);start=time.monotonic()
+            code,job=self.request326(url,dict(self.data,event_id=f'alarm-{i}'))
+            return code,job.get('job_id'),time.monotonic()-start
+        with ThreadPoolExecutor(10) as pool:results=list(pool.map(submit,range(10)))
+        self.assertEqual([r[0] for r in results],[202]*10)
+        self.assertEqual(len({r[1] for r in results}),10)
+        times=sorted(r[2] for r in results)
+        self.assertLess(times[-1],2);self.assertLess(times[5],.5)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM backup_cameras').fetchone()[0],10)
+        self.assertTrue(alarm_retention.paused(self.db))
+    finally:
+        finish.set();child.join(10)
+        if child.is_alive():child.kill();child.join()
+    self.assertEqual(child.exitcode,0)
+    self.assertEqual(path.read_bytes(),b'original-MP4')
+    with retention.rotation_archive_lock(self.config.archive_lock):
+        self.assertEqual(self.request326(url,dict(self.data,event_id='during-reconciliation'))[0],202)
+    with contextlib.closing(database.open_db(self.target)) as reopened:
+        self.assertEqual(len(list(backup.holds(reopened,str(path.relative_to(self.root))))),11)
+
+ def test_native_exact_hold_release_and_failed_backup(self):
+    from sunhill_nvr import protection,export_reservations
+    url='/api/admin/protections'
+    uid=security.create_user(self.db,'operator','test-password','admin')
+    admin=security.authenticate(self.db,'operator','test-password','test')
+    security.create_user(self.db,'reader','test-password','viewer')
+    viewer=security.authenticate(self.db,'reader','test-password','test')
+    first=self.incident('event-1')
+    second=self.incident('event-2',destination=dict(self.data['destination'],host='other.example'))
+    path=self.pinned326(0,'120000.mp4');rel=str(path.relative_to(self.root))
+    other=self.add(offset=10,name='120010.mp4')
+    protection.protect(self.db,[rel],uid,now=1)
+    backup.set_state(self.db,first,'retrying',error='destination unavailable',now=self.now+3600)
+    self.assertTrue(backup.protected(self.db,rel,now=self.now+3600))
+    self.process(first,now=self.now+90000)
+    self.assertEqual(backup.status(self.db,first)['status'],'failed')
+    with self.db:
+        self.db.execute("INSERT INTO export_jobs(user_id,camera_id,request_json,status,created,updated) VALUES(1,1,'{}','queued',1,1)")
+        sql.settings_set(self.db,export_reservations.path_prefix(rel)+'1','1')
+    self.assertEqual(self.request326(url,session=viewer)[0],403)
+    code,page=self.request326(url,session=admin)
+    self.assertEqual(code,200);self.assertNotIn('VERY-SECRET-PASSWORD',json.dumps(page))
+    item=next(r for r in page['recordings'] if r['path']==rel)
+    self.assertEqual(len(item['holds']),4)
+    def selection(hold):
+        return {'recording_id':item['id'],'ref':hold['ref']}
+    choice=selection(next(h for h in item['holds'] if h.get('job_id')==first))
+    self.assertEqual(self.request326(url,choice,viewer)[0],403)
+    self.assertEqual(self.request326(url,choice,admin,csrf=False)[0],403)
+    self.assertEqual(self.request326(url,dict(choice,job_id=second),admin)[0],400)
+    self.assertEqual(self.request326(url,choice,admin)[1]['remaining'],3)
+    self.assertEqual(self.request326(url,choice,admin)[0],409)
+    self.assertEqual([h['job_id'] for h in backup.holds(self.db,rel)],[second])
+    self.assertEqual({h['job_id'] for h in backup.holds(self.db,other)},{first,second})
+    self.assertTrue(export_reservations.protected(self.db,rel))
+    self.assertTrue(protection.is_protected(self.db,rel))
+    manual=selection(next(h for h in item['holds'] if h['kind']=='manual'))
+    self.assertEqual(self.request326(url,manual,admin)[1]['remaining'],2)
+    self.assertTrue(backup.protected(self.db,rel))
+    protection.protect(self.db,[rel],uid,now=1)
+    self.assertEqual(self.request326(url,manual,admin)[0],409)
+    self.assertTrue(protection.is_protected(self.db,rel))
+    protection.unprotect(self.db,[rel])
+    with self.db:self.db.execute("UPDATE export_jobs SET status='done' WHERE id=1")
+    last=selection(next(h for h in item['holds'] if h.get('job_id')==second))
+    self.assertEqual(self.request326(url,last,admin)[1]['remaining'],0)
+    self.assertFalse(backup.protected(self.db,rel))
+    self.assertEqual(backup.status(self.db,second)['status'],'queued')
+    self.assertEqual(path.read_bytes(),b'original-MP4')
+    self.assertEqual(self.db.execute("SELECT COUNT(*) FROM audit_log WHERE action='protection.release'").fetchone()[0],3)
+    with self.db:self.db.execute('UPDATE recordings SET mtime_ns=mtime_ns+1 WHERE relative_path=?',(rel,))
+    self.assertTrue(backup.protected(self.db,rel))
+
+ def test_native_alarm_pause_reboot_and_critical_recovery(self):
+    from sunhill_nvr import alarm_retention,retention,workers,storage,rotation_service
+    cfg=self.config;cfg.timezone='UTC';cfg.minimum_free=100
+    with patch.object(alarm_retention,'clocks',return_value=('a',10,1000)) as clock:
+        jid=self.enqueue()
+        clock.return_value=('a',300,1290)
+        self.assertEqual(self.enqueue(),jid)
+        self.assertEqual(alarm_retention.summary(self.db)['remaining_seconds'],10)
+        self.incident('alarm-2')
+        self.assertEqual(alarm_retention.summary(self.db)['remaining_seconds'],300)
+        clock.return_value=('a',301,3000)
+        self.assertEqual(alarm_retention.summary(self.db)['remaining_seconds'],299)
+        clock.return_value=('b',5,1390)
+        with contextlib.closing(database.open_db(self.target)) as reopened:
+            self.assertTrue(alarm_retention.refresh(reopened))
+            self.assertEqual(alarm_retention.summary(reopened)['remaining_seconds'],200)
+        alarm=self.pinned326(0,'120000.mp4')
+        free=[0]
+        def space(_):return SimpleNamespace(free_for_service=free[0])
+        with patch.object(workers,'storage_guard',return_value=lambda:True),patch.object(workers,'identify',side_effect=storage.identify_directory),patch.object(workers,'detector',return_value=lambda _:False),patch.object(workers,'space_for',side_effect=space),patch.object(retention,'space_for',side_effect=space):
+            for _ in range(2):
+                result=workers.retention_once(cfg,self.db,preview=False)
+                self.assertEqual(result.selected,());self.assertEqual(result.protected_count,1)
+            rows=self.db.execute("SELECT state,details_json FROM pending_notifications WHERE source='rotation'").fetchall()
+            self.assertEqual(len(rows),1)
+            payload=json.loads(home_assistant.build_request('https://ha.example','token',camera_id='rotation',state=rows[0][0],details=json.loads(rows[0][1])).data)
+            self.assertEqual((payload['state'],payload['severity']),('rotation_blocked','critical'))
+            eligible=self.pinned326(120,'120200.mp4')
+            def recover(_):return SimpleNamespace(free_for_service=0 if eligible.exists() else 200)
+            with patch.object(retention,'space_for',side_effect=recover):
+                workers.retention_once(cfg,self.db,preview=False)
+            self.assertFalse(eligible.exists());self.assertTrue(alarm.exists())
+            self.assertEqual(self.db.execute("SELECT state FROM pending_notifications WHERE source='rotation' ORDER BY id").fetchall(),[('rotation_blocked',),('rotation_ok',)])
+            clock.return_value=('b',206,1000)
+            self.assertFalse(alarm_retention.refresh(self.db))
+            self.assertTrue(backup.protected(self.db,str(alarm.relative_to(self.root))))
+
+
+def rotation_process326(cfg,ready,finish):
+    from sunhill_nvr import alarm_retention,retention,rotation_metadata,pending_index,storage
+    marker=storage.identify_directory(cfg.archive)
+    with contextlib.closing(database.open_db(cfg.mariadb)) as db:
+        def before(relative):
+            rotation_metadata.remember(db,cfg.archive,marker,relative)
+            ready.set()
+            if not finish.wait(20):raise TimeoutError('admission timed out')
+        result=retention.run(cfg.archive,marker,minimum=100,target=100,lock_file=cfg.archive_lock,
+            protected=lambda path:backup.protected(db,path),active=lambda _:False,free=lambda _:0,preview=False,
+            verified_index=lambda path,info:pending_index.indexed(db,path,info),before_remove=before,
+            suspended=lambda:alarm_retention.paused(db),deletion_guard=lambda:alarm_retention.final_check(cfg.archive_lock,db))
+        if result.selected or not result.deferred:raise AssertionError(result)
+
+
 class CoverageTests(unittest.TestCase):
  def evaluate(self,segments,seconds=240):
     start=datetime(2026,12,8,9,0,tzinfo=timezone.utc)

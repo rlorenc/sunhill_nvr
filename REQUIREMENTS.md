@@ -1,5 +1,9 @@
 # Wymagania Sunhill NVR
 
+## 3.0.26 - decyzje z 22 grudnia 2026 r.
+
+Nagrywanie i przyjęcie alarmu mają pierwszeństwo przed zwykłą retencją. Nowe zlecenie odsuwa jej wznowienie o 300 s. Duplikat nie przedłuża pauzy. Niezabezpieczony materiał po nieudanej kopii pozostaje chroniony bezterminowo, nawet po zakończeniu ponowień. Przy krytycznym braku miejsca należy odzyskiwać przestrzeń wyłącznie z niechronionych plików i zawiadomić HA, gdy to nie wystarcza. Administrator potrzebuje jednego widoku zabezpieczeń. Zwolnienie wybranego zabezpieczenia nie może kasować nagrania, anulować innych zabezpieczeń ani dotyczyć podmienionego pliku. Zmiana nie wymaga modyfikacji HA. Przed przekazaniem wymagane są zielone testy InnoDB i install-smoke.
+
 ## 3.0.25 - decyzja użytkownika
 
 Wszystkie dziewięć poprawek z audytu 3.0.24 ma trafić do jednego commitu. Zachować istniejące funkcje i zrezygnować z dodatkowej telemetrii. Zakres i numeracja 80 wymagań pozostają bez zmian.

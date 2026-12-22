@@ -21,7 +21,7 @@ class DeploymentTests(unittest.TestCase):
     from sunhill_nvr.units import render
     cfg=parse({'mariadb':{'unix_socket':'/run/mysqld/mysqld.sock','database':'sunhill_test_unit','user':'sunhill_unit','password_file':'/etc/sunhill/mariadb.password'},'hostname':'nvr.example.com','database':'/var/lib/sunhill/db.sqlite','archive':'/home/store/kamery','staging':'/home/store/staging','exports':'/home/store/exports','archive_lock':'/var/lib/sunhill/archive.lock','activity_socket':'/run/sunhill/activity.sock','control_state':'/opt/sunhill-nvr/control','timezone':'Europe/Warsaw','minimum_free':10_000_000_000,'free_buffer':5_000_000_000})
     units=render(cfg)
-    for service,cpu,io,nice in [('recorder',300,300,0),('retention',200,200,0),('backup',50,50,5),('export',40,40,8)]:
+    for service,cpu,io,nice in [('recorder',300,300,0),('backup',200,200,0),('export',50,50,5),('retention',40,40,8)]:
         unit=units[f'sunhill-{service}.service']
         self.assertIn(f'CPUWeight={cpu}\nIOWeight={io}\n',unit)
         self.assertIn(f'Nice={nice}\n',unit)

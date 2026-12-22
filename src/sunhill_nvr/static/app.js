@@ -1880,11 +1880,60 @@ $('layout-select').addEventListener('change',()=>{renderCameras();queueLiveWorks
 $('layout-form').addEventListener('submit',async(event)=>{event.preventDefault();try{const name=event.target.elements.name.value;const ids=Array.from($('layout-cameras').querySelectorAll('input:checked')).map(x=>Number(x.value));await api('/api/layouts','POST',{name,cameras:ids});event.target.reset();await refreshLayouts();notify('Układ zapisany.');}catch(error){notify(error.message,'error');}});
 $('manage-layout-select').addEventListener('change',()=>{$('delete-layout').disabled=!$('manage-layout-select').value;});
 $('delete-layout').addEventListener('click',async()=>{const id=$('manage-layout-select').value;if(!id)return;if(!window.confirm('Usunąć wybrany układ kamer?'))return;try{await api(`/api/layouts/${id}`,'DELETE');await refreshLayouts();renderCameras();queueLiveWorkspace();notify('Układ usunięty.');}catch(error){notify(error.message,'error');}});
-const adminSections=['overview','cameras','users','storage','integrations'];
+let holdsGeneration=0,holdsCursor=null,holdBytes=0,holdFiles=0;
+function renderHold(record,hold){
+  const line=element('div',null,'hold-line');
+  const label=hold.kind==='manual'?'Ręczna, użytkownik '+hold.created_by+' z '+new Date(hold.created*1000).toLocaleString('pl-PL')+' '+hold.reason:
+    hold.kind==='export'?'Eksport '+hold.job_id+' ('+hold.status+'). Rezerwacja wygasa po zakończeniu eksportu.':
+    'Alarm '+hold.incident+' / '+hold.event+' ('+hold.status+', '+hold.protocol.toUpperCase()+') - zlecenie '+hold.job_id;
+  line.append(element('span',label));
+  if(hold.ref){
+    const button=element('button','Zwolnij tę ochronę');button.type='button';
+    button.addEventListener('click',async()=>{
+      const warning=hold.kind==='backup'?' Kopia tego segmentu nie została potwierdzona.':'';
+      const other=record.holds.length-1;
+      if(!window.confirm('Zwolnić tylko to zabezpieczenie?'+warning+'\n'+record.path+'\n'+label+'\nPozostałe zabezpieczenia: '+other+'. Plik pozostanie w archiwum.'))return;
+      button.disabled=true;
+      try{
+        const result=await api('/api/admin/protections','POST',{recording_id:record.id,ref:hold.ref});
+        notify('Zwolniono zabezpieczenie. Pozostałe: '+result.remaining+'.');
+        await refreshHolds();
+      }catch(error){notify(error.message,'error');button.disabled=false;}
+    });
+    line.append(button);
+  }
+  return line;
+}
+async function refreshHolds(append=false){
+  const generation=++holdsGeneration,kind=$('hold-filter').value||'all';
+  const list=$('hold-items'),more=$('hold-more'),status=$('hold-status');
+  if(!append){list.replaceChildren();holdBytes=holdFiles=0;holdsCursor=null;more.hidden=true;}
+  more.disabled=true;status.textContent='Wczytywanie zabezpieczeń…';
+  try{
+    const page=await api('/api/admin/protections?kind='+encodeURIComponent(kind)+(holdsCursor?'&before='+holdsCursor:''));
+    if(generation!==holdsGeneration||!me||me.role!=='admin')return;
+    $('hold-pause').textContent=page.alarm.paused?'Alarm. Planowane wznowienie zwykłej retencji o '+new Date(page.alarm.resume_at*1000).toLocaleTimeString('pl-PL')+'.':'Zwykła retencja bez pauzy alarmowej.';
+    $('hold-exports').textContent=page.exports.map(e=>'Eksport '+e.job_id+' ('+e.status+'), rezerwacje: '+e.files).join(' | ');
+    for(const r of page.recordings){
+      const card=element('article',null,'hold-card');
+      card.append(element('strong',r.path+' | '+Math.round(r.duration)+' s | '+(r.bytes/1048576).toFixed(1)+' MiB'));
+      for(const h of r.holds)card.append(renderHold(r,h));
+      list.append(card);
+    }
+    holdsCursor=page.next_cursor;more.hidden=!holdsCursor;holdBytes+=page.bytes;holdFiles+=page.recordings.length;
+    status.textContent=holdFiles||holdsCursor?'Wczytane pliki: '+holdFiles+' ('+(holdBytes/1048576).toFixed(1)+' MiB).':'Brak zabezpieczonych plików dla wybranego filtra.';
+  }catch(error){if(generation===holdsGeneration)status.textContent=error.message;}
+  finally{if(generation===holdsGeneration)more.disabled=false;}
+}
+$('hold-filter').addEventListener('change',()=>refreshHolds());
+$('hold-refresh').addEventListener('click',()=>refreshHolds());
+$('hold-more').addEventListener('click',()=>refreshHolds(true));
+const adminSections=['overview','cameras','users','storage','protections','integrations'];
 function selectAdminSection(section){
   if(!adminSections.includes(section))return;
   const changed=activeAdminSection!==section;activeAdminSection=section;
   for(const panel of document.querySelectorAll('[data-admin-section]'))panel.hidden=panel.dataset.adminSection!==section||(panel.id==='backup-admin'&&mobileArchive());
+  if(section==='protections')void refreshHolds();
   if(section==='integrations'&&!mobileArchive())void refreshBackup().catch(e=>notify(e.message,'error'));
   else if($('backup-token')){$('backup-token').value='';$('backup-token').type='password';}
   for(const name of adminSections){const button=$('admin-tab-'+name);if(name===section)button.setAttribute('aria-current','page');else button.removeAttribute('aria-current');}
