@@ -211,7 +211,8 @@ def _apply_with_recovery_refresh(root,selected,env,*,run,emit):
         # for bootstrap and activation. The installed verifier checks its contents.
         archive=Path(work)/'candidate.tar.gz'
         verify="from pathlib import Path; import sys; from sunhill_nvr.release import stage_unsigned_tar, _snapshot, MAX_BYTES; from sunhill_nvr.upgrade_admin import trusted_directory; trusted_directory(Path(sys.argv[4])); _snapshot(Path(sys.argv[1]),Path(sys.argv[2]),MAX_BYTES,owner_uid=0); print(stage_unsigned_tar(Path(sys.argv[2]),Path(sys.argv[3])))"
-        result=run(['/usr/bin/python3','-c',verify,str(trusted_package(selected)),str(archive),work,str(root)],env=env,check=True,capture_output=True,text=True)
+        # Only stdout carries the staged path. Keep verifier failures visible on the admin console.
+        result=run(['/usr/bin/python3','-c',verify,str(trusted_package(selected)),str(archive),work,str(root)],env=env,check=True,stdout=subprocess.PIPE,text=True)
         staged=Path(result.stdout.strip())
         if staged.parent!=Path(work) or not VERSION.fullmatch(staged.name):raise RuntimeError('Invalid verified manager path')
         os.chmod(archive,0o600)

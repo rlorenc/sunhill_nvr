@@ -1,5 +1,13 @@
 # Historia zmian Sunhill NVR
 
+## 3.0.26 - 22 grudnia 2026 r. - kandydat
+
+- Alarm i retencja współdzielą krótką blokadę ostatniego sprawdzenia i usunięcia. Naprawa czasu archiwum oraz sprawdzanie zajętości pliku nie trzymają globalnej blokady podczas sondowania.
+- Usunięto automatyczną utratę ochrony kopii przy małym zapasie miejsca. Dodano alarm krytyczny, widok administracyjny i zwolnienie pojedynczego zabezpieczenia.
+- Poprawiono kolejność dostarczania HA po wywołaniu HTTP, transakcję testu indeksatora i wyzwalanie skanu importów w install-smoke. Pozostawiono kontrolę bajtów MP4, eksportu, rotacji i wycofania aktualizacji.
+
+Lokalnie Python 3.12.16 wykrył 779 testów, 622 zaliczył, 157 pominął. Pięć zestawów Node przeszło. Pierwsza próba CI (51166653063) zaliczyła 160 testów InnoDB. Wykryła brak zakładki w makiecie testu statystyk. Test korzysta teraz z HTML aplikacji i sprawdza wybór jednej ochrony. Osobny test wykrywa użycie połączenia SQL z niewłaściwego wątku przy przygotowaniu retencji. W install-smoke po usunięciu jednego pliku sprawdzane są bajty chronionego MP4 oraz kolejny cykl bez dostępnych kandydatów, który musi zgłosić rotation_blocked. W przebiegu 51168510729 przeszły verify, default-install oraz InnoDB. Test aktualizacji wymagał niedostępnego na GitHub commita 7cd4628. Testy odtwarzają teraz oryginalne drzewa aplikacji 3.0.1 i 3.0.16 z weryfikowanego pliku tests/fixtures/upgrade-sources.pack, niezależnie od historii checkoutu. Ostateczny wynik wszystkich zadań należy sprawdzić w GitHub Actions dla tego commitu. Brak odbioru na docelowym NVR.
+
 ## 3.0.25 - 21 grudnia 2026 r. - kandydat
 
 - A1. Pełny skan ponawia dzień po znalezieniu świeżo skopiowanego starszego MP4. Przed czyszczeniem zdarzeń i ramek ponownie sprawdza pokrycie na dysku i wycofuje partię przy zmianie katalogu.
