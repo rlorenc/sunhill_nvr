@@ -31,7 +31,7 @@ def _snapshot(source: Path, destination: Path, maximum: int, *, owner_uid: int |
             raise ReleaseError('invalid release input')
         if owner_uid is not None and (before.st_uid!=owner_uid or before.st_mode&0o022):raise ReleaseError('release input must be administrator-owned')
         total=0
-        with os.fdopen(os.dup(fd),'rb') as src,destination.open('xb') as dst:
+        with os.fdopen(os.dup(fd),'rb') as src, open(destination,'xb',opener=lambda path,flags: os.open(path,flags,0o600)) as dst:
             while True:
                 chunk=src.read(min(1024*1024,maximum-total+1))
                 if not chunk:break

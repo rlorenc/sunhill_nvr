@@ -138,44 +138,43 @@ def inspect_anomaly(db, config, anomaly, *, apply=False, packets=False):
     try:
         guard=workers.storage_guard(db,config.archive)
         if not guard() or (apply and not workers.writes_permitted()):raise RuntimeError('archive unavailable or maintenance')
-        # Read-only packet diagnostics pin one inode, not the global archive.
-        with (retention.shared_archive_lock(config.archive_lock) if apply else contextlib.nullcontext()):
-            row=db.execute('''SELECT r.relative_path,r.utc_first,r.utc_second,r.duration,r.file_size,r.mtime_ns,i.device,i.inode,i.ctime_ns
-                FROM recordings r LEFT JOIN recording_identity i ON i.relative_path=r.relative_path WHERE r.id=?''',(anomaly['id'],)).fetchone()
-            if not row or row[0]!=anomaly['path'] or row[3]!=anomaly.get('indexed_duration_s'):raise RuntimeError('index changed')
-            path,first,second,raw,size,mtime,*identity=row
-            ident=recorded_identity(*identity)
-            if ident is None:raise ValueError('missing file identity; run normal index scan first')
-            fd,before=open_confined(config.archive,path,expected_size=size,expected_mtime_ns=mtime,expected_identity=ident)
-            try:
-                acquire_shared(fd)
-                inspection=media.probe(fd)
-                result['container']={k:inspection.get('format',{}).get(k) for k in ('start_time','duration')}
-                result['streams']=[{k:x.get(k) for k in ('index','codec_type','codec_name','start_time','duration')} for x in inspection.get('streams',[])]
-                if packets:
-                    from .recording_quality import inspect_packets
-                    import subprocess
-                    try:result['packet_sample']=inspect_packets(fd)
-                    except (OSError,ValueError,KeyError,subprocess.SubprocessError) as exc:result['packet_sample_error']=type(exc).__name__
-                corrected=verified_video_duration(path,first,second,raw,mtime,inspection)
-                result['verified_duration_s']=corrected
-                result['repair_status']='unresolved' if corrected is None else 'candidate'
-                after=os.fstat(fd)
-                if not guard() or (after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns,after.st_nlink)!=(before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns,1):raise RuntimeError('file or archive changed during inspection')
-                if apply and corrected is not None:
-                    with retention.index_mutation_lock(config.archive_lock),db:
-                        sql.begin_write(db,'archive')
-                        if not guard() or not workers.writes_permitted():raise RuntimeError('archive unavailable or maintenance')
-                        current=db.execute('''SELECT r.relative_path,r.utc_first,r.utc_second,r.duration,r.file_size,r.mtime_ns,i.device,i.inode,i.ctime_ns
-                            FROM recordings r LEFT JOIN recording_identity i ON i.relative_path=r.relative_path WHERE r.id=?''',(anomaly['id'],)).fetchone()
-                        after=os.fstat(fd)
-                        if current!=row or (after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns,after.st_nlink)!=(before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns,1):raise RuntimeError('file or index changed')
-                        check,_=open_confined(config.archive,path,expected_size=size,expected_mtime_ns=mtime,expected_identity=ident)
-                        os.close(check)
-                        db.execute('UPDATE recordings SET duration=? WHERE id=?',(corrected,anomaly['id']))
-                        if not guard() or not workers.writes_permitted():raise RuntimeError('archive unavailable or maintenance')
-                    result['repair_status']='repaired_index'
-            finally:os.close(fd)
+        # Probe under the file pin only. Revalidate under both guards at commit.
+        row=db.execute('''SELECT r.relative_path,r.utc_first,r.utc_second,r.duration,r.file_size,r.mtime_ns,i.device,i.inode,i.ctime_ns
+            FROM recordings r LEFT JOIN recording_identity i ON i.relative_path=r.relative_path WHERE r.id=?''',(anomaly['id'],)).fetchone()
+        if not row or row[0]!=anomaly['path'] or row[3]!=anomaly.get('indexed_duration_s'):raise RuntimeError('index changed')
+        path,first,second,raw,size,mtime,*identity=row
+        ident=recorded_identity(*identity)
+        if ident is None:raise ValueError('missing file identity; run normal index scan first')
+        fd,before=open_confined(config.archive,path,expected_size=size,expected_mtime_ns=mtime,expected_identity=ident)
+        try:
+            acquire_shared(fd)
+            inspection=media.probe(fd)
+            result['container']={k:inspection.get('format',{}).get(k) for k in ('start_time','duration')}
+            result['streams']=[{k:x.get(k) for k in ('index','codec_type','codec_name','start_time','duration')} for x in inspection.get('streams',[])]
+            if packets:
+                from .recording_quality import inspect_packets
+                import subprocess
+                try:result['packet_sample']=inspect_packets(fd)
+                except (OSError,ValueError,KeyError,subprocess.SubprocessError) as exc:result['packet_sample_error']=type(exc).__name__
+            corrected=verified_video_duration(path,first,second,raw,mtime,inspection)
+            result['verified_duration_s']=corrected
+            result['repair_status']='unresolved' if corrected is None else 'candidate'
+            after=os.fstat(fd)
+            if not guard() or (after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns,after.st_nlink)!=(before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns,1):raise RuntimeError('file or archive changed during inspection')
+            if apply and corrected is not None:
+                with retention.index_write_guard(config.archive_lock),db:
+                    sql.begin_write(db,'archive')
+                    if not guard() or not workers.writes_permitted():raise RuntimeError('archive unavailable or maintenance')
+                    current=db.execute('''SELECT r.relative_path,r.utc_first,r.utc_second,r.duration,r.file_size,r.mtime_ns,i.device,i.inode,i.ctime_ns
+                        FROM recordings r LEFT JOIN recording_identity i ON i.relative_path=r.relative_path WHERE r.id=?''',(anomaly['id'],)).fetchone()
+                    after=os.fstat(fd)
+                    if current!=row or (after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns,after.st_nlink)!=(before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns,1):raise RuntimeError('file or index changed')
+                    check,_=open_confined(config.archive,path,expected_size=size,expected_mtime_ns=mtime,expected_identity=ident)
+                    os.close(check)
+                    db.execute('UPDATE recordings SET duration=? WHERE id=?',(corrected,anomaly['id']))
+                    if not guard() or not workers.writes_permitted():raise RuntimeError('archive unavailable or maintenance')
+                result['repair_status']='repaired_index'
+        finally:os.close(fd)
     except (OSError,RuntimeError,ValueError,TypeError,KeyError) as exc:
         result['repair_status']='not_repaired';result['error']=str(exc)
     return result

@@ -161,7 +161,8 @@ def run(root: Path, identity: MountIdentity | DirectoryIdentity, *, minimum: int
         stop_at_unindexed_above: int | None = None,
         index_missing: Callable[[str,int,os.stat_result],bool] | None = None,
         min_closed_age: float = 30.0,
-        prepare_page=None, prepare_ahead=None, commit_ahead=None) -> RetentionResult:
+        prepare_page=None, prepare_ahead=None, commit_ahead=None,
+        suspended=lambda:False, deletion_guard=contextlib.nullcontext) -> RetentionResult:
     """Remove oldest completed recordings, failing closed on uncertain conditions.
 
     active must detect any process holding a file open and raise on uncertainty.
@@ -228,6 +229,8 @@ def run(root: Path, identity: MountIdentity | DirectoryIdentity, *, minimum: int
                 source=pipelined(source)
             cleanup.callback(source.close)
         for index,recording in enumerate(source):
+            if not preview and suspended():
+                deferred=True;break
             # A preview inspects the complete archive but does not delete; avoid
             # spawning a mount probe for every file. Actual deletion still
             # rechecks immediately before every unlink below.
@@ -276,9 +279,14 @@ def run(root: Path, identity: MountIdentity | DirectoryIdentity, *, minimum: int
                                 deferred=True;break
                             continue
                     if not preview:
-                        try:locks.enter_context(rotation_archive_lock(lock_file))
+                        # Give a waiting publisher priority even before the RPC.
+                        try:
+                            with exclusive_worker_lock(publication_gate(lock_file)):pass
                         except RetentionBusy:busy_count+=1;deferred=True;break
                     if active(recording.path):active_count+=1;deferred=True;continue
+                    if not preview:
+                        try:locks.enter_context(rotation_archive_lock(lock_file))
+                        except RetentionBusy:busy_count+=1;deferred=True;break
                     if protected(relative):
                         protected_count+=1;protected_bytes+=recording.size;continue
                     if not preview and verified_index is not None and not verified_index(relative,info):
@@ -289,8 +297,16 @@ def run(root: Path, identity: MountIdentity | DirectoryIdentity, *, minimum: int
                     if current(os.fstat(fd))!=snapshot:changed_count+=1;continue
                     if not preview:
                         if before_remove:before_remove(relative)
-                        unlink_confined(root,recording.path,expected_device=info.st_dev,expected_inode=info.st_ino,
-                                        expected_metadata=(info.st_size,info.st_mtime_ns,info.st_ctime_ns))
+                        # The intent is replay-safe even if an alarm wins here.
+                        # No RPC, probing, scanning or SQL write inside this gate.
+                        try:
+                            with deletion_guard():
+                                if suspended():deferred=True;break
+                                if protected(relative):
+                                    protected_count+=1;protected_bytes+=recording.size;continue
+                                unlink_confined(root,recording.path,expected_device=info.st_dev,expected_inode=info.st_ino,
+                                                expected_metadata=(info.st_size,info.st_mtime_ns,info.st_ctime_ns))
+                        except RetentionBusy:busy_count+=1;deferred=True;break
                         # An unlinked inode releases its blocks only after its last
                         # handle closes. Measure capacity after closing ours.
                         os.close(fd);fd=None

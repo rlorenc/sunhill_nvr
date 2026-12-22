@@ -46,7 +46,20 @@ eval(code+`
   $('archive-detection-boxes').listeners.click();await flushLiveWorkspace();if(hiddenBoxes||!detectionSaved?.detection_boxes||$('live-detection-boxes').textContent!=='Ukryj ramki AI')throw new Error('detection visibility not synchronized or saved');
   workspaceOwner=null;workspaceReady=false;me={timezone:'Europe/Warsaw'};
   const originalView=view;let logoTarget=null;view=which=>{logoTarget=which;};$('brand-live').listeners.click();if(logoTarget!=='cameras')throw new Error('brand did not open Live');me=null;logoTarget=null;$('brand-live').listeners.click();if(logoTarget!==null)throw new Error('brand bypassed login');me={timezone:'Europe/Warsaw'};view=originalView;
-  if(adminSections.join(',')!=='overview,cameras,users,storage,integrations')throw new Error('admin sections not simplified');
+  if(adminSections.join(',')!=='overview,cameras,users,storage,protections,integrations')throw new Error('admin sections missing');
+  me.role='admin';let releasedHold=null;
+  api=async(url,method,data)=>{
+    if(url.split('?')[0]!=='/api/admin/protections')throw new Error('unexpected release endpoint');
+    if(method==='POST'){releasedHold=data;return {remaining:1};}
+    return {exports:[],alarm:{paused:false},bytes:10,recordings:[{id:7,path:'cam/a.mp4',duration:60,bytes:10,holds:[
+      {kind:'manual',created:1,created_by:2,ref:'manual-ref'},{kind:'backup',job_id:'one',incident:'alarm',event:'x',protocol:'ftp',ref:'single-ref'},{kind:'export',job_id:2}]}]};
+  };
+  await refreshHolds();
+  const holdCard=$('hold-items').children[0];
+  if(holdCard.children[3].children.length!==1)throw new Error('active export can be unlocked');
+  await holdCard.children[2].children[1].listeners.click();
+  if(JSON.stringify(releasedHold)!==JSON.stringify({recording_id:7,ref:'single-ref'}))throw new Error('release must target exactly one hold');
+  delete me.role;
   // Only hardware features positively confirmed by a camera are offered.
   api=async()=>({enabled:true,supported:[],status:null});
   const unknownEvents=eventSettingsPanel({id:1}),unknownBoxes=metadataSettingsPanel({id:1});

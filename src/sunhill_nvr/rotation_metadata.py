@@ -47,7 +47,7 @@ def _ack(db, key, value):
         db.execute('DELETE FROM system_settings WHERE `key`=? AND value=?', (key, value))
 
 
-def drain(db, root, marker, *, guard, lock, now=None, budget=3.0, monotonic=time.monotonic, allow_metadata=True, scope_proof=None):
+def drain(db, root, marker, *, guard, lock, now=None, budget=3.0, monotonic=time.monotonic, allow_metadata=True, scope_proof=None, suspended=lambda:False):
     """Retry due intents even when no rotation is necessary. A busy archive
     keeps its intents; a new recording at the same path cancels the old intent.
     Budget applies between intents and SQL batches, not to video retention.
@@ -74,7 +74,7 @@ def drain(db, root, marker, *, guard, lock, now=None, budget=3.0, monotonic=time
         if not rows:
             return finish(PREFIX)
         for key, value in rows:
-            if monotonic() >= deadline:
+            if monotonic() >= deadline or suspended():
                 return finish(lower)
             lower = key
             try:
@@ -104,9 +104,9 @@ def drain(db, root, marker, *, guard, lock, now=None, budget=3.0, monotonic=time
                             with db:
                                 if not guard():raise RuntimeError('archive changed before index cleanup')
                                 db.execute('DELETE FROM recordings WHERE id=? AND relative_path=?', (rid, relative))
-                        if not allow_metadata and not scope_proof(slug,spans,lambda:monotonic()>=deadline):
+                        if not allow_metadata and not scope_proof(slug,spans,lambda:monotonic()>=deadline or suspended()):
                             continue  # Keep durable intent, never delete from incomplete coverage.
-                        metadata_retention.reconcile(db, guard=guard, removed=[(slug, first, second, duration)], camera=slug, now=now, batch_size=metadata_retention.ROTATION_DELETE_BATCH, should_stop=lambda:monotonic()>=deadline)
+                        metadata_retention.reconcile(db, guard=guard, removed=[(slug, first, second, duration)], camera=slug, now=now, batch_size=metadata_retention.ROTATION_DELETE_BATCH, should_stop=lambda:monotonic()>=deadline or suspended())
                     else:
                         os.close(fd)
                         # Crash before unlink, or a replacement appeared. A

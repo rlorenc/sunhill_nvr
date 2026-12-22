@@ -3,7 +3,6 @@ Only systemd, nginx, HTTP and database operations are simulated. No live install
 """
 import hashlib
 import importlib.util
-import io
 import json
 import os
 from pathlib import Path
@@ -13,6 +12,7 @@ import tarfile
 import tempfile
 import unittest
 from sunhill_nvr import __version__
+from historical_source import extract_application
 
 REPO=Path(__file__).resolve().parents[1]
 
@@ -64,16 +64,11 @@ with patch.object(upgrade_system,'service_ready',return_value=True),patch.object
 
 @unittest.skipUnless(os.geteuid()==0,'root-owned fixture required')
 class DirectUpdate320(unittest.TestCase):
-    def history(self,commit,target):
-        result=subprocess.run(['git','-C',str(REPO),'archive',commit,'src/sunhill_nvr'],capture_output=True)
-        if result.returncode:self.skipTest('exact historical Git trees not available')
-        with tarfile.open(fileobj=io.BytesIO(result.stdout)) as tar:tar.extractall(target,filter='data')
-
     def fixture(self,root):
         # root lives under /root: historical verifier rejects mutable ancestors.
         old=root/'old';legacy=root/'legacy';old.mkdir();legacy.mkdir()
-        self.history('94f67b290997f51b7a10ffbdf31f452a110d511e',old)
-        self.history('7cd4628',legacy)
+        extract_application('3.0.16',old)
+        extract_application('3.0.1',legacy)
         release=root/'releases/3.0.16';(release/'app').mkdir(parents=True)
         shutil.copytree(old/'src/sunhill_nvr',release/'app/sunhill_nvr')
         (root/'recovery/app').mkdir(parents=True)
@@ -126,7 +121,11 @@ class DirectUpdate320(unittest.TestCase):
                     self.assertEqual(states[timer],'inactive');self.assertEqual(states[unit],'inactive')
                     proc=subprocess.run(['/usr/bin/python3','-c',CANDIDATE,str(root),args[-1],'fail' if fail else 'ok'],env=kw['env'],capture_output=True,text=True,timeout=120)
                     logs.append(proc.stdout+proc.stderr);return proc
-                # The actual 3.0.1 verifier subprocess, including snapshot and staging.
+                # The actual 3.0.1 verifier creates a group-writable copy
+                # with permissive defaults. The bootstrap must restrict it
+                # before calling the installed verifier a second time.
+                if args[:2]==['/usr/bin/python3','-c']:
+                    kw['umask']=0
                 return subprocess.run(args,**kw)
             before=(root/'config/config.json').read_bytes()
             result=cli.update(source,root,run=run,check=lambda p:None,emit=logs.append)
