@@ -200,12 +200,10 @@ class Application:
             jid=backup_match.group(1)
             if jid is None and method=='POST':
                 try:
-                    # Coordinate initial protection with the final retention check.
-                    from .retention import shared_archive_lock,RetentionBusy
-                    with shared_archive_lock(self.archive_lock):
-                        result=backup.enqueue(db,self.db_path,auth,self.json_body(environ))
+                    from .retention import RetentionBusy
+                    result=backup.enqueue(db,self.db_path,auth,self.json_body(environ),archive_lock=self.archive_lock)
                     return '202 Accepted',result,[]
-                except RetentionBusy:raise APIError('503 Service Unavailable','Rotacja archiwum - ponów z tym samym event_id')
+                except RetentionBusy:raise APIError('503 Service Unavailable','Przekroczony czas zabezpieczenia - ponów z tym samym event_id')
                 except PermissionError:raise APIError('401 Unauthorized','Nieprawidłowy token kopii')
                 except backup.Conflict:raise APIError('409 Conflict','Identyfikator zajęty lub kolejka pełna')
                 except (ValueError,TypeError,OverflowError):raise APIError('400 Bad Request','Nieprawidłowe zlecenie kopii')
@@ -1284,6 +1282,28 @@ class Application:
                 raise APIError('403 Forbidden','Odmowa dostępu')
             extra=[('Content-Disposition',f'attachment; filename="sunhill-{rid}.jpg"')] if download=='1' else []
             return '200 OK',ImageBody(data),extra
+        if url=='/api/admin/protections' and method in ('GET','POST'):
+            self.admin(user)
+            from . import archive_protection
+            if method=='GET':
+                params=parse_qs(environ.get('QUERY_STRING',''),keep_blank_values=True)
+                before=params.get('before',['10000000000000'])[0]
+                kind=params.get('kind',['all'])[0]
+                if (set(params)-{'before','kind'} or any(len(v)!=1 for v in params.values())
+                    or not re.fullmatch('[1-9][0-9]{0,13}',before) or kind not in ('all','manual','backup','export')):
+                    raise APIError('400 Bad Request','Nieprawidłowy filtr ochrony')
+                with db:
+                    sql.begin_read(db);self.current_admin(db,token)
+                    return '200 OK',archive_protection.inventory(db,int(before),kind),[]
+            data=self.json_body(environ)
+            with self.shared_archive_lock(),db:
+                sql.begin_write(db,'authorization');self.current_admin(db,token)
+                try:result=archive_protection.release(db,data,user[0])
+                except ValueError:raise APIError('400 Bad Request','Nieprawidłowe zabezpieczenie')
+                if result is None:raise APIError('409 Conflict','Ochrona uległa zmianie. Odśwież listę.')
+                self.audit(db,user[0],'protection.release',result['kind'],
+                           f"{data['recording_id']}:{result['job_id'] or ''}:{data['ref']}")
+                return '200 OK',result,[]
         if url=='/api/protected-recordings' and method=='GET':
             params=parse_qs(environ.get('QUERY_STRING',''),keep_blank_values=True)
             if set(params)-{'before'} or any(len(v)!=1 for v in params.values()):

@@ -143,7 +143,7 @@ def deliver(db: Connection, *, send=None, limit: int = 20, budget: float=20, mon
     sender=home_assistant.send if send is None else send
     if type(limit) is not int or not 1<=limit<=100:raise ValueError('invalid notification limit')
     if not isinstance(budget,(int,float)) or isinstance(budget,bool) or not 5<budget<=60:raise ValueError('invalid notification budget')
-    deadline=monotonic()+budget;delivered=0;attempted=0;failed_sources=set()
+    deadline=monotonic()+budget;delivered=0;attempted=0;failed_sources=set();wave=set()
     while attempted<limit and deadline-monotonic()>=5:
         check_time=int(time.time()) if now is None else now
         # A long maintenance hold must not starve independent critical alarms.
@@ -161,6 +161,12 @@ def deliver(db: Connection, *, send=None, limit: int = 20, budget: float=20, mon
             if status=='discard':discarded.append(nid)
             elif status=='send':eligible.append(row)
         if discarded and not _finish_delivery(db,settings,discarded,failed=False,discard=True):return delivered
+        # Select one head per source per round. Re-read all eligibility after
+        # HTTP, but do not let an early source consume the entire time budget.
+        if wave:
+            wave.intersection_update(r[0] for r in eligible)
+            if wave:eligible=[r for r in eligible if r[0] in wave]
+        if not wave:wave={r[0] for r in eligible}
         if not eligible:
             if discarded:continue
             break
@@ -185,6 +191,7 @@ def deliver(db: Connection, *, send=None, limit: int = 20, budget: float=20, mon
                 pending=db.execute('SELECT COUNT(*) FROM pending_notifications WHERE id IN ('+
                                    ','.join('?' for _ in ids)+')',tuple(ids)).fetchone()[0]
                 if pending!=len(ids):continue
+            wave.difference_update(ids)
             attempted+=len(ids)
             try:
                 kwargs={'camera_id':slug,'state':state}
@@ -228,14 +235,24 @@ def storage_unavailable(db: Connection, *, now: int | None = None) -> None:
             db.execute("INSERT INTO pending_notifications(camera_id,source,state,created_at) VALUES(NULL,'storage','disk_unavailable',?)",(now,))
 
 
-def rotation_state(db: Connection,state: str, *, now: int | None=None) -> None:
+def rotation_state(db: Connection,state: str, *, now: int | None=None, critical_free=None) -> None:
     if state not in ('rotation_blocked','rotation_error','rotation_ok'):raise ValueError('invalid rotation state')
     now=int(time.time()) if now is None else now
     def update():
         previous=db.execute("SELECT state FROM system_health WHERE name='rotation'").fetchone()
         sql.system_health_set(db,'rotation',state,now)
-        if (not previous and state!='rotation_ok') or (previous and previous[0]!=state):
-            db.execute("INSERT INTO pending_notifications(camera_id,source,state,created_at) VALUES(NULL,'rotation',?,?)",(state,now))
+        key='rotation:critical'
+        critical=db.execute('SELECT 1 FROM system_settings WHERE `key`=?',(key,)).fetchone()
+        escalate=critical_free is not None and not critical
+        if escalate:
+            import logging
+            logging.error('Critical rotation conflict: no safe space recovery free=%d',critical_free)
+            sql.settings_set(db,key,str(now))
+        elif critical and state=='rotation_ok':
+            db.execute('DELETE FROM system_settings WHERE `key`=?',(key,))
+        if escalate or (not previous and state!='rotation_ok') or (previous and previous[0]!=state):
+            details=None if critical_free is None else json.dumps(dict(severity='critical',reason='no_safe_space',free_bytes=critical_free))
+            db.execute("INSERT INTO pending_notifications(camera_id,source,state,created_at,details_json) VALUES(NULL,'rotation',?,?,?)",(state,now,details))
     if db.in_transaction:
         sql.lock_existing(db,'authorization');update();return
     with db:

@@ -19,10 +19,9 @@ import threading
 import time
 import unicodedata
 import weakref
-from . import archive_time,database,export_service,recording_settings,security,workers,backup_transport,backup_queue,sql_dialect as sql
+from . import alarm_retention,archive_time,database,export_service,recording_settings,security,workers,backup_transport,backup_queue,sql_dialect as sql
 from .files import acquire_shared,open_confined,recorded_identity
 from .retention import shared_archive_lock,exclusive_worker_lock,RetentionBusy
-from .storage import space_for
 
 _STOP=threading.Event()
 _PATH_LOCKS=weakref.WeakValueDictionary()
@@ -137,10 +136,13 @@ def status(db,jid, *, include_manifest=True):
 
 
 
-def enqueue(db,db_path,authorization,data, *, now=None):
+def enqueue(db,db_path,authorization,data, *, now=None,archive_lock=None):
     now=int(time.time()) if now is None else int(now)
     eid,incident,start,end,cameras,d=validate(data,now)
-    with db:
+    # Enter the short handoff only after validation. The outer stack is
+    # released *after* COMMIT, including on an exception or a lost session.
+    lock=archive_lock or Path(db_path).with_name('archive.lock')
+    with contextlib.ExitStack() as locks, db:
         sql.begin_write(db,'authorization');sql.lock_existing(db,'backup')
         if not token_valid(db,authorization):raise PermissionError('revoked token')
         cipher,key=key_file(db_path,create=not db.execute('SELECT 1 FROM backup_jobs LIMIT 1').fetchone())
@@ -159,6 +161,7 @@ def enqueue(db,db_path,authorization,data, *, now=None):
             selected=db.execute('SELECT id,slug,name FROM cameras WHERE id IN ('+','.join('?'*len(cameras))+') ORDER BY id',cameras).fetchall()
             if len(selected)!=len(cameras):raise ValueError('unknown cameras')
         if not selected or len(selected)>256:raise ValueError('no cameras')
+        wait_ms=locks.enter_context(alarm_retention.admission(lock))
         sql.insert_once(db,'backup_incidents',('incident_id','layout_version','created'),('incident_id',),(incident,2,now))
         if layout(db,incident)==2:
             for cid,slug,name in selected:
@@ -167,7 +170,10 @@ def enqueue(db,db_path,authorization,data, *, now=None):
         db.execute('INSERT INTO backup_jobs(id,event_id,request_hash,`start`,`end`,created,updated,expires,next_attempt,status,credentials,protocol,incident_id,destination_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                    (jid,eid,digest,start,end,now,now,expires,now,'queued',cipher.encrypt(dumps(d).encode()),d['protocol'],incident,scope))
         db.executemany('INSERT INTO backup_cameras VALUES(?,?,?)',[(jid,cid,slug) for cid,slug,name in selected])
-        return status(db,jid)
+        result=status(db,jid)
+        change,until=alarm_retention.extend(db)
+    logging.info('Alarm retention %s job=%s wait_ms=%s resume_epoch=%.3f',change,jid,wait_ms,until)
+    return result
 
 
 def cancel(db,jid, *, now=None,transaction=False):
@@ -182,28 +188,45 @@ def cancel(db,jid, *, now=None,transaction=False):
         return status(db,jid)
 
 
+def overlaps(first,second,duration,start,end):
+    try:
+        lo=export_service.parse_instant(start);hi=export_service.parse_instant(end)
+        if duration<=0 or not first:return True
+        length=timedelta(seconds=duration)
+        for stamp in (first,second):
+            if stamp is None:continue
+            instant=export_service.parse_instant(stamp)
+            if instant<hi and instant+length>lo:return True
+        return False
+    except (ValueError,TypeError,OverflowError):
+        return True  # Never rotate an outstanding candidate with unknown time.
+
+
+def hold_key(jid,sid):
+    return 'backup-release:'+jid+':'+sid
+
+
+def holds(db,relative):
+    """Retry deadlines never revoke evidence. Check each job and file version."""
+    rows=db.execute("""SELECT j.id,c.camera_id,c.slug,r.id,r.file_size,r.mtime_ns,
+        i.device,i.inode,i.ctime_ns,r.utc_first,r.utc_second,r.duration,
+        j.`start`,j.`end`,f.segment_id,j.incident_id,j.event_id,j.status,j.protocol
+      FROM recordings r JOIN backup_cameras c ON c.slug=r.camera
+      JOIN backup_jobs j ON j.id=c.job_id
+      LEFT JOIN recording_identity i ON i.relative_path=r.relative_path
+      LEFT JOIN backup_files f ON f.job_id=j.id AND f.relative_path=r.relative_path
+      WHERE r.relative_path=? AND j.status IN ('queued','running','retrying','waiting','failed','incomplete')""",(relative,)).fetchall()
+    for jid,cid,slug,rid,size,mtime,dev,ino,ctime,first,second,duration,start,end,uploaded,incident,event,state,protocol in rows:
+        if not overlaps(first,second,duration,start,end):continue
+        sid=segment_key((cid,relative,None,None,size,mtime,recorded_identity(dev,ino,ctime),rid,slug,None,None))
+        if uploaded==sid:continue
+        if db.execute('SELECT 1 FROM system_settings WHERE `key`=?',(hold_key(jid,sid),)).fetchone():continue
+        yield dict(kind='backup',job_id=jid,segment_id=sid,incident=incident,event=event,
+                   status=state,protocol=protocol,start=start,end=end)
+
+
 def protected(db,relative, *, now=None):
-    """Protect indexed source ranges until uploaded, expired or cancelled."""
-    now=int(time.time()) if now is None else now
-    candidates=db.execute("""SELECT r.utc_first,r.utc_second,r.duration,j.`start`,j.`end`
-      FROM backup_jobs j JOIN backup_cameras c ON c.job_id=j.id
-      JOIN recordings r ON r.camera=c.slug AND r.relative_path=?
-      WHERE j.status IN ('queued','running','retrying','waiting') AND j.expires>?
-      AND NOT EXISTS(SELECT 1 FROM backup_files f WHERE f.job_id=j.id AND f.relative_path=r.relative_path)""",(relative,now))
-    # Compare UTC instants independently of engine-specific Julian-day conversion.
-    for first,second,duration,start,end in candidates:
-        try:
-            lo=export_service.parse_instant(start);hi=export_service.parse_instant(end)
-            if duration<=0 or not first:return True
-            length=timedelta(seconds=duration)
-            for stamp in (first,second):
-                if stamp is None:continue
-                instant=export_service.parse_instant(stamp)
-                if instant<hi and instant+length>lo:return True
-        except (ValueError,TypeError,OverflowError):
-            # Never rotate an outstanding backup candidate with unknown time.
-            return True
-    return False
+    return next(holds(db,relative),None) is not None
 
 
 def gaps_for(start,end,intervals):
@@ -519,7 +542,7 @@ def recover_remote_segments(config,db,jid,d,start,end,connect):
     def check():
         active=db.execute('SELECT status,expires FROM backup_jobs WHERE id=?',(jid,)).fetchone()
         if _STOP.is_set() or not workers.writes_permitted() or not active or active[0] not in ACTIVE or active[1]<=time.time():raise Interrupted()
-        if space_for(config.archive).free_for_service<=workers.recording_minimum_free(db,config)+1_000_000_000:raise StoragePressure()
+
     for sid,cid,slug,path,first,last,size,sha,old_remote,old_scope,rid,mtime,identity in rows:
         backup_transport.components(path)
         # If the source is still available, the ordinary upload path handles
@@ -612,7 +635,7 @@ def upload_file(config,jid,eid,d,item, *, connect=backup_transport.connect,guard
                 active=interested(db,key,item) if key is not None else bool(row and row[0] in ACTIVE and row[1]>time.time())
                 if _STOP.is_set() or not workers.writes_permitted() or not active:raise Interrupted()
                 if not guard():raise StoragePressure()
-                if space_for(config.archive).free_for_service<=workers.recording_minimum_free(db,config)+1_000_000_000:raise StoragePressure()
+
             check(True)
             with shared_archive_lock(config.archive_lock):
                 fd,info=open_confined(config.archive,path,expected_size=size,expected_mtime_ns=mtime,expected_identity=identity)
@@ -659,7 +682,7 @@ def upload_file(config,jid,eid,d,item, *, connect=backup_transport.connect,guard
                                 link_segment(db,jid,(key[2],cid,slug,path,first,last,size,sha,remote),bool(flat and not prior_sha and getattr(reader,'reused_remote',False)))
                             else:
                                 if db.execute('SELECT status FROM backup_jobs WHERE id=?',(jid,)).fetchone()[0] not in ACTIVE:raise Interrupted()
-                                sql.insert_once(db,'backup_files',('job_id','camera_id','relative_path','start','end','size','sha256','remote_path'),('job_id','relative_path'),(jid,cid,path,start,end,size,sha,remote))
+                                sql.insert_once(db,'backup_files',('job_id','camera_id','relative_path','start','end','size','sha256','remote_path','segment_id'),('job_id','relative_path'),(jid,cid,path,start,end,size,sha,remote,segment_key(item)))
                 finally:
                     with db:db.execute('DELETE FROM backup_progress WHERE job_id=? AND relative_path=?',(jid,path))
         finally:release_claim(db,key,owner)

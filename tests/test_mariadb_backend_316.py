@@ -33,7 +33,8 @@ class NativeBackend316Tests(NativeCase):
 
     def test_native_parallel_index_checkpoint_busy_camera(self):
         root=self.make('cam-a');self.make('cam-b');cfg=SimpleNamespace(archive=root,timezone='UTC',archive_lock=self.lab_root/'lock',mariadb=self.target,minimum_free=0,free_buffer=0)
-        index_control.request(self.db,start='2026-01-01',end='2026-01-01')
+        # The HTTP producer commits before the independent coordinator runs.
+        with self.db:index_control.request(self.db,start='2026-01-01',end='2026-01-01')
         barrier=threading.Barrier(2);busy={'cam-a'};owners=[]
         def scan(config,conn,**kw):
             owners.append(threading.get_ident())

@@ -1,5 +1,17 @@
 # Macierz zgodności: założenia a kod
 
+## 3.0.26 - dowody dla zmienionych punktów
+
+Bez zmiany klasyfikacji 80 pozycji (75 K i 5 C). Pliki aplikacji w `src/sunhill_nvr/`, testy w `tests/`.
+
+| Punkty | Implementacja i dowód | Zakres |
+|---|---|---|
+| 5, 8, 11, 13, 28, 30, 35 | `web.py`, `archive_protection.py`, `protection.py`, `static/`, `browser_smoke.js`, `test_mariadb_backup.py` | Lista ochron, kontrola roli, CSRF, wersja ochrony, dwa cele, eksport i audyt. |
+| 61-69, 71, 73 | `alarm_retention.py`, `backup.py`, `workers.py`, `retention.py`, `rotation_metadata.py`, `rotation_preparation.py`, `archive_time.py`, `units.py`, `test_alarm_retention_326.py`, `test_mariadb_backup.py`, `test_publication_contention.py` | Priorytety, awaria procesu, zegary, trwała ochrona, równoległe żądania, kontrola krytycznego braku miejsca. |
+| 76, 77 i integracja | `health_service.py`, `home_assistant.py`, `rotation_service.py`, `system_audit.py`, `test_mariadb_health.py`, `test_mariadb_backend_316.py`, `ubuntu_install_smoke.py`, `scripts/mariadb_acceptance.py` | Kolejność i próby po HTTP 503, dostarczenie po ponownym połączeniu, test natywny i instalacyjny. |
+
+Lokalnie Python 3.12.16 wykrył 779 testów, 622 zaliczył, 157 pominął. Pięć zestawów Node przeszło. Pierwsza próba CI (51166653063) zaliczyła 160 testów InnoDB. Wykryła brak zakładki w makiecie testu statystyk. Test korzysta teraz z HTML aplikacji i sprawdza wybór jednej ochrony. Osobny test wykrywa użycie połączenia SQL z niewłaściwego wątku przy przygotowaniu retencji. W install-smoke po usunięciu jednego pliku sprawdzane są bajty chronionego MP4 oraz kolejny cykl bez dostępnych kandydatów, który musi zgłosić rotation_blocked. Wyniki testów natywnych i instalacji należy sprawdzić w GitHub Actions dla tego commitu. Brak odbioru na docelowym NVR.
+
 ## 3.0.25 - dowody dla zmienionych punktów
 
 Macierz nadal obejmuje 80 pozycji (75 K, 5 C). Moduły podano względem `src/sunhill_nvr/`, testy względem `tests/`. Przez wynik lokalny rozumiemy testy uruchomione poza docelową instalacją. Testy z prefiksem `test_mariadb_` i próba w Chrome czekają na osobny odbiór.

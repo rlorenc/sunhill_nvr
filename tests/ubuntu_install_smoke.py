@@ -79,6 +79,13 @@ def fixture_copy(source,parts,filename):
     directory=Path('/mnt/sunhill-ci/kamery').joinpath(*parts)
     subprocess.run(['sudo','-u','sunhill','mkdir','-p',str(directory)],check=True,timeout=10)
     subprocess.run(['sudo','install','-o','sunhill','-g','sunhill','-m','0640',str(source),str(directory/filename)],check=True,timeout=10)
+    # External imports have no recorder publication event. Model closed files
+    # and explicitly request a real scan instead of racing the 300 s sweep.
+    subprocess.run(['sudo','-u','sunhill','touch','-m','-d','90 seconds ago','--',str(directory/filename)],check=True,timeout=10)
+
+def index_imports(day):
+    request('/api/settings/index','POST',{'action':'start','camera':None,'start':day,'end':day})
+
 player=request('/live/player/1/video-stream.js')
 dependency=request('/live/player/1/video-rtc.js')
 if b'video-rtc.js' not in player or b'VideoRTC' not in dependency:
@@ -107,6 +114,7 @@ with tempfile.TemporaryDirectory() as name:
     for offset,file in enumerate(files):fixture_copy(file,parts,(stamp+timedelta(seconds=offset*2)).strftime('%H%M%S')+'.mp4')
     expected=files[0].read_bytes()
     dedicated=request('/api/cameras','POST',{'slug':'parking','name':'Parking','main_url':'rtsp://127.0.0.1:8554/parking','recording':'rtsp'},expected=201)['id']
+    index_imports(stamp.date().isoformat())
     deadline=time.monotonic()+150;recordings=[]
     while time.monotonic()<deadline:
         result=request('/api/cameras/'+str(camera)+'/recordings?date='+quote(stamp.date().isoformat()))
@@ -174,6 +182,9 @@ with tempfile.TemporaryDirectory() as name:
                         '/usr/bin/python3','-m','sunhill_nvr.cli','index-worker','--once'],check=True,timeout=180)
         protected_record=next(item for item in request('/api/cameras/'+str(camera)+'/recordings?date='+quote(stamp.date().isoformat()))['recordings'] if item['local_time']==stamp.replace(tzinfo=None).isoformat())
         request('/api/recordings/'+str(protected_record['id'])+'/protection','POST',{})
+        protected_list=request('/api/admin/protections?kind=manual')['recordings']
+        if not any(r['id']==protected_record['id'] and [h['kind'] for h in r['holds']]==['manual'] for r in protected_list):
+            raise RuntimeError('manual protection absent from administrator inventory')
         code='import os,sys; s=os.statvfs(sys.argv[1]); print(s.f_bavail*(s.f_frsize or s.f_bsize))'
         available=int(subprocess.run(['sudo','/usr/bin/python3','-c',code,str(archive)],check=True,stdout=subprocess.PIPE,text=True,timeout=10).stdout)
         request('/api/settings/storage','PATCH',{'minimum_free':available+1_000_000_000,'free_buffer':0})
@@ -189,12 +200,33 @@ with tempfile.TemporaryDirectory() as name:
         if (protected_relative in preview['result']['files'] or removable_relative not in preview['result']['files']
                 or preview['result']['protected_count']<1 or not all(root_test('-f',file) for file in paths)):
             raise RuntimeError('rotation preview did not preserve or classify fixtures')
-        subprocess.run(['sudo','-u','sunhill','env','PYTHONPATH=/opt/sunhill-nvr/current/app',
-                        '/usr/bin/python3','-m','sunhill_nvr.cli','retention-worker','--once','--apply'],check=True,timeout=180)
-        history=request('/api/rotation')
-        if (not root_test('-f',paths[0]) or root_test('-e',paths[1]) or not root_test('-f',archive/'keep.txt')
-                or history['state']!='rotation_blocked' or not history['history'] or history['history'][0]['files_count']!=1):
-            raise RuntimeError('actual rotation did not preserve protected and unrelated files or record its result')
+        def rotate_once():
+            subprocess.run(['sudo','-u','sunhill','env','PYTHONPATH=/opt/sunhill-nvr/current/app',
+                            '/usr/bin/python3','-m','sunhill_nvr.cli','retention-worker','--once','--apply'],check=True,timeout=180)
+            result=request('/api/rotation')
+            if not root_test('-f',paths[0]) or root_test('-e',paths[1]) or not root_test('-f',archive/'keep.txt'):
+                raise RuntimeError('actual rotation changed the wrong files')
+            if request('/api/recordings/'+str(protected_record['id'])+'/file')!=expected:
+                raise RuntimeError('actual rotation changed protected MP4 bytes')
+            return result
+        # The first cycle can reclaim space without meeting the deliberately
+        # unreachable target. Progress above the emergency threshold is not
+        # itself an HA incident. Require the exact history and physical result.
+        history=rotate_once()
+        first_cycle=history['cycle']
+        if (not history['history'] or history['history'][0]['files_count']!=1
+                or not first_cycle or first_cycle['files']!=1 or first_cycle['protected']!=1):
+            raise RuntimeError(f"rotation did not record one deletion and one hold: {first_cycle}")
+        state='rotation_progress' if first_cycle['net']>0 else 'rotation_blocked'
+        if history['history'][0]['state']!=state:
+            raise RuntimeError(f"incorrect first rotation state: {first_cycle}")
+        # A second pass now has only the manually protected file. Demand the
+        # blocked state as well as a fresh cycle with no further deletions.
+        history=rotate_once()
+        if (history['state']!='rotation_blocked' or history['history'][0]['state']!='rotation_blocked'
+                or history['cycle']['status']!='blocked' or history['cycle']['files']!=0
+                or history['cycle']['protected']!=1):
+            raise RuntimeError(f"rotation did not report exhausted candidates: {history['cycle']}")
     finally:
         try:request('/api/settings/storage','PATCH',{'minimum_free':storage['minimum_free'],'free_buffer':storage['free_buffer']})
         finally:subprocess.run(['sudo','systemctl','start','sunhill-retention.service','sunhill-index.service'],check=True,timeout=30)
@@ -336,6 +368,7 @@ with tempfile.TemporaryDirectory() as matrix_tmp:
         for filename in ('131500.mp4','131502.mp4'):fixture_copy(fixture,[slug,*dated],filename)
     # Confirm the archived objects through the authenticated API, including
     # exact bytes. No filename-only or directory-only success criterion.
+    index_imports(matrix_stamp.date().isoformat())
     deadline=time.monotonic()+180;remaining=set(slugs)
     while remaining and time.monotonic()<deadline:
         for slug in tuple(remaining):

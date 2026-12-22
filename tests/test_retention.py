@@ -131,12 +131,16 @@ class RetentionTests(unittest.TestCase):
     def scan(*args,**kwargs):
         with shared_archive_lock(self.lock):return list_recordings(*args,**kwargs)
     def active(p):
+        import fcntl
+        with shared_archive_lock(self.lock),p.open('rb') as other:
+            with self.assertRaises(BlockingIOError):fcntl.flock(other,fcntl.LOCK_SH|fcntl.LOCK_NB)
+        return False
+    def before_remove(_):
         with self.assertRaises(RetentionBusy):
             with shared_archive_lock(self.lock):pass
-        return False
     with patch('sunhill_nvr.retention.list_recordings',side_effect=scan):
         result=run(self.root,self.identity,minimum=10,target=11,lock_file=self.lock,protected=lambda p:False,
-                   active=active,preview=False,free=lambda p:8 if a.exists() else 11)
+                   active=active,before_remove=before_remove,preview=False,free=lambda p:8 if a.exists() else 11)
     self.assertTrue(result.reached_target);self.assertFalse(a.exists())
     with shared_archive_lock(self.lock):pass
  def test_preview_does_not_block_publication_or_rotation(self):

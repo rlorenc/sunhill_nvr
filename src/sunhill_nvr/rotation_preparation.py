@@ -39,12 +39,13 @@ class RotationPreparation:
         if self._stop.is_set() or not workers.rotation_permitted():return 0
         with contextlib.closing(database.open_db(database.target(config))) as db:
             check=workers.storage_guard(db,config.archive)
+            from . import alarm_retention
             def stop():return self._stop.is_set() or not workers.rotation_permitted()
             def guard():return not stop() and check() and workers.identify(config.archive)==marker
-            if not guard():return 0
+            if not guard() or alarm_retention.paused(db):return 0
             # prefetch pins each file, checks its current fingerprint/activity,
             # and commits only through the ordinary index mutation guard.
-            return priority_index.prefetch(config,db,page,guard=guard,activity=workers.detector(config,'archive'),should_stop=stop)
+            return priority_index.prefetch(config,db,page,guard=guard,activity=workers.detector(config,'archive'),should_stop=alarm_retention.preparation_stop(db,stop))
 
     def close(self):
         self._stop.set()
