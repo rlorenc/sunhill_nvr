@@ -1,5 +1,9 @@
 # Status projektu Sunhill NVR
 
+## 3.0.26 - weryfikacja integracji
+
+Lokalnie Python 3.12.16 wykrył 778 testów, 621 zaliczył, 157 pominął. Pięć zestawów Node przeszło. Wyniki testów natywnych i instalacji należy sprawdzić w GitHub Actions dla tego commitu. Brak odbioru na docelowym NVR. Wymagane zadania to verify, default-install, install-smoke i mariadb-runtime. Na maszynie testowej sprawdzić długi alarm, jednoczesną publikację, rzeczywiste FTP/FTPS/SFTP, przepustowość i odbiór powiadomień w HA. Nie zakładać, że system może nadal nagrywać na pełnym dysku, gdy cały materiał jest chroniony.
+
 ## 3.0.25 - niezweryfikowany kandydat z 21 grudnia 2026 r.
 
 Zaimplementowano A1-A9. Lokalnie na Debianie 13 Python 3.12.16 oraz 3.13.5 wykonały ten sam zestaw po 770 testów. W każdej serii zaliczono 617, pominięto 153, w tym 110 z powodu wymagań MariaDB lub InnoDB. Pozostałe pominięcia obejmują m.in. wymagania systemowe, uprawnienia i zależności. Brak niepowodzeń. Zaliczone 5 skryptów Node, kompilacja źródeł Python, kontrola składni JS, Bash i obu definicji CI. Numeracja i statusy zgodne dla 80 z 80 pozycji.

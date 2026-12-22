@@ -82,8 +82,8 @@ def render(config: Config, *, rtsp_only: bool=True) -> dict[str,str]:
         units[f'sunhill-{name}.service']=worker(name,command,config,write_paths=paths,root=(name=='activity'))
     # Relative weights (not quotas) preserve unused capacity for auxiliary
     # work and let the kernel favor recording/rotation during contention.
-    priorities={'recorder':(0,300,300),'retention':(0,200,200),
-                'backup':(5,50,50),'export':(8,40,40)}
+    priorities={'recorder':(0,300,300),'retention':(8,40,40),
+                'backup':(0,200,200),'export':(5,50,50)}
     for name,(nice,cpu,io) in priorities.items():
         key=f'sunhill-{name}.service'
         units[key]=units[key].replace('Restart=on-failure',f'Nice={nice}\nCPUWeight={cpu}\nIOWeight={io}\nRestart=on-failure',1)

@@ -1,5 +1,11 @@
 # Przekazanie prac - Sunhill NVR
 
+## 3.0.26 - 22 grudnia 2026 r.
+
+Baza 3.0.25 na GitHub `b1c7a1f9a1a37c1367ebb06cf9a744615b918ca4`, w lokalnym bundle `5e6d2376e54e88efe0c5f3eee4a3841912fa907e`. Oba źródła mają drzewo `7dfb5665b207a26c4b4f5cf8132acbed07ceeeed`. Zmiany alarmu, retencji, HA i testów są w jednym commicie. Instrukcje są w `docs/instalacja-3.0.26.md` oraz `docs/backup-api.md`.
+
+Lokalnie Python 3.12.16 wykrył 778 testów, 621 zaliczył, 157 pominął. Pięć zestawów Node przeszło. Wyniki testów natywnych i instalacji należy sprawdzić w GitHub Actions dla tego commitu. Brak odbioru na docelowym NVR. Sprawdzić najpierw `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src:tests python3 -m unittest discover -s tests -v` i `node tests/browser_smoke.js`, następnie CI z jednorazową maszyną Ubuntu 26.04, potem odbiór laboratoryjny. Nie testować kasowania na rzeczywistym archiwum.
+
 ## 3.0.25 - przekazanie kandydata
 
 Bazą jest 3.0.24, commit `c7adf227a41f932b5a4ee2affe994b458239cc8a` z przekazanego pakietu Git. Jeden commit obejmuje A1-A9, testy i dokumentację. Instrukcja jest w `docs/instalacja-3.0.25.md`. Nie zmieniono schematu ani konfiguracji kamer. Zachowano próg 2 s oraz zachowanie potwierdzonych profili z 3.0.24. Poprawki nie odtworzą wcześniej usuniętych współrzędnych.
