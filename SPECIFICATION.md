@@ -1,5 +1,11 @@
 # Uzgodniony zakres Sunhill NVR
 
+## 3.0.26 - ochrona nagrań i alarm
+
+Po walidacji nowe zlecenie uzyskuje pierwszeństwo przed następnym usunięciem. Zlecenie, lista kamer i pauza zwykłej retencji na 300 s należą do jednej transakcji InnoDB. Identyczne ponowienie zwraca dotychczasowe zlecenie. Proces retencji sprawdza pauzę i zabezpieczenia przed fizycznym usunięciem. Materiał bieżący i przyszły podlega kwalifikacji po indeksacji, również przy odbudowie indeksu przed rotacją. Ochrona przed usunięciem działa niezależnie od terminu ponowień. Zakładka administratora prezentuje ochronę ręczną, alarmową i rezerwacje eksportu. Zwolnienie pojedynczej ochrony jest audytowane.
+
+Kolejka HA zachowuje kolejność źródła i obsługuje po jednym najstarszym kwalifikującym się zdarzeniu z każdego źródła w rundzie. Zmiany stanu są ponownie weryfikowane po HTTP. Wyczerpanie bezpiecznych możliwości awaryjnej retencji powoduje alarm krytyczny.
+
 ## 3.0.25 - stan implementacji po audycie
 
 - Pełny indeks wraca do dnia ze świeżo zmodyfikowanym historycznym MP4. Przed usunięciem historii w lukach sprawdza pliki na dysku i stabilność katalogów. Gdy stan jest niepewny, zachowuje dane.

@@ -361,10 +361,17 @@ def queues(args,cfg,db):
                     count+=1;old+=age>600;oldest=max(oldest,age)
         rows.append(result('Deferred Index','WARN' if old or bad else 'OK',f'{count} markerów; >10 min: {old}; najstarszy {oldest}s; nieprawidłowe: {bad}', 'journalctl -u sunhill-recorder.service -u sunhill-index.service --since "2 hours ago" --no-pager'))
     except (OSError,ValueError):rows.append(result('Deferred Index','UNKNOWN','nie można odczytać kolejki'))
+    from . import alarm_retention
+    pause=alarm_retention.summary(db)
+    critical=scalar(db,"SELECT COUNT(*) FROM system_settings WHERE `key`='rotation:critical'")
+    failed=scalar(db,"SELECT COUNT(*) FROM backup_jobs WHERE status IN ('failed','incomplete')")
+    rows.append(result('Ochrona alarmowa','FAIL' if critical else 'OK',
+                       f"Pauza {pause['remaining_seconds']} s, wznowienie UTC (epoch) {pause['resume_at']}, konflikt miejsca {critical}, zlecenia do sprawdzenia {failed}",
+                       'Administracja / Ochrona nagrań'))
     cycle=rotation_service.last_cycle(db)
     minimum,buffer=workers.storage_limits(db,cfg)
     if cycle:
-        age=now-cycle.get('updated',0); rate=cycle.get('net_free_bps'); summary={k:cycle[k] for k in ('status','files','protected','busy','active','unindexed','priority_indexed','index_failed','sustained_depletion','seconds_to_emergency') if k in cycle}
+        age=now-cycle.get('updated',0); rate=cycle.get('net_free_bps'); summary={k:cycle[k] for k in ('status','files','protected','alarm_protected','alarm_rescue','busy','active','unindexed','priority_indexed','index_failed','sustained_depletion','seconds_to_emergency') if k in cycle}
         for k in ('before','after','goal','net'):
             if isinstance(cycle.get(k),int):summary[k]=gb(cycle[k])
         if rate is not None:summary['net_free_MB_s']=round(rate/1e6,3)

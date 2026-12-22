@@ -306,3 +306,4 @@ main:has(#sync-view:not([hidden]) .sync-adaptive){max-width:none}
 
 /* Unsupported native event types remain hidden. */
 .archive-timeline-legend .legend-item[hidden]{display:none!important}
+#archive-holds{grid-column:1/-1;min-width:0}.hold-card{padding:16px 0;border-top:1px solid #394451;overflow-wrap:anywhere}.hold-controls,.hold-line{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.hold-line{margin-top:10px}.hold-line span{flex:1 1 270px}.hold-line button{color:#ffd39e}

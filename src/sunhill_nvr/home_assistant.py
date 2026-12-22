@@ -35,6 +35,10 @@ def build_request(base_url: str, token: str, *, camera_id: str, state: str, deta
         if state.startswith('backup_'):
             # Only structured status fields, never request JSON or credentials.
             payload.update({k:v for k,v in details.items() if k in ('job_id','event_id','incident_id','start','end','status','protocol','attempts','error','cameras','files','bytes','reused_files','reused_bytes')})
+        elif (camera_id=='rotation' and state=='rotation_blocked' and
+              set(details)=={'severity','reason','free_bytes'} and details['severity']=='critical'
+              and details['reason']=='no_safe_space' and type(details['free_bytes']) is int and details['free_bytes']>=0):
+            payload.update(details)
         else:
             from .cameras import SLUG
             cameras=details.get('cameras')

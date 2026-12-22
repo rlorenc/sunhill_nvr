@@ -164,6 +164,34 @@ class HealthTests(NativeCase):
     self.db.executemany('INSERT INTO pending_notifications(camera_id,source,state,created_at) VALUES(NULL,?,?,1)',[('cam','rotation_blocked'),('cam','rotation_ok')]);self.db.commit()
     states=[];self.assertEqual(health_service.deliver(self.db,send=lambda *a,**k:states.append(k['state'])),2)
     self.assertEqual(states,['rotation_blocked','rotation_ok'])
+ def test_ha_outage_reconnect_and_fair_fifo_delivery(self):
+    import json,threading,contextlib
+    from http.server import BaseHTTPRequestHandler,HTTPServer
+    received=[]
+    class Endpoint(BaseHTTPRequestHandler):
+        def log_message(self,*args):pass
+        def do_POST(self):
+            payload=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            received.append((payload['camera'],payload['state']))
+            self.send_response(503 if len(received)==1 else 200)
+            self.end_headers()
+    with HTTPServer(('127.0.0.1',0),Endpoint) as server:
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:
+            events=[('cam','rotation_blocked'),('cam','rotation_ok'),('storage','disk_low'),('storage','disk_ok')]
+            with self.db:
+                self.db.executemany('INSERT INTO system_settings VALUES (?,?)',[('ha_url',f'http://127.0.0.1:{server.server_port}'),('ha_token','test-token'),('ha_enabled','1')])
+                self.db.executemany('INSERT INTO pending_notifications(camera_id,source,state,created_at) VALUES(NULL,?,?,1)',events)
+            self.assertEqual(health_service.deliver(self.db),0)
+            with contextlib.closing(database.open_db(self.target)) as reopened:
+                self.assertEqual(reopened.execute('SELECT source,state,attempts FROM pending_notifications ORDER BY id').fetchall(),
+                                 [(s,t,int(i==0)) for i,(s,t) in enumerate(events)])
+                self.assertEqual(health_service.deliver(reopened,limit=2),2)
+                self.assertEqual(reopened.execute('SELECT source,state FROM pending_notifications ORDER BY id').fetchall(),events[1::2])
+                self.assertEqual(health_service.deliver(reopened),2)
+                self.assertEqual(health_service.deliver(reopened),0)
+            self.assertEqual(received,[events[i] for i in (0,0,2,1,3)])
+        finally:server.shutdown();thread.join(5)
  def test_slow_successes_respect_time_budget_and_keep_remaining_events(self):
     from unittest.mock import patch
     with self.db:
