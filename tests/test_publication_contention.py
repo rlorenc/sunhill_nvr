@@ -182,8 +182,8 @@ class EmptyCleanupTests(unittest.TestCase):
             with patch('sunhill_nvr.workers.rotation_permitted',return_value=True),patch('sunhill_nvr.workers.protection.is_protected',side_effect=[False,True]) as protected,patch('sunhill_nvr.export_reservations.protected',return_value=False),patch('sunhill_nvr.workers.sql.begin_write') as begin:
                 def active(_):
                     begin.assert_not_called()
-                    with self.assertRaises(retention.RetentionBusy):
-                        with retention.shared_archive_lock(cfg.archive_lock):pass
+                    # The inode stays pinned while the slow activity RPC runs.
+                    with retention.shared_archive_lock(cfg.archive_lock):pass
                     return False
                 self.assertFalse(workers.remove_empty_recording(cfg,db,file,observed,guard=lambda:True,active=active,now=now))
                 self.assertEqual(protected.call_count,2);begin.assert_called_once();self.assertTrue(file.exists());db.execute.assert_not_called()

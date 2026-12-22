@@ -10,7 +10,7 @@ from . import health_service,retention,sql_dialect as sql
 
 def record(db: Connection, state: str, *, before: int | None=None, after: int | None=None,
            files: int=0, protected_count: int=0, protected_bytes: int=0, now: int | None=None,
-           history_state=None, update_health=True) -> None:
+           history_state=None, update_health=True, critical=False) -> None:
     if state not in ('rotation_ok','rotation_blocked','rotation_error') or min(files,protected_count,protected_bytes)<0:
         raise ValueError('invalid rotation record')
     history_state=state if history_state is None else history_state
@@ -25,7 +25,7 @@ def record(db: Connection, state: str, *, before: int | None=None, after: int | 
                        (now,history_state,before,after,files,protected_count,protected_bytes))
             cutoff=db.execute('SELECT id FROM rotation_history ORDER BY id DESC LIMIT 1 OFFSET 9999').fetchone()
             if cutoff:db.execute('DELETE FROM rotation_history WHERE id<?',(cutoff[0],))
-        if update_health:health_service.rotation_state(db,state,now=now)
+        if update_health:health_service.rotation_state(db,state,now=now,critical_free=after if critical else None)
 
 
 CYCLE_KEY='rotation_last_cycle_3_0_10'
